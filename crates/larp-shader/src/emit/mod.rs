@@ -169,6 +169,29 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// A translator switch on by default on Windows AMD: `1` turns it on, `0` off.
+fn amd_windows_switch(asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => lower::host_amd() && !on_wine(),
+    }
+}
+
+/// `LARP_LOOP_EXIT`: a loop whose latch is a block of its own meets its iteration limit in
+/// the branch before it and leaves through the loop's exit, not by returning at the latch
+/// ([`lower`]'s `folded_latch`); a lane the limit stops goes on after the loop.
+pub fn loop_exit() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    amd_windows_switch(ASKED.get_or_init(|| std::env::var("LARP_LOOP_EXIT").ok()).as_deref())
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks left out ([`bitcode::Module::skip_empty_edges`]).
+pub fn join_edges() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    amd_windows_switch(ASKED.get_or_init(|| std::env::var("LARP_JOIN_EDGES").ok()).as_deref())
+}
+
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
 /// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop

@@ -1756,6 +1756,8 @@ fn create() -> windows::core::Result<Host> {
         if amd {
             tracing::info!(
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                loop_exit = larp_shader::emit::loop_exit(),
+                join_edges = larp_shader::emit::join_edges(),
                 "host device: AMD GPU, AMD shader forms"
             );
         }

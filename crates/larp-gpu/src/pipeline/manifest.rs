@@ -500,6 +500,12 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     if larp_shader::emit::heap_first_lane_enabled() {
         hash.update(b"heap first lane\0");
     }
+    if larp_shader::emit::loop_exit() {
+        hash.update(b"loop exit\0");
+    }
+    if larp_shader::emit::join_edges() {
+        hash.update(b"join edges\0");
+    }
     if let Some(value) = larp_shader::emit::no_live_quads_key() {
         hash.update(b"LARP_NO_LIVE_QUADS=");
         hash.update(value.as_bytes());
