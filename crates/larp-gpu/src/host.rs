@@ -257,6 +257,10 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Dedicated high-priority `COMPUTE` queue for AMD FSR frame generation
+    /// (`LARP_FG_ASYNC_COMPUTE`) so optical flow + interpolation run on hardware
+    /// Async Compute instead of stalling `queues[GRAPHICS]`.
+    fg_compute_queue: Option<ID3D12CommandQueue>,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The sizes of render target and depth-stencil descriptors, for the slots
@@ -1737,6 +1741,31 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let fg_compute_queue: Option<ID3D12CommandQueue> = if fg_async_compute_enabled() {
+            let high = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                ..Default::default()
+            });
+            let cq = high.or_else(|_| {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+            });
+            match cq {
+                Ok(q) => {
+                    tracing::info!("frame generation: dedicated high-priority async COMPUTE queue created (LARP_FG_ASYNC_COMPUTE)");
+                    Some(q)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "frame generation: could not create async COMPUTE queue, using graphics queue");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
@@ -1795,6 +1824,7 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            fg_compute_queue,
             event,
             rtv_size,
             dsv_size,
@@ -9863,6 +9893,39 @@ impl Host {
         Ok(())
     }
 
+    pub(crate) fn has_fg_compute_queue(&self) -> bool {
+        self.fg_compute_queue.is_some()
+    }
+
+    /// Runs `list` (a closed `COMPUTE` command list) on `fg_compute_queue` after
+    /// GPU-waiting on `wait_on`, and signals `signal_fence` to `value`.
+    pub(crate) fn run_fg_compute(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        wait_on: (&ID3D12Fence, u64),
+        signal_fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let Some(cq) = &self.fg_compute_queue else {
+            return self.run_own(list, signal_fence, value);
+        };
+        // SAFETY: closed COMPUTE command list, live async compute queue and fences.
+        unsafe {
+            cq.Wait(wait_on.0, wait_on.1)?;
+            cq.ExecuteCommandLists(&[Some(list.cast()?)]);
+            cq.Signal(signal_fence, value)?;
+        }
+        Ok(())
+    }
+
+    /// Tells `queues[GRAPHICS]` to GPU-wait on `fence >= value`.
+    pub(crate) fn wait_graphics_on(&self, fence: &ID3D12Fence, value: u64) {
+        if value > 0 {
+            // SAFETY: live graphics queue and fence.
+            let _ = unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) };
+        }
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -13777,14 +13840,36 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// `LARP_FG_ASYNC_COMPUTE`: run AMD FSR frame generation evaluation on a dedicated
+/// high-priority `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (hardware Async Compute on
+/// RADV/AMD). On by default; set `=0` to run inline on `GRAPHICS`.
+fn fg_async_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_FG_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") | Some("false") => false,
+        _ => true,
+    })
+}
+
 const BUFFERS: u32 = 2;
 
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
-        crate::streamline::buffers()
-    } else {
-        BUFFERS
+        return crate::streamline::buffers();
     }
+    if let Ok(v) = std::env::var("LARP_SWAP_BUFFERS")
+        && let Ok(n) = v.trim().parse::<u32>()
+        && (2..=4).contains(&n)
+    {
+        return n;
+    }
+    if on_wine()
+        && (crate::dlssfg::generated_each() > 0
+            || std::env::var("LARP_FRAME_GENERATION").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "off"))
+    {
+        return 3;
+    }
+    BUFFERS
 }
 
 /// Whether the swap chain was made to present without waiting for the
