@@ -14,7 +14,7 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 ## Requirements
 
-- **An NVIDIA GeForce RTX card.** VODKA is built and tested on NVIDIA only. AMD and Intel cards are not supported: AMD cards often crash in the driver's shader compiler. On AMD, use [LarpCity's AMD build](https://github.com/larpcity/larp/releases).
+- **An NVIDIA GeForce RTX card.** VODKA is built and tested on NVIDIA. AMD Radeon support is experimental and not yet tested in game (see [AMD Radeon (experimental)](#amd-radeon-experimental)); if it fails on your card, use [LarpCity's AMD build](https://github.com/larpcity/larp/releases). Intel cards are not supported.
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2.
 - A Direct3D 12 GPU and driver with Shader Model 6.6, Resource Binding Tier 3 for direct descriptor indexing, and support for 32-lane waves. Hardware ray tracing requires DXR. The benchmark below used an RTX 3070 and the Series S preset. Other GPUs, drivers, and the Series X preset may behave differently. [Direct3D 12 descriptor indexing requirements](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#device-capability).
 - Microsoft Direct3D 12 Agility SDK 1.620.2 beside the executable. The downloader also offers DLSS, FidelityFX, Streamline, and SDL3 for the features you use.
@@ -59,6 +59,19 @@ reflex = on
 `upscaler_mode` takes `native` (DLAA: full resolution, Series X only), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). `fsr_version` picks the FSR version for both: `auto` (default, the newest your GPU has), `fsr 4` (ML upscaling on Radeon RX 6000 and later and Ryzen AI processors; ML frame generation on RX 9000) or `fsr 3.1`. A version your GPU lacks falls back to auto; the change applies on the next launch. The benchmark figures below count native rendered frames with frame generation disabled.
+
+### AMD Radeon (experimental)
+
+VODKA carries the AMD fixes from LarpCity's AMD builds; none has been tested in game on VODKA yet. Each turns itself on for the cards it is meant for, and its environment variable overrides that (`1` on, `0` off). They are part of the shader cache key, so changing one translates shaders again once.
+
+- **View heap capped at 1,000,000 slots.** AMD cards take a bigger view heap than NVIDIA's, but the replacement shaders hard-code slots of the 1,000,000-slot heap, so on AMD they read the wrong views (scenes too dark, lights in the wrong places). `LARP_VIEW_HEAP=uncapped` brings the big heap back.
+- **32-lane waves where the code was tested with them.** Four compute replacements declare `[WaveSize(32)]`, and a shader that does not translate for AMD's 64-lane waves is retried with the 32-lane forms tested on NVIDIA instead of being dropped.
+- **`LARP_NO_LIVE_QUADS`** (Windows AMD): killed pixels leave at the kill instead of going on with their quad, which removed the device on AMD's Windows driver (`0x887A0006`). Off under Wine, where it gives rainbow glass. Also takes `all` or a comma-separated list of program hashes.
+- **`LARP_HEAP_FIRST_LANE`** (Windows AMD): uniform pixel-shader heap indices are read from the first lane, avoiding another `amdxc64` device removal.
+- **`LARP_LOOP_EXIT`** and **`LARP_JOIN_EDGES`** (Windows AMD): a loop stopped by the iteration limit leaves through its own exit, and empty edge blocks are left out, so AMD's compiler no longer keeps every value live through the loop (fewer registers, no spills).
+- **`LARP_COHERENT_VIEWS`** (AMD): compute shaders that hand data between threads across group barriers get globally coherent views, fixing torn NPC mouths (an RDNA work group spans two CUs with separate caches).
+
+`fsr_version` (above) picks FSR 4 on Radeon cards that have it, and `reflex = on` drives AMD Anti-Lag 2 where NVIDIA Reflex is missing.
 
 ### PC Setup
 
@@ -171,5 +184,6 @@ VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its ups
 - **Universal MFG-Unlocker** (`dashdogy/MFG-Unlocker`), downloaded on demand with pinned SHA-256 verification by the launcher and `scripts/get-runtimes.ps1`, unlocks native Streamline DLSS Frame Generation on RTX 20/30/40 GPUs. [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
 - **OceanDrive**, by SpaYco and contributors (GPL-3.0), provided async depth-tested geometry / depth-only / shadow / quad-mask PSO compilation, slow PSO stall diagnostics, Series S native TAAU upscaler fallback, and automatic NVIDIA shader-heap profile setup. [OceanDrive](https://oceanport.site/SpaYco/OceanDrive).
 - **Upstream `larpcity/larp`** contributors (GPL-3.0-or-later) provided dozens of ported CPU/GPU/DXR/shader/correctness improvements integrated across `v0.3.0`–`v0.4.0` (including `#930`, `#1017`, `#1092`, `#1127`, `#1140`, `#1400`, `#1403`, `#1418`, `#1432`, `#1436`, `#1437`, `#1444`, `#1447`, `#1459`, `#1465`, `#1477`, `#1526`, `#1549`, `#1585`, `#1640`, `#1679`, `#1684`, `#1700`, `#1712`, `#1713`, `#1716`, `#1717`, `#1719`, `#1735`, `#1755`, `#1769`, `#1774`, `#1818`, `#1820`, `#1837`, `#1860`, `#1864`, `#1874`, `#1965`, `#2458`, `#3096`, `#3121`, `#3145`, `#3251`, `#3531`). [larpcity/larp](https://github.com/larpcity/larp).
+- **LarpCity's AMD builds** (`larpcity/larp`, `release/amd-*` branches, GPL-3.0-or-later) provided the [AMD fixes](#amd-radeon-experimental): the view heap cap, the `[WaveSize(32)]` pins and 32-lane retry, and `LARP_COHERENT_VIEWS` (`#1119`, which LarpCity took from `blueoutpost/CNF-Larp-linux-amd`) by gamingwithhomie; `LARP_NO_LIVE_QUADS` by gamingwithhomie and LarpCity contributors; `LARP_HEAP_FIRST_LANE` by dana (`#151`, `#636`); and `LARP_LOOP_EXIT` / `LARP_JOIN_EDGES` by ambrosia-works. [larpcity/larp](https://github.com/larpcity/larp).
 - **GIMZZY** (`GimzzyLarpSrcV3.0.0`, GPL-3.0-or-later) provided the audio crackling fix suite (MMCSS `"Pro Audio"` + `THREAD_PRIORITY_TIME_CRITICAL`, x86_64 MXCSR FTZ+DAZ denormal flushing, 60 ms XMA decoded-ahead lead buffer, pooled XMA/Opus buffers, non-blocking refill, 50 ms dry-hold), RAM/VRAM leak & settle-hitch cures (`drivercache` NVIDIA DXCache working-set trimmer, `sweepfree`, `cardwait`, placed-view shape ring & descriptor normalization), GPU overlap/RT improvements (`sendprep`, `placeline`, `cullfirst`, `LARP_RT_FAST_TRACE`), and `larp-shader` passes (`meshexact`, `interphigh`, `f16native`).
 - **DropItLikeItsHot** (`RicerBoy/DropItLikeItsHot`, GPL-3.0-or-later), **MiniXS** (`Androtim/MiniXS`, GPL-3.0-or-later), and **Boxon** (`CaullenOmdahl/Boxon`, GPL-3.0-or-later) provided `LARP_FILLED_LEVELS` (`#764`), the `descriptor::remake` / `with_host_or_pending` fixes (`#469`/`#471`), 64-way address-striped `watch.rs` + 4 KiB dirty tracking + 2 MiB `cold_skip` + hybrid `frame.rs` spin-sleep + dynamic MMCSS `"Games"` worker boost (`MiniXS #482`).
