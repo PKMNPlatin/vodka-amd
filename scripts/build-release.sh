@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# The Windows release (dist/vodka-win64.zip) built on Linux, as scripts/build-release.ps1 builds it
-# Needs cargo-xwin, dxc (directx-shader-compiler), pnpm (or corepack), python3, zip and unzip
+# The Windows release (dist/vodka-win64.zip and VILauncher-ready dist/vodka-amd-win64.zip) built on Linux
+# Needs cargo-xwin, dxc (directx-shader-compiler), pnpm (or corepack, unless --vilauncher), and python3
 #
-# Usage: scripts/build-release.sh [--target-dir DIR] [--skip-build] [--allow-dirty]
+# Usage: scripts/build-release.sh [--target-dir DIR] [--skip-build] [--allow-dirty] [--vilauncher]
 #   --target-dir DIR  Cargo output directory (default CARGO_TARGET_DIR, then target/);
 #                     the launcher is built into DIR/launcher
 #   --skip-build      package existing builds of this commit made by this script
 #   --allow-dirty     package a checkout with uncommitted changes (test builds only)
+#   --vilauncher      only build and package dist/vodka-amd-win64.zip (single exe, no Tauri launcher)
 set -euo pipefail
 
-usage() { sed -n '5,9p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '5,10p' "$0" | sed 's/^# \{0,1\}//'; }
 fail() {
     printf 'error: %s\n' "$*" >&2
     exit 1
@@ -18,11 +19,13 @@ fail() {
 targetDir="${CARGO_TARGET_DIR:-}"
 skipBuild=false
 allowDirty=false
+viLauncherOnly=false
 while [ $# -gt 0 ]; do
     case "$1" in
         --target-dir) targetDir="${2:?--target-dir needs a directory}"; shift 2 ;;
         --skip-build) skipBuild=true; shift ;;
         --allow-dirty) allowDirty=true; shift ;;
+        --vilauncher) viLauncherOnly=true; shift ;;
         -h | --help) usage; exit 0 ;;
         *) usage >&2; fail "unknown option '$1'" ;;
     esac
@@ -65,7 +68,9 @@ executable="$targetDir/$triple/release/vodka.exe"
 launcherExecutable="$launcherTargetDir/$triple/release/larp-launcher.exe"
 
 if $skipBuild; then
-    for path in "$executable" "$launcherExecutable"; do
+    requiredBins=("$executable")
+    $viLauncherOnly || requiredBins+=("$launcherExecutable")
+    for path in "${requiredBins[@]}"; do
         [ -f "$path" ] || fail "release executable missing at '$path'. Run the script without --skip-build first."
     done
     buildId="$(buildIds "$executable")"
@@ -78,15 +83,17 @@ else
     [ -n "$dxc" ] || fail 'dxc not found: install directx-shader-compiler or name the compiler in DXC'
     "$dxc" -help >/dev/null 2>&1 || fail "dxc failed to start at '$dxc'"
     command -v cargo-xwin >/dev/null || fail 'cargo-xwin not found: install it (cargo install --locked cargo-xwin)'
-    # checked before the long fat-LTO build rather than after it (#128)
-    if command -v pnpm >/dev/null; then
-        pnpm=(pnpm)
-    elif command -v corepack >/dev/null; then
-        pnpm=(corepack pnpm)
-    else
-        fail "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable'."
+    if ! $viLauncherOnly; then
+        # checked before the long fat-LTO build rather than after it (#128)
+        if command -v pnpm >/dev/null; then
+            pnpm=(pnpm)
+        elif command -v corepack >/dev/null; then
+            pnpm=(corepack pnpm)
+        else
+            fail "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable'."
+        fi
+        "${pnpm[@]}" --version >/dev/null || fail "pnpm failed to start ('${pnpm[*]} --version')"
     fi
-    "${pnpm[@]}" --version >/dev/null || fail "pnpm failed to start ('${pnpm[*]} --version')"
     # opus includes <Intsafe.h>, the SDK ships intsafe.h, and Linux is case sensitive
     caseShims="$targetDir/xwin-case-shims"
     mkdir -p "$caseShims"
@@ -100,15 +107,18 @@ else
         CARGO_TARGET_DIR="$targetDir" CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
         VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked -p larp --target "$triple")
 
-    # vodka-launcher.exe: the web UI, then the Tauri program that embeds it
-    # pnpm 12 stops on esbuild's install script, which vite does not need: left unrun
-    (cd "$launcherDir" && "${pnpm[@]}" install --frozen-lockfile --config.strict-dep-builds=false && "${pnpm[@]}" build)
-    (cd "$launcherDir/src-tauri" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR="$launcherTargetDir" \
-        VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked --target "$triple")
+    if ! $viLauncherOnly; then
+        # vodka-launcher.exe: the web UI, then the Tauri program that embeds it
+        # pnpm 12 stops on esbuild's install script, which vite does not need: left unrun
+        # --ignore-scripts also stops pnpm 12 from adding an allowBuilds placeholder to pnpm-workspace.yaml
+        (cd "$launcherDir" && "${pnpm[@]}" install --frozen-lockfile --config.strict-dep-builds=false --ignore-scripts && "${pnpm[@]}" build)
+        (cd "$launcherDir/src-tauri" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR="$launcherTargetDir" \
+            VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked --target "$triple")
+    fi
 fi
 
 assertBuildId vodka.exe "$(buildIds "$executable")" "$buildId"
-assertBuildId vodka-launcher.exe "$(buildIds "$launcherExecutable")" "$buildId"
+$viLauncherOnly || assertBuildId vodka-launcher.exe "$(buildIds "$launcherExecutable")" "$buildId"
 
 # build.rs writes shader output below the checkout, whatever the target directory
 shaderSource="$repository/shaders/replace"
@@ -151,6 +161,7 @@ mapfile -t shaderFiles < <(printf '%s\n' "${shaderFiles[@]}" | sort)
 
 package=vodka-win64
 zipName="$package.zip"
+viZipName="vodka-amd-win64.zip"
 dist="$repository/dist"
 release="$dist/$package"
 mkdir -p "$dist"
@@ -202,38 +213,74 @@ for folder in "${!subfolders[@]}"; do
     mkdir -p "$payload/$folder"
 done
 cp -- "$executable" "$payload/vodka.exe"
-cp -- "$launcherExecutable" "$payload/vodka-launcher.exe"
+$viLauncherOnly || cp -- "$launcherExecutable" "$payload/vodka-launcher.exe"
 for index in "${!copyNames[@]}"; do
     cp -- "$repository/${copySources[$index]}" "$payload/${copyNames[$index]}"
 done
 cp -- "${shaderFiles[@]}" "$payload/shader-replace/"
 
-entryNames=(vodka.exe vodka-launcher.exe "${copyNames[@]}")
+makeZip() {
+    local archive="$1"
+    shift
+    if command -v zip >/dev/null; then
+        (cd "$payload" && zip -q -X -D -9 "$archive" -- "$@")
+    else
+        python3 -c '
+import os, sys, zipfile
+root, archive_path, entries = sys.argv[1], sys.argv[2], sys.argv[3:]
+with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for entry in entries:
+        zf.write(os.path.join(root, entry), entry)
+' "$payload" "$archive" "$@"
+    fi
+}
+
+verifyZip() {
+    local archive="$1" checkLauncher="$2"
+    shift 2
+    local zipped missing=() entryName name
+    zipped="$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$archive")"
+    for entryName in "$@"; do
+        grep -qxF -- "$entryName" <<<"$zipped" || missing+=("$entryName")
+    done
+    [ ${#missing[@]} -eq 0 ] || fail "the zip '${archive##*/}' is missing: ${missing[*]}"
+    local bins=(vodka.exe)
+    $checkLauncher && bins+=(vodka-launcher.exe)
+    for name in "${bins[@]}"; do
+        assertBuildId "zipped $name" "$(python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$archive" "$name" | buildIds)" "$buildId"
+    done
+}
+
+shaderEntries=()
 for shader in "${shaderFiles[@]}"; do
-    entryNames+=("shader-replace/${shader##*/}")
-done
-zip="$stage/$zipName"
-(cd "$payload" && zip -q -X -D -9 "$zip" -- "${entryNames[@]}")
-
-# check what was zipped, not only what was built: every file present, both programs this build
-zipped="$(unzip -Z1 "$zip")"
-missing=()
-for entryName in "${entryNames[@]}"; do
-    grep -qxF -- "$entryName" <<<"$zipped" || missing+=("$entryName")
-done
-[ ${#missing[@]} -eq 0 ] || fail "the zip is missing: ${missing[*]}"
-for name in vodka.exe vodka-launcher.exe; do
-    assertBuildId "zipped $name" "$(unzip -p "$zip" "$name" | buildIds)" "$buildId"
+    shaderEntries+=("shader-replace/${shader##*/}")
 done
 
-(cd "$stage" && sha256sum "$zipName") >"$stage/SHA256SUMS.txt"
+# VILauncher-ready archive: single executable (vodka.exe only) so local ZIP import
+# does not reject it for having multiple possible launch executables
+viEntryNames=(vodka.exe "${copyNames[@]}" "${shaderEntries[@]}")
+viZip="$stage/$viZipName"
+makeZip "$viZip" "${viEntryNames[@]}"
+verifyZip "$viZip" false "${viEntryNames[@]}"
+
+writtenZips=("$viZipName")
+if ! $viLauncherOnly; then
+    entryNames=(vodka.exe vodka-launcher.exe "${copyNames[@]}" "${shaderEntries[@]}")
+    zip="$stage/$zipName"
+    makeZip "$zip" "${entryNames[@]}"
+    verifyZip "$zip" true "${entryNames[@]}"
+    writtenZips=("$zipName" "$viZipName")
+fi
+
+(cd "$stage" && sha256sum "${writtenZips[@]}") >"$stage/SHA256SUMS.txt"
 
 if [ -e "$release" ]; then mv -- "$release" "$backup"; fi
 if ! mv -- "$payload" "$release"; then
     if [ -e "$backup" ]; then mv -- "$backup" "$release"; fi
     fail "could not move the new release folder into place at '$release'"
 fi
-mv -f -- "$zip" "$dist/$zipName"
+$viLauncherOnly || mv -f -- "$zip" "$dist/$zipName"
+mv -f -- "$viZip" "$dist/$viZipName"
 mv -f -- "$stage/SHA256SUMS.txt" "$dist/SHA256SUMS.txt"
 
-echo "Wrote $dist/$zipName and SHA256SUMS.txt: v$version, build $buildId (${#shaderFiles[@]} shader files)."
+echo "Wrote ${writtenZips[*]} and SHA256SUMS.txt in $dist: v$version, build $buildId (${#shaderFiles[@]} shader files)."
