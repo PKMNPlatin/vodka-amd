@@ -193,6 +193,56 @@ struct Copies {
     instances: Pass,
 }
 
+/// `LARP_RT_SKIP_FAR=1`: opt-in GPU-load optimization that binds an empty TLAS
+/// to the far-field continuation structure (`view == 1`, `t249`) in `_WithFar`
+/// GI, reflection, and shadow shaders while leaving all portal/volume BVHs
+/// intact.
+fn skip_far() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_SKIP_FAR")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| matches!(v, "1" | "on" | "true"));
+        if on {
+            tracing::info!("host ray tracing: skipping far-field continuation TLAS (LARP_RT_SKIP_FAR=1)");
+        }
+        on
+    })
+}
+
+/// Shaders whose structure view 1 (`t249`) is the far-field continuation BVH
+/// (never a portal/volume BVH).
+fn is_far_view1(hash: &str) -> bool {
+    matches!(
+        hash,
+        "1250dc0656b3c091"
+            | "17829ac71aab4e8d"
+            | "306e8053bb5c7b83"
+            | "3592426e3e9142d8"
+            | "36f04a4ed0ad1d9b"
+            | "381ef16494cc782d"
+            | "43ce3255529b200a"
+            | "693d1d787d4a22eb"
+            | "6d7fe7745ab9c6d8"
+            | "7ec122fc9eedf367"
+            | "8e5d070d8d4793ea"
+            | "9ad3577822ed8af2"
+            | "b0f711280e298008"
+            | "b58eb3ca6ee46427"
+            | "c2d3fdeffa839418"
+            | "ca91c1392fd098a4"
+            | "d50c03da6d935d87"
+            | "d5f6125b52723fc9"
+            | "e9c39e7efe3c508d"
+            | "f22a76fcb967ee59"
+            | "f607780aa8e502d0"
+            | "fb515ca95d694c18"
+            | "ffd9788ba9fec033"
+    )
+}
+
 /// `LARP_RT_FORCE_OPAQUE=1`: opt-in GPU-load optimization that sets
 /// `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE` on every BLAS triangle geometry so
 /// hardware ray queries resolve hits in fixed-function hardware without running
@@ -1450,6 +1500,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     list.note_rt_read();
     let pool = ready.copies.gpu;
+    if view == 1 && skip_far() && is_far_view1(hash) {
+        list.keep(&ready.empty);
+        count(hash, P_BOUND_EMPTY);
+        return Some((ready.empty_gpu, pool));
+    }
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
