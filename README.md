@@ -1,4 +1,19 @@
-# VODKA
+# VODKA, AMD build (vodka-amd)
+
+> **This fork runs VODKA on AMD Radeon.** It is [skuza's VODKA](https://github.com/skuza-oss/vodka) with
+> [PKMNPlatin's AMD fixes](https://github.com/PKMNPlatin/vodka-amd) (ported from LarpCity's AMD build) plus one change:
+> **the true async compute queue is off by default on AMD cards.**
+>
+> On an RX 9070 XT (RDNA 4, Windows 11) the stock queue setup lost the GPU (`0x887A0006` / `0x887A0004`,
+> "device removed") on every load into the world, twice in a row. With async compute off, the same PC played with no
+> removal at **about 48 fps** in the world (2560x1440 output, FSR 4 Quality, no frame generation, Series X profile),
+> where LarpCity v1.3.1-amd-rc.4 gave about 41 fps with the same settings. Tested on one PC (RX 9070 XT, i9-14900K,
+> 32 GB): please report how it runs on yours.
+>
+> - AMD cards: nothing to set. `LARP_ASYNC_COMPUTE=1` turns the queue back on; NVIDIA keeps VODKA's default (on).
+> - No release ZIP yet: build from source (see *Build from source*), then fetch the runtimes with
+>   `.\scripts\get-runtimes.ps1 -Components D3D12,FSR,SDL3` and start it from the command line (see *Command line*).
+> - Credits: skuza (VODKA), PKMNPlatin (AMD port), the LarpCity contributors the AMD fixes come from. GPL-3.0-or-later.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
