@@ -875,6 +875,7 @@ impl Read {
         for g in &mut self.kept {
             if !g.global_takes() {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
+                self.orders_indirect |= g.orders_indirect();
                 self.any_access += 1;
             }
         }
