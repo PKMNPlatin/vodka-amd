@@ -1759,6 +1759,7 @@ fn create() -> windows::core::Result<Host> {
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
                 loop_exit = larp_shader::emit::loop_exit(),
                 join_edges = larp_shader::emit::join_edges(),
+                shader_opt = %format_args!("{:#x}", larp_shader::emit::shader_opt()),
                 "host device: AMD GPU, AMD shader forms"
             );
         }

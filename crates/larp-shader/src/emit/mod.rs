@@ -245,15 +245,19 @@ pub(crate) const FAST_FP: u32 = 512;
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
-/// does).
+/// does). On AMD GPUs (`lower::host_amd()`), `FAST_FP` and `FAST_MUL_LEGACY`
+/// default off unless `LARP_SHADER_OPT` sets them explicitly: LLVM's AMDGPU
+/// backend treats `fast`/`nnan`/`ninf` as poison and `FAST_MUL_LEGACY` drops
+/// `0 * NaN/Inf = 0` guards on loaded values, corrupting GI probes and bloom.
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("LARP_SHADER_OPT").ok());
+    shader_opt_for(lower::host_amd(), asked.as_deref())
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
-fn parse_shader_opt(value: Option<&str>) -> u32 {
+/// `LARP_SHADER_OPT`'s value for `is_amd`; every pass on non-AMD (or all
+/// non-fast-FP passes on AMD) when it is unset or unreadable.
+fn shader_opt_for(is_amd: bool, value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
@@ -261,7 +265,13 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    parsed.map_or(all, |n| n & all)
+    let default = if is_amd { all & !(FAST_FP | FAST_MUL_LEGACY) } else { all };
+    parsed.map_or(default, |n| n & all)
+}
+
+#[cfg(test)]
+fn parse_shader_opt(value: Option<&str>) -> u32 {
+    shader_opt_for(false, value)
 }
 
 #[cfg(test)]
@@ -284,6 +294,16 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
     assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn amd_disables_fast_fp_and_fast_legacy_mul_by_default_unless_overridden() {
+    let amd_default = shader_opt_for(true, None);
+    assert_eq!(amd_default & (FAST_FP | FAST_MUL_LEGACY), 0);
+    assert_eq!(amd_default, bitcode::opt::ALL);
+    assert_eq!(shader_opt_for(true, Some("0x300")), FAST_FP | FAST_MUL_LEGACY);
+    assert_eq!(shader_opt_for(true, Some("0")), 0);
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
