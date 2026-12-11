@@ -1049,6 +1049,7 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
+        let generated = matches!(shown, Shown::Generated(_));
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1103,6 +1104,7 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
+            crate::reflex::frame_generated(generated);
             self.present();
         }
     }
