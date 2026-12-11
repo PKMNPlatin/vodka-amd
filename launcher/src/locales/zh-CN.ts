@@ -787,7 +787,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Texture quality; no reader of it was found.": "纹理质量，尚未发现读取此值的代码。",
   "Texture streaming quality": "纹理流送质量",
   "Texture upgrades a frame": "每帧纹理升级数",
-  "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.": "减少输入延迟；「增强」还会维持显卡的高频率。适用于 NVIDIA 显卡。",
+  "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. NVIDIA Reflex on NVIDIA cards, AMD Anti-Lag 2 on Radeon cards. Boost also holds the card at its highest clock (NVIDIA only).": "减少输入延迟：NVIDIA 显卡使用 NVIDIA Reflex，Radeon 显卡使用 AMD Anti-Lag 2。「增强」还会维持显卡的高频率（仅限 NVIDIA）。",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "调整画面的伽马。游戏默认设置为 15，对应伽马 2.4（设置值 × 0.0533 + 1.6）。",
   "The title's graphics preset number; no reader of it was found.": "游戏的图形预设编号，尚未发现读取此值的代码。",
   "The title's motion blur.": "设置游戏自带的动态模糊。",
