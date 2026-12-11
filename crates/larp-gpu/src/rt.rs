@@ -193,6 +193,45 @@ struct Copies {
     instances: Pass,
 }
 
+/// `LARP_RT_FORCE_OPAQUE=1`: opt-in GPU-load optimization that sets
+/// `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE` on every BLAS triangle geometry so
+/// hardware ray queries resolve hits in fixed-function hardware without running
+/// the per-candidate alpha-test `Proceed()` loops (foliage/fences cast fuller
+/// RT shadows; buildings, NPCs, lighting, and reflections stay intact).
+fn force_opaque() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_FORCE_OPAQUE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| matches!(v, "1" | "on" | "true"));
+        if on {
+            tracing::info!("host ray tracing: forcing opaque geometry flags (LARP_RT_FORCE_OPAQUE=1)");
+        }
+        on
+    })
+}
+
+/// `LARP_RT_UPDATE_EVERY=N` (N >= 2): opt-in GPU-load optimization that
+/// staggers in-place BLAS `PERFORM_UPDATE` refits (skinned NPCs/vehicles) to
+/// run every Nth frame while keeping all new BLAS builds, post-build queries,
+/// and TLAS instance-transform updates at full frame rate.
+fn blas_update_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let n = std::env::var("LARP_RT_UPDATE_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 2)
+            .unwrap_or(1);
+        if n >= 2 {
+            tracing::info!(every = n, "host ray tracing: staggering in-place BLAS updates (LARP_RT_UPDATE_EVERY)");
+        }
+        n
+    })
+}
+
 /// `LARP_RT_COPY_SRV=1`: opt-in RDNA2 RADV ray-tracing workaround where the
 /// pass copying triangle positions within the pool reads them through a root
 /// SRV (`t0`) instead of the UAV (`u0`) it writes. Off by default.
@@ -2302,6 +2341,17 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let standing = (job.flags & 0x20 != 0)
                 .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
                 .flatten();
+            // Opt-in BLAS update throttling: when a valid updatable BLAS already
+            // stands at `dest` and no compacted-size query is waiting on it, stagger
+            // in-place deformation refits across frames while keeping TLAS updates
+            // and fresh builds at full rate.
+            let every = blas_update_every();
+            if every >= 2 && standing.is_some() && !job.top && job.posts.is_empty() {
+                let phase = crate::frame::current().wrapping_add(dest >> 12);
+                if !phase.is_multiple_of(every) {
+                    continue;
+                }
+            }
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
@@ -2931,9 +2981,10 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         _ => return Err(Refusal::IndexFormat),
     };
     let present = |yes: bool| if yes { stand_in } else { 0 };
+    let geom_flags = (flags as i32 & 3) | if force_opaque() { D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 } else { 0 };
     let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3),
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(geom_flags),
         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                 Transform3x4: present(transform != 0),
