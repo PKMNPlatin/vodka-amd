@@ -429,14 +429,72 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
+/// Converts a POSIX path (`/home/...`) to a Wine `Z:\...` path when running under Wine.
+fn runtime_folder_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        format!(r"Z:\{}", rest.replace('/', "\\"))
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Candidate folders that may hold `amd_fidelityfx_loader_dx12.dll`:
+/// `LARP_FSR_PATH`, `fsr\` beside the executable, `LARP_LINUX_FSR_DIR`, and
+/// under Wine the Linux shared `larp/fsr` data directory.
+fn loader_candidates() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |raw: String| {
+        let normalized = runtime_folder_path(&raw);
+        if !normalized.is_empty() && !out.iter().any(|p: &String| p.eq_ignore_ascii_case(&normalized)) {
+            out.push(normalized);
+        }
+    };
+    if let Ok(folder) = std::env::var("LARP_FSR_PATH") {
+        push(folder);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        push(dir.join("fsr").to_string_lossy().into_owned());
+    }
+    if let Ok(folder) = std::env::var("LARP_LINUX_FSR_DIR") {
+        push(folder);
+    }
+    if crate::host::on_wine() {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            push(format!("{}/larp/fsr", xdg.trim().trim_end_matches(['\\', '/'])));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            push(format!("{}/.local/share/larp/fsr", home.trim().trim_end_matches(['\\', '/'])));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors() {
+                if ancestor.file_name().is_some_and(|n| n.eq_ignore_ascii_case("share"))
+                    && ancestor.parent().and_then(|p| p.file_name()).is_some_and(|n| n.eq_ignore_ascii_case(".local"))
+                {
+                    push(ancestor.join("larp").join("fsr").to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("LARP_FSR_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
+    let candidates = loader_candidates();
+    let folder = candidates
+        .iter()
+        .find(|dir| std::path::Path::new(&format!(r"{dir}\amd_fidelityfx_loader_dx12.dll")).is_file())
+        .or_else(|| candidates.first())
         .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
+    let path = format!(r"{folder}\amd_fidelityfx_loader_dx12.dll");
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.

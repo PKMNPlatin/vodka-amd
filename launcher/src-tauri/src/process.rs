@@ -150,10 +150,49 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
         .to_owned())
 }
 
+fn env_runtime_dir(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        PathBuf::from(format!(r"Z:\{}", rest.replace('/', "\\")))
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
 fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
-    [root.join(subdir), game_dir.join("bin").join(subdir)]
-        .into_iter()
-        .find(|dir| dir.join(marker).is_file())
+    let mut candidates = vec![root.join(subdir), game_dir.join("bin").join(subdir)];
+    let (env_var, linux_env_var) = match subdir {
+        "dlss" => (Some("LARP_DLSS_PATH"), Some("LARP_LINUX_DLSS_DIR")),
+        "fsr" => (Some("LARP_FSR_PATH"), Some("LARP_LINUX_FSR_DIR")),
+        "xess" => (Some("LARP_XESS_PATH"), Some("LARP_LINUX_XESS_DIR")),
+        "streamline" => (Some("LARP_STREAMLINE_DIR"), None),
+        _ => (None, None),
+    };
+    for key in [env_var, linux_env_var].into_iter().flatten() {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            candidates.push(env_runtime_dir(&val));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        candidates.push(env_runtime_dir(&format!("{}/larp/{subdir}", xdg.trim().trim_end_matches(['\\', '/']))));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        candidates.push(env_runtime_dir(&format!("{}/.local/share/larp/{subdir}", home.trim().trim_end_matches(['\\', '/']))));
+    }
+    for ancestor in root.ancestors() {
+        if ancestor.file_name().is_some_and(|n| n.eq_ignore_ascii_case("share"))
+            && ancestor.parent().and_then(|p| p.file_name()).is_some_and(|n| n.eq_ignore_ascii_case(".local"))
+        {
+            candidates.push(ancestor.join("larp").join(subdir));
+        }
+    }
+    candidates.into_iter().find(|dir| dir.join(marker).is_file())
 }
 
 fn resolve_mfg_unlocker(
