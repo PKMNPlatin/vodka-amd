@@ -2820,6 +2820,18 @@ pub fn host_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `LARP_COHERENT_VIEWS`: `1` on, `0` off; unset, on for AMD only, whose WGP has two CUs with
+/// vector caches of their own (LarpCity #1119); NVIDIA would pay for coherent UAVs for nothing.
+pub fn coherent_views_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    });
+    asked.unwrap_or_else(host_amd)
+}
+
 /// Whether pixel programs read a uniform, non-constant heap index from the first lane
 /// (`LARP_HEAP_FIRST_LANE`, default Windows AMD): `amdxc64` took a VGPR index into a
 /// uniform heap handle for an address past the heap (`0x887A0006`, LarpCity #151, #636).
@@ -3401,6 +3413,18 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        // Threads handing data through views across group barriers: the console runs a group on
+        // one CU, AMD on a WGP of two CUs whose caches miss each other's writes (torn mouths in
+        // 0aa7934094794dbf, LarpCity #1119), so its UAVs are globally coherent
+        let hands_data_across_barriers = matches!(x.native.stage, HwStage::Cs)
+            && writes_uavs
+            && insts().any(|i| i.name() == "s_barrier")
+            && insts().any(|i| {
+                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. }) && i.name().contains("load")
+            });
+        if hands_data_across_barriers && coherent_views_enabled() {
+            s.coherent_views = true;
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -4321,6 +4345,21 @@ impl<'a> Lower<'a> {
             r_hi = self.s.m.extract(c, split, 1);
         }
         Ok(if high { r_hi } else { r_lo })
+    }
+
+    /// A store through the typed UAV handle `h` that writes nothing (past every view, which the
+    /// host drops), so the handle counts as written: dxil-spirv marks a heap UAV handle only read
+    /// NonWritable, and RADV then caches its loads across a group barrier
+    /// (`Shader::coherent_views`).
+    fn written_too(&mut self, c: usize, h: V, float: bool) {
+        let iu = self.s.m.undef(self.s.t.i32);
+        let past = self.s.m.i32(u32::MAX);
+        let zero = self.s.m.i32(0);
+        let zero = if float { self.as_float(zero) } else { zero };
+        let mask = self.s.m.i8(0xF);
+        let void = self.s.t.void;
+        let name = if float { "bufferStore.f32" } else { "bufferStore.i32" };
+        self.s.op(c, name, Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
     }
 
     /// The sum of two 16-bit floats (the low halves of `a` and `b`) as the console's
@@ -15126,17 +15165,25 @@ impl<'a> Lower<'a> {
                 let h = self.handle(site, src, false, (10 | u, kind))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
+                let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
+                if uav && self.s.coherent_views {
+                    self.written_too(c, h, false);
+                }
+                r
             } else {
                 let h = self.handle(site, src, false, (10 | u, 0x409))?;
-                self.s.op(
+                let r = self.s.op(
                     c,
                     "bufferLoad.f32",
                     Attr::ReadOnly,
                     self.s.t.res_ret,
                     68,
                     &[h, index, iu],
-                )
+                );
+                if uav && self.s.coherent_views {
+                    self.written_too(c, h, true);
+                }
+                r
             }
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);

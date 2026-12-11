@@ -497,6 +497,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
+    if larp_shader::emit::coherent_views_enabled() {
+        hash.update(b"coherent views\0");
+    }
     if larp_shader::emit::heap_first_lane_enabled() {
         hash.update(b"heap first lane\0");
     }

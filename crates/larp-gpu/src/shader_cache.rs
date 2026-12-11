@@ -203,6 +203,9 @@ fn build() -> &'static [u8; 32] {
             hash.update(&[0]);
         }
         // host-dependent defaults: nothing when off, so other hosts keep their keys
+        if larp_shader::emit::coherent_views_enabled() {
+            hash.update(b"coherent views\0");
+        }
         if larp_shader::emit::heap_first_lane_enabled() {
             hash.update(b"heap first lane\0");
         }
