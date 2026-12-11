@@ -77,6 +77,10 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// `SetFrameIntervalX` during that commit window eliminates the 1-change lag.
 static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Persistent high-refresh cap (`> 60` FPS) from `settings.ini` / F10:
+/// the Xbox title's `SetFrameIntervalX` clamps its own request to 16.667 ms
+/// (60 FPS), so values above 60 FPS keep overriding the clock interval.
+static HIGH_FPS_US: AtomicU64 = AtomicU64::new(0);
 
 /// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
 /// and shields the clock against the title's stale `SetFrameIntervalX` calls
@@ -85,9 +89,11 @@ pub fn apply_live_fps(fps: Option<u32>) {
     let Some(fps) = fps.filter(|&f| f > 0) else {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
         LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+        HIGH_FPS_US.store(0, Ordering::Relaxed);
         return;
     };
     let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+    HIGH_FPS_US.store(if fps > 60 { us } else { 0 }, Ordering::Relaxed);
     let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
     LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
     LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
@@ -118,9 +124,15 @@ fn effective_interval_us(asked_us: u32) -> Duration {
     if override_us != 0 {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
     }
-    match asked_us {
+    let high_us = HIGH_FPS_US.load(Ordering::Relaxed);
+    let asked = match asked_us {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
+    };
+    if high_us != 0 {
+        asked.min(Duration::from_micros(high_us))
+    } else {
+        asked
     }
 }
 
