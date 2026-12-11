@@ -144,6 +144,9 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Persistent CPU write pointer into a `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR)
+    /// buffer (`0` when using the default staging + copy-queue path).
+    pub(crate) fed_mapped: usize,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -2339,6 +2342,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_mapped: 0,
             lines: None,
             uploaded: None,
             object_direct: None,
@@ -2400,20 +2404,54 @@ impl Shadow {
             }
             buffer
         });
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken {
+            crate::copyback::readbacks::of(start as usize, len as usize)
+        } else {
+            None
+        };
+        // `LARP_REBAR_TAKEN`: back non-readback taken buffers (`wcheap`)
+        // directly in ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM and write directly
+        // on the CPU in `owned_upload`, eliminating taken-buffer staging copies
+        // and `copy_fence` stalls. Enabled by default when the adapter supports
+        // `GPUUploadHeapSupported`; set `LARP_REBAR_TAKEN=0` to disable.
+        static REBAR_TAKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_rebar = taken
+            && readback.is_none()
+            && *REBAR_TAKEN.get_or_init(|| {
+                !matches!(
+                    std::env::var("LARP_REBAR_TAKEN").ok().as_deref().map(str::trim),
+                    Some("0" | "off" | "false")
+                )
+            });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
-            Some(buffer)
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+        let mut mapped = 0usize;
+        let buffer = if use_rebar
+            && let Some((b, ptr)) = host()?.uav_buffer_gpu_upload(crate::hostmem::Pool::Copies, size)
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "taken buffers: direct ReBAR GPU_UPLOAD VRAM (LARP_REBAR_TAKEN=1); zero staging copies, zero copy-queue sync"
+                );
+            });
+            mapped = ptr as usize;
+            b
+        } else {
+            let pooled = pooled.or_else(|| {
+                let (heap, offset, placed) = crate::ownedslab::place(size)?;
+                let buffer = host()?
+                    .owned_title_buffer(size, Some((&heap, offset)))
+                    .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                slab = Some(placed);
+                Some(buffer)
+            });
+            match pooled {
+                Some(buffer) => buffer,
+                None => host()?.owned_title_buffer(size, None)?,
+            }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2423,7 +2461,8 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.fed_mapped = mapped;
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2432,7 +2471,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2464,27 +2503,40 @@ impl Shadow {
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
-        // `LARP_HEAP_DIRECT=1` (opt-in, default off): in card memory the CPU
-        // maps, announcements written in place (`crate::heapfeed`); else, or
-        // where that cannot be had, the card's own memory fed through the
-        // copy queue.
-        let mapped = crate::heapfeed::direct_wanted()
-            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size))
-            .flatten();
-        let (buffer, heap, mapped) = match mapped {
-            Some((buffer, heap, data)) => (buffer, heap, data as usize),
-            None => {
-                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
-                (buffer, heap, 0)
+        // `LARP_HEAP_DIRECT=1` (opt-in, default off): upstream direct path;
+        // otherwise `LARP_REBAR_FED_HEAP` backs the fed graphics heap in ReBAR
+        // `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM by default when supported.
+        let (buffer, heap, lines_mapped, fed_mapped) = if crate::heapfeed::direct_wanted() {
+            match host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size) {
+                Some((buffer, heap, data)) => (buffer, heap, data as usize, 0),
+                None => {
+                    let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+                    (buffer, heap, 0, 0)
+                }
+            }
+        } else {
+            let rebar = !matches!(
+                std::env::var("LARP_REBAR_FED_HEAP").ok().as_deref().map(str::trim),
+                Some("0" | "off" | "false")
+            );
+            if rebar
+                && let Some((b, h, ptr)) = host.uav_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size)
+            {
+                (b, h, 0, ptr as usize)
+            } else {
+                let (b, h) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+                (b, h, 0, 0)
             }
         };
+        crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
+        shadow.fed_mapped = fed_mapped;
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped: lines_mapped });
         Some(shadow)
     }
 
@@ -2604,17 +2656,36 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
-        // maps, written in place at closes ([`objdirect`]); else, or where it
-        // cannot be made, as before.
-        let direct = if crate::bufobj::direct_wanted() {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+        let host = host()?;
+        // `LARP_OBJECT_DIRECT=1` (opt-in, default off): upstream direct path;
+        // otherwise `LARP_REBAR_BUFOBJ` backs buffer objects in ReBAR
+        // `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM by default when supported.
+        let (buffer, object_direct, mapped) = if crate::bufobj::direct_wanted() {
+            match host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true) {
+                Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), 0),
+                None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, 0),
+            }
         } else {
-            None
-        };
-        let (buffer, object_direct) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map)))),
-            None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+            static REBAR_BUFOBJ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let rebar = *REBAR_BUFOBJ.get_or_init(|| {
+                !matches!(
+                    std::env::var("LARP_REBAR_BUFOBJ").ok().as_deref().map(str::trim),
+                    Some("0" | "off" | "false")
+                )
+            });
+            if rebar
+                && let Some((b, ptr)) = host.uav_buffer_gpu_upload(crate::hostmem::Pool::Copies, size)
+            {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "buffer objects: direct ReBAR GPU_UPLOAD VRAM (LARP_REBAR_BUFOBJ=1); zero staging copies, zero copy-queue sync"
+                    );
+                });
+                (b, None, ptr as usize)
+            } else {
+                (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, 0)
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2622,6 +2693,7 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.fed_mapped = mapped;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4497,6 +4569,42 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     // allow it (falls through to the queued upload otherwise).
     if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
         return;
+    }
+    if shadow.fed_mapped != 0 {
+        // Direct ReBAR GPU_UPLOAD VRAM write (`LARP_REBAR_BUFOBJ` / `LARP_REBAR_TAKEN`):
+        // bypass staging allocation, `OWNED_SENDS`, and `copy_queue` / `copy_fence`.
+        // SAFETY: `fed_mapped` is a persistently mapped `GPU_UPLOAD` buffer of
+        // at least `shadow.len` bytes alive for the lifetime of `shadow`.
+        let into = unsafe { std::slice::from_raw_parts_mut(shadow.fed_mapped as *mut u8, shadow.len as usize) };
+        if let Some(object) = &shadow.uploaded {
+            let why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; shadow.len as usize];
+                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                    beside.fill(0);
+                }
+                into.copy_from_slice(&beside);
+                crate::bufobj::sent(object, why, &beside);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+                crate::bufobj::sent(object, why, into);
+            }
+            return;
+        }
+        if shadow.readback.is_none() {
+            if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            return;
+        }
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {

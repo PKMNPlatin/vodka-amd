@@ -209,6 +209,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // auto, or the major version: 4, 3 or 3.1, with or without `fsr`.
+        Target::FsrVersion => match text.trim().to_ascii_lowercase().replace(' ', "").as_str() {
+            "auto" | "0" => Some(0.0),
+            "4" | "fsr4" => Some(4.0),
+            "3" | "3.1" | "fsr3" | "fsr3.1" => Some(3.0),
+            _ => None,
+        },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
@@ -267,6 +274,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FsrVersion => larp_gpu::ffx::ask_version(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -301,6 +309,7 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::FsrVersion => larp_gpu::ffx::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr => larp_gpu::hdr::status(),
@@ -632,6 +641,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrVersion
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::ScreenEffect(_)
@@ -668,6 +678,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrVersion
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::ScreenEffect(_)
@@ -781,6 +792,9 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(v),
                         o.number(was)
                     ));
+                }
+                if o.def.key == "frame_rate" && first && v > 60.0 {
+                    larp_gpu::frame::apply_live_fps(Some(v.round() as u32));
                 }
                 if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
                     println!(

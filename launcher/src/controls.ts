@@ -453,6 +453,7 @@ export const upscalingTabFields: string[] = [
   'upscaler_sharpener',
   'frame_generation',
   'frame_generator',
+  'fsr_version',
   'useMfgUnlocker',
   'reflex',
 ]
@@ -493,6 +494,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
+  fsr_version: 'Auto uses the newest FSR your GPU supports. FSR 4 (ML) upscales on Radeon RX 6000+ and Ryzen AI; its frame generation needs RX 9000. FSR 3.1 is lighter. Applies on next launch.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
@@ -530,6 +532,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+    { value: '120', label: '120' },
+    { value: '144', label: '144' },
+    { value: '240', label: '240' },
+    { value: '280', label: '280' },
+    { value: 'unlimited', label: 'Unlimited', matches: ['unlimited', '300'] },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },
@@ -557,6 +564,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+  ],
+  fsr_version: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'fsr 4', label: 'FSR 4' },
+    { value: 'fsr 3.1', label: 'FSR 3.1' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },

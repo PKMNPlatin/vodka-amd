@@ -369,6 +369,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV globally coherent (`Lower`: threads handing data across group barriers).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -458,6 +460,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -743,6 +746,30 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        let first_lane = super::lower::heap_first_lane_enabled();
+        self.heap_handle_with_first_lane(block, index, sampler, nonuniform, props, first_lane)
+    }
+
+    fn heap_handle_with_first_lane(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        first_lane: bool,
+    ) -> V {
+        let is_scalarized = first_lane
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs();
+        let index = if is_scalarized {
+            self.flags |= flags::WAVE_OPS;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -787,6 +814,8 @@ impl Shader {
         } else {
             props.0
         };
+        // a UAV of a program of coherent views: globally coherent (bit 14)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         self.annotate(block, h, props0, props.1)
     }
 
@@ -1199,6 +1228,9 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         self.m.single_latches();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1452,5 +1484,51 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+}
+
+#[cfg(test)]
+mod heap_first_lane_tests {
+    use super::*;
+    use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
+
+    #[test]
+    fn on_by_default_on_windows_amd_only_and_overridable() {
+        let cases = [
+            (true, false, None, true),
+            (true, true, None, false),
+            (false, false, None, false),
+            (true, false, Some("  "), true),
+            (true, false, Some(" 0 "), false),
+            (true, true, Some("1"), true),
+            (false, false, Some(" 1 "), true),
+        ];
+        for (is_amd, is_wine, asked, expected) in cases {
+            assert_eq!(heap_first_lane_for(is_amd, is_wine, asked), expected, "{is_amd} {is_wine} {asked:?}");
+        }
+    }
+
+    fn reads_first_lane(pixel: bool, constant: bool, nonuniform: bool, first_lane: bool, paired: bool) -> bool {
+        let mut shader = Shader::new(pixel);
+        let entry = shader.entry;
+        let zero = shader.m.i32(0);
+        let index = if constant {
+            shader.m.i32(42)
+        } else {
+            shader.op(entry, "threadId.i32", Attr::ReadNone, shader.t.i32, 93, &[zero])
+        };
+        let mut handle = || shader.heap_handle_with_first_lane(entry, index, false, nonuniform, (11, 0), first_lane);
+        if paired { with_lane_pairs(handle) } else { handle() };
+        shader.flags & flags::WAVE_OPS != 0
+    }
+
+    #[test]
+    fn only_uniform_computed_pixel_indices_read_the_first_lane() {
+        assert!(reads_first_lane(true, false, false, true, false));
+        assert!(!reads_first_lane(true, false, false, false, false), "off");
+        assert!(!reads_first_lane(true, false, true, true, false), "non-uniform");
+        assert!(!reads_first_lane(true, true, false, true, false), "constant");
+        assert!(!reads_first_lane(false, false, false, true, false), "compute");
+        assert!(!reads_first_lane(true, false, false, true, true), "lane pairs");
     }
 }

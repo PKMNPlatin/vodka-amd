@@ -255,6 +255,11 @@ impl Context {
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
+        let chosen = ffx::chosen(ffx::CREATE_FRAMEGENERATION);
+        let mut pinned = ffx::OverrideVersion::new(chosen.as_ref().map_or(0, |(id, _)| *id));
+        if chosen.is_some() {
+            backend.header.next = &mut pinned.header;
+        }
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
         let mut desc = CreateDesc {

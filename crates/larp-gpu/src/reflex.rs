@@ -58,6 +58,10 @@
 //! where the host device is sure to be there. Under Proton NVAPI is not
 //! loaded at all while the mode stays off; on Windows the driver profile
 //! has loaded it before the device (`crate::nvprofile`).
+//!
+//! Without NVAPI the same places drive AMD's Anti-Lag 2 ([`crate::antilag`]):
+//! its sleep at the tick, its end of frame at the present, and with frame
+//! generation each shown picture's kind ([`frame_generated`]).
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -136,6 +140,8 @@ pub enum Mode {
 /// NVAPI's calls, or why there are none; looked for when the mode is first
 /// asked to be on.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
+/// AMD's Anti-Lag 2, or why there is none; looked for where NVAPI is not there.
+static AMD: OnceLock<Result<crate::antilag::Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
@@ -161,9 +167,12 @@ pub fn status() -> String {
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
-    match API.get() {
-        Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
-        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
+    let on = wanted != Mode::Off as u8;
+    match (API.get(), AMD.get()) {
+        (Some(Err(_)), Some(Ok(_))) if on && ACTIVE.load(Relaxed) => "Through AMD Anti-Lag 2.".to_owned(),
+        (Some(Err(nvapi)), Some(Err(amd))) if on => format!("Not there: {nvapi}; {amd}."),
+        (Some(Err(why)), None) if on => format!("Not there: {why}."),
+        _ if on && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
         _ => String::new(),
     }
 }
@@ -183,6 +192,7 @@ fn reflex_with_xefg() -> bool {
 enum Backend {
     Nvapi(&'static Api),
     Streamline,
+    Amd(&'static crate::antilag::Api),
 }
 
 /// Effective Reflex mode:
@@ -224,7 +234,10 @@ fn api() -> Option<Backend> {
     if crate::streamline::active() {
         return Some(Backend::Streamline);
     }
-    API.get()?.as_ref().ok().map(Backend::Nvapi)
+    match API.get()? {
+        Ok(api) => Some(Backend::Nvapi(api)),
+        Err(_) => AMD.get()?.as_ref().ok().map(Backend::Amd),
+    }
 }
 
 /// The frame the present being made carries (0: none), for its constants
@@ -264,12 +277,7 @@ fn give(wanted: u8) {
     let api = if on { Some(API.get_or_init(load)) } else { API.get() };
     let active = match api {
         None => false,
-        Some(Err(why)) => {
-            if on {
-                tracing::info!("Reflex: not available: {why}");
-            }
-            false
-        }
+        Some(Err(why)) => give_amd(on, why),
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
             let mut mode = SleepMode {
@@ -302,6 +310,35 @@ fn give(wanted: u8) {
     };
     ACTIVE.store(active, Relaxed);
     GIVEN.store(wanted, Relaxed);
+}
+
+/// The mode given to AMD's driver where NVAPI is not there (`nvapi`: why); whether it is on.
+fn give_amd(on: bool, nvapi: &str) -> bool {
+    // Off with Anti-Lag 2 never loaded: nothing to tell the driver.
+    let amd = if on { Some(AMD.get_or_init(crate::antilag::load)) } else { AMD.get() };
+    match amd {
+        None => false,
+        Some(Err(why)) => {
+            if on {
+                tracing::info!("Reflex: not available: {nvapi}; Anti-Lag 2: not available: {why}");
+            }
+            false
+        }
+        Some(Ok(api)) => {
+            if !api.set(on) {
+                tracing::warn!("Anti-Lag 2: the driver refused the mode");
+                false
+            } else if on {
+                tracing::info!(
+                    "Anti-Lag 2: on in Reflex's place; the update thread sleeps before each game tick for as long as AMD's driver says"
+                );
+                true
+            } else {
+                tracing::info!("Anti-Lag 2: off");
+                false
+            }
+        }
+    }
 }
 
 /// NVAPI's one export, which takes a function's number and returns the
@@ -426,6 +463,8 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
             // SAFETY: the host device and a structure of the version it names.
             unsafe { (api.marker)(api.device as *mut c_void, &mut marker) == 0 }
         }
+        // (its one marker: the frame's work is in, its present next)
+        Backend::Amd(api) => !matches!(kind, Kind::SubmitEnd) || api.end_of_frame(),
     };
     if !given {
         REFUSED.fetch_add(1, Relaxed);
@@ -445,6 +484,7 @@ pub fn tick_begin() {
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
             // SAFETY: the host device.
             Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+            Backend::Amd(api) => api.sleep(),
         };
         if !slept_ok {
             REFUSED.fetch_add(1, Relaxed);
@@ -526,6 +566,18 @@ pub(crate) fn present_begin() -> u64 {
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
     frame
+}
+
+/// With frame generation, just before each present of the swap chain: whether its picture
+/// is a generated one. Anti-Lag 2 counts frames by these.
+pub(crate) fn frame_generated(generated: bool) {
+    // Reads only: the mode is given by the title's threads, not the pacer's
+    let is_amd = ACTIVE.load(Relaxed) && !crate::streamline::active() && matches!(API.get(), Some(Err(_)));
+    if let Some(Ok(api)) = AMD.get().filter(|_| is_amd)
+        && !api.frame_type(generated)
+    {
+        REFUSED.fetch_add(1, Relaxed);
+    }
 }
 
 /// The present [`present_begin`] opened has been made.

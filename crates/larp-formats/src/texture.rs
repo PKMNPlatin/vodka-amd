@@ -877,27 +877,31 @@ impl Layout {
         }
 
         let slice_stride = self.slice_stride(m);
-        if m.tail.is_some() {
-            // Use the same coordinates as offset() for mips sharing the tail block.
-            for z in 0..depth {
-                let (s, inner) = self.split(first + z);
-                let base = u64::from(s) * slice_stride + m.offset;
-                let linear_z = z as usize * depth_pitch;
-                for y in 0..m.height {
-                    let tiled_row = base + self.row(m, y, inner);
-                    let linear_row = linear_z + y as usize * row_pitch;
-                    for x in 0..m.width {
-                        let tiled = (tiled_row + self.column(m, x)) as usize;
-                        copy_run::<DETILE>(src, dst, tiled, linear_row + x as usize * n, n);
-                    }
-                }
-            }
-            return Ok(());
-        }
-
         let table = self.table.ok_or(Error::Unsupported)?.0;
         let block_log2 = self.alignment.trailing_zeros();
         let block_bytes = self.alignment as usize;
+
+        if let Some(tail) = m.tail {
+            // Mip tails lie inside a single block of `block_bytes` at a
+            // `(tx, ty, tz)` origin aligned to `table.run_elems` and strip rows.
+            let [tx, ty, tz] = [tail.x as usize, tail.y as usize, tail.z as usize];
+            for z in 0..depth {
+                let (s, inner) = self.split(first + z);
+                let base = (u64::from(s) * slice_stride + m.offset) as usize;
+                let z_off = table.axes[2][tz + inner as usize] as usize;
+                let block = BlockCopy {
+                    block_start: base,
+                    block_bytes,
+                    lin_base: z as usize * depth_pitch,
+                    row_pitch,
+                    elem_bytes: n,
+                    z_off,
+                    table,
+                };
+                copy_block::<DETILE>(src, dst, &block, tx, ty, m.width as usize, m.height as usize, block_log2);
+            }
+            return Ok(());
+        }
 
         // Process one macro-tile at a time so each block stays hot in L1/L2
         // cache, bounds are checked once per block, and adjacent rows sharing
@@ -932,7 +936,7 @@ impl Layout {
                     z_off,
                     table,
                 };
-                copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
+                copy_block::<DETILE>(src, dst, &block, 0, 0, tile_w, tile_h, block_log2);
             }
         };
 
@@ -1049,41 +1053,53 @@ fn copy_run<const DETILE: bool>(
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn copy_block<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
     block: &BlockCopy<'_>,
+    tx: usize,
+    ty: usize,
     tile_w: usize,
     tile_h: usize,
     block_log2: u32,
 ) {
     let table = block.table;
+    debug_assert!(tx.is_multiple_of(table.run_elems));
+    let col_start = tx / table.run_elems;
     let full_cols = tile_w / table.run_elems;
     let rem_start = full_cols * table.run_elems;
     let mut ly = 0usize;
 
     if full_cols > 0 {
-        let col_strips = &table.col_strips[..full_cols.min(table.col_strips.len())];
+        let col_end = col_start + full_cols;
+        let col_strips = if col_end <= table.col_strips.len() {
+            &table.col_strips[col_start..col_end]
+        } else {
+            &[]
+        };
         let strip_ok = !col_strips.is_empty()
             && match table.strip {
-                StripKind::Rows4x16 | StripKind::Rows2x32 => block.z_off.is_multiple_of(64),
-                StripKind::Rows2x16 => block.z_off.is_multiple_of(32),
+                StripKind::Rows4x16 => tile_h >= 4 && ty.is_multiple_of(4) && block.z_off.is_multiple_of(64),
+                StripKind::Rows2x32 => tile_h >= 2 && ty.is_multiple_of(2) && block.z_off.is_multiple_of(64),
+                StripKind::Rows2x16 => tile_h >= 2 && ty.is_multiple_of(2) && block.z_off.is_multiple_of(32),
                 StripKind::SingleRow => false,
             };
         if strip_ok {
             ly = match block_log2 {
-                16 => copy_strips::<1024, 2048, DETILE>(src, dst, block, tile_h, col_strips),
-                12 => copy_strips::<64, 128, DETILE>(src, dst, block, tile_h, col_strips),
-                8 => copy_strips::<4, 8, DETILE>(src, dst, block, tile_h, col_strips),
+                16 => copy_strips::<1024, 2048, DETILE>(src, dst, block, ty, tile_h, col_strips),
+                12 => copy_strips::<64, 128, DETILE>(src, dst, block, ty, tile_h, col_strips),
+                8 => copy_strips::<4, 8, DETILE>(src, dst, block, ty, tile_h, col_strips),
                 _ => 0,
             };
         }
 
         // Remaining rows (bottom edge or SingleRow patterns) in `run_bytes` chunks.
-        let col_runs = &table.col_runs[..full_cols];
+        let col_runs = &table.col_runs[col_start..col_end];
         let row_bytes = full_cols * table.run_bytes;
         while ly < tile_h {
-            let yz = (table.axes[1][ly] as usize) | block.z_off;
+            let yz = (table.axes[1][ty + ly] as usize) | block.z_off;
             let lin_row = block.lin_base + ly * block.row_pitch;
             match table.run_bytes {
                 32 => copy_row_runs::<32, DETILE>(
@@ -1124,7 +1140,7 @@ fn copy_block<const DETILE: bool>(
                 ),
                 _ => {
                     for x in 0..rem_start {
-                        let off = block.block_start + ((table.axes[0][x] as usize) | yz);
+                        let off = block.block_start + ((table.axes[0][tx + x] as usize) | yz);
                         copy_run::<DETILE>(
                             src,
                             dst,
@@ -1139,29 +1155,73 @@ fn copy_block<const DETILE: bool>(
         }
     }
 
-    // Trailing partial-run elements on the rightmost column of an unaligned width.
+    // Trailing partial-run elements lie inside one contiguous aligned `run_elems` slice.
     if rem_start < tile_w {
-        for y in 0..tile_h {
-            let yz = (table.axes[1][y] as usize) | block.z_off;
-            let lin_row = block.lin_base + y * block.row_pitch;
-            for x in rem_start..tile_w {
-                let off = block.block_start + ((table.axes[0][x] as usize) | yz);
-                copy_run::<DETILE>(
-                    src,
-                    dst,
-                    off,
-                    lin_row + x * block.elem_bytes,
-                    block.elem_bytes,
-                );
+        let x_off = table.axes[0][tx + rem_start] as usize;
+        let rem_lin = block.lin_base + rem_start * block.elem_bytes;
+        let rem_bytes = (tile_w - rem_start) * block.elem_bytes;
+        match rem_bytes {
+            1 => copy_rem_fixed::<1, DETILE>(src, dst, block, ty, tile_h, x_off, rem_lin),
+            2 => copy_rem_fixed::<2, DETILE>(src, dst, block, ty, tile_h, x_off, rem_lin),
+            4 => copy_rem_fixed::<4, DETILE>(src, dst, block, ty, tile_h, x_off, rem_lin),
+            8 => copy_rem_fixed::<8, DETILE>(src, dst, block, ty, tile_h, x_off, rem_lin),
+            _ => {
+                for y in 0..tile_h {
+                    let yz = (table.axes[1][ty + y] as usize) | block.z_off;
+                    copy_run::<DETILE>(
+                        src,
+                        dst,
+                        block.block_start + (x_off | yz),
+                        rem_lin + y * block.row_pitch,
+                        rem_bytes,
+                    );
+                }
             }
         }
     }
 }
 
+#[inline(always)]
+fn copy_rem_fixed<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    block: &BlockCopy<'_>,
+    ty: usize,
+    tile_h: usize,
+    x_off: usize,
+    rem_lin: usize,
+) {
+    let shift = N.trailing_zeros();
+    let x_chunk = (x_off | block.z_off) >> shift;
+    let block_end = block.block_start + block.block_bytes;
+    let ys = &block.table.axes[1][ty..ty + tile_h];
+    if DETILE {
+        let tiled = src[block.block_start..block_end].as_chunks::<N>().0;
+        let mask = tiled.len() - 1;
+        for (y, &y_off) in ys.iter().enumerate() {
+            let idx = x_chunk | ((y_off as usize) >> shift);
+            debug_assert!(idx < tiled.len());
+            let row = rem_lin + y * block.row_pitch;
+            dst[row..row + N].copy_from_slice(&tiled[idx & mask]);
+        }
+    } else {
+        let tiled = dst[block.block_start..block_end].as_chunks_mut::<N>().0;
+        let mask = tiled.len() - 1;
+        for (y, &y_off) in ys.iter().enumerate() {
+            let idx = x_chunk | ((y_off as usize) >> shift);
+            debug_assert!(idx < tiled.len());
+            let row = rem_lin + y * block.row_pitch;
+            tiled[idx & mask].copy_from_slice(&src[row..row + N]);
+        }
+    }
+}
+
+#[inline(always)]
 fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
     block: &BlockCopy<'_>,
+    ty: usize,
     tile_h: usize,
     col_strips: &[u16],
 ) -> usize {
@@ -1174,7 +1234,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             if DETILE {
                 let tile64 = src[block.block_start..block_end].as_chunks::<64>().0;
                 while ly < end {
-                    let y_line = ((table.axes[1][ly] as usize) | block.z_off) >> 6;
+                    let y_line = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 6;
                     detile_strip_4x16::<LINES64>(
                         tile64,
                         col_strips,
@@ -1187,7 +1247,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             } else {
                 let tile64 = dst[block.block_start..block_end].as_chunks_mut::<64>().0;
                 while ly < end {
-                    let y_line = ((table.axes[1][ly] as usize) | block.z_off) >> 6;
+                    let y_line = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 6;
                     tile_strip_4x16::<LINES64>(
                         tile64,
                         col_strips,
@@ -1204,7 +1264,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             if DETILE {
                 let tile64 = src[block.block_start..block_end].as_chunks::<64>().0;
                 while ly < end {
-                    let y_line = ((table.axes[1][ly] as usize) | block.z_off) >> 6;
+                    let y_line = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 6;
                     detile_strip_2::<64, 32, LINES64>(
                         tile64,
                         col_strips,
@@ -1217,7 +1277,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             } else {
                 let tile64 = dst[block.block_start..block_end].as_chunks_mut::<64>().0;
                 while ly < end {
-                    let y_line = ((table.axes[1][ly] as usize) | block.z_off) >> 6;
+                    let y_line = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 6;
                     tile_strip_2::<64, 32, LINES64>(
                         tile64,
                         col_strips,
@@ -1234,7 +1294,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             if DETILE {
                 let tile32 = src[block.block_start..block_end].as_chunks::<32>().0;
                 while ly < end {
-                    let y_chunk = ((table.axes[1][ly] as usize) | block.z_off) >> 5;
+                    let y_chunk = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 5;
                     detile_strip_2::<32, 16, CHUNKS32>(
                         tile32,
                         col_strips,
@@ -1247,7 +1307,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             } else {
                 let tile32 = dst[block.block_start..block_end].as_chunks_mut::<32>().0;
                 while ly < end {
-                    let y_chunk = ((table.axes[1][ly] as usize) | block.z_off) >> 5;
+                    let y_chunk = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 5;
                     tile_strip_2::<32, 16, CHUNKS32>(
                         tile32,
                         col_strips,

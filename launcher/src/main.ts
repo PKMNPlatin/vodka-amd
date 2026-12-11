@@ -344,6 +344,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
   }
+  if (key === 'fsr_version') {
+    const upscalerUsesFsr = up !== 'off' && up !== 'dlss' && up !== 'xess'
+    const generatorUsesFsr = !fgOff && gen !== 'dlss' && gen !== 'xess'
+    if (!upscalerUsesFsr && !generatorUsesFsr) {
+      return { disabled: true, offHint: 'Only when Upscaler or Frame Generator is set to FSR or Auto.' }
+    }
+  }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }

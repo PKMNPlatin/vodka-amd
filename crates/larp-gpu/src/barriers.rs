@@ -1035,6 +1035,7 @@ impl Read {
         for g in &mut self.kept {
             if !g.global_takes() {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
+                self.orders_indirect |= g.orders_indirect();
                 self.any_access += 1;
             }
         }
@@ -1429,37 +1430,29 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
 }
 
-/// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let on_compute = crate::queues::async_compute()
-        && unsafe { list7.GetType() }
-            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    if on_compute {
-        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
-        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
-        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
-        let mut count = 0;
-        if !g.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: g.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
-            };
-            count += 1;
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
+const SYNC_TRIGGERS_PFP: u32 = SYNC_ALL | SYNC_DRAW | SYNC_INDEX_INPUT | SYNC_EXECUTE_INDIRECT;
+const PFP_SYNC_GLOBAL: Global = Global {
+    sync: [SYNC_INDEX_INPUT, SYNC_INDEX_INPUT],
+    access: [ACCESS_INDEX_BUFFER, ACCESS_INDEX_BUFFER],
+};
+
+/// `LARP_BARRIER_PFP_SYNC=1`: opt-in RDNA2 (GFX10.3) Mesa 26.3+ RADV
+/// workaround. Mesa 26.3 removed unconditional `PFP_SYNC_ME` from GFX10 cache
+/// flushes unless `dstStageMask` includes a PFP-consuming stage (`INDEX_INPUT`,
+/// `DRAW_INDIRECT`, etc.). Off by default; zero cost when unset.
+pub(crate) fn pfp_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_BARRIER_PFP_SYNC").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("barriers: RDNA2 Mesa 26.3+ PFP_SYNC_ME workaround enabled (LARP_BARRIER_PFP_SYNC=1)");
         }
-        if !t.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: t.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        // SAFETY: an open compute list; `g` and `t` outlive the call.
-        unsafe { list7.Barrier(&groups[..count]) };
-        return;
-    }
+        on
+    })
+}
+
+fn record_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1482,6 +1475,51 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
     // call, and the textures they borrow are held by the caller.
     unsafe { list7.Barrier(&groups[..count]) };
+}
+
+/// One `Barrier` call of the global barriers `globals` and the texture
+/// barriers `textures` (not both empty), a group of each kind there is.
+fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let on_compute = crate::queues::async_compute()
+        && unsafe { list7.GetType() }
+            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if on_compute {
+        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
+        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
+        record_raw(list7, &g, &t);
+        return;
+    }
+    if pfp_sync() {
+        thread_local! {
+            static PFP_GLOBALS: std::cell::RefCell<Vec<Global>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        PFP_GLOBALS.with_borrow_mut(|pg| {
+            pg.clear();
+            let mut has_pfp = false;
+            for &g in globals {
+                if (g.sync[1] & SYNC_TRIGGERS_PFP) != 0 {
+                    has_pfp = true;
+                }
+                pg.push(g);
+            }
+            if !has_pfp {
+                if let Some(last) = pg.iter_mut().rev().find(|g| g.sync[1] != SYNC_NONE && (g.sync[1] & SYNC_SPLIT) == 0) {
+                    last.sync[1] |= SYNC_INDEX_INPUT;
+                    last.access[1] |= ACCESS_INDEX_BUFFER;
+                } else {
+                    pg.push(PFP_SYNC_GLOBAL);
+                }
+            }
+            record_raw(list7, pg, textures);
+            // Layout-changing or large (>64) texture barrier batches can split
+            // in vkd3d-proton; append a trailing PFP_SYNC_GLOBAL on DIRECT.
+            if textures.len() > 64 || textures.iter().any(|t| t.layout[0] != t.layout[1]) {
+                record_raw(list7, &[PFP_SYNC_GLOBAL], &[]);
+            }
+        });
+        return;
+    }
+    record_raw(list7, globals, textures);
 }
 
 /// One title barrier call, in its original order and group boundaries.

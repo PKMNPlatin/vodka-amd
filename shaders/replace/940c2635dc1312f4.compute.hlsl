@@ -192,8 +192,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint maskAmt  = select(checkerboardMode != 0u, 2u, 6u);
     uint tileIdx  = tilesW * tilesH + (groupId >> shiftAmt);
 
-    Buffer<float4> tileListBuf = ResourceDescriptorHeap[min(tab1_000.y, NULL_VIEW_SLOT)];
-    uint tileWord = WaveReadLaneFirst(asuint(tileListBuf[min(tileIdx, BUF_MAX_INDEX)].x));
+    Buffer<uint4> tileListBuf = ResourceDescriptorHeap[min(tab1_000.y, NULL_VIEW_SLOT)];
+    uint tileWord = WaveReadLaneFirst(tileListBuf[min(tileIdx, BUF_MAX_INDEX)].x);
 
     uint localX = ((groupId << 3u) & 8u) + gtid.x;
     uint localY = ((groupId & maskAmt) << 1u) + gtid.y;
@@ -225,8 +225,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         uint2 tileEnable = cbTileCheck.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
         if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
         {
-            Texture2D<float4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1792u), NULL_VIEW_SLOT)];
-            doClear = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
+            Texture2D<uint4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1792u), NULL_VIEW_SLOT)];
+            doClear = (tileMaskTex.Load(int3(pix >> 4u, 0)).x != 0u);
         }
     }
 
@@ -235,8 +235,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     {
         if (packFlag != 0u)
         {
-            RWTexture2D<float4> outDiffP = ResourceDescriptorHeap[min(tab1_448.y, NULL_VIEW_SLOT)];
-            outDiffP[pix] = 0.0f;
+            RWTexture2D<uint4> outDiffP = ResourceDescriptorHeap[min(tab1_448.y, NULL_VIEW_SLOT)];
+            outDiffP[pix] = 0u;
         }
         else
         {
@@ -288,8 +288,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     ByteAddressBuffer envBuf = open_raw_word(tab0_896.w, envBase);
 
     uint2 tab0_2496 = t_tables.Load2(t0Base + 312u); // +2496 gbufDTex, +2528 probeAtlasTex
-    Texture2D<float4> gbufMatTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1856u), NULL_VIEW_SLOT)];
-    uint  gbufMatY    = asuint(gbufMatTex.Load(int3(fullPix, 0)).y);
+    Texture2D<uint4> gbufMatTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1856u), NULL_VIEW_SLOT)];
+    uint  gbufMatY    = gbufMatTex.Load(int3(fullPix, 0)).y;
     bool  isFoliage   = ((gbufMatY >> 3u) & 1u) != 0u;
     float foliageMask = select(isFoliage, 1.0f, 0.0f);
 
@@ -395,9 +395,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 hfTint = lerp(1.0f, tintC, tMask * (1.0f - tHeight));
 
     uint3 tab0_1472 = t_tables.Load3(t0Base + 184u); // +1472 probeAgeBuf, +1536 noiseBuf
-    Buffer<float4> noiseBuf = ResourceDescriptorHeap[min(tab0_1472.z, NULL_VIEW_SLOT)];
+    Buffer<uint4> noiseBuf = ResourceDescriptorHeap[min(tab0_1472.z, NULL_VIEW_SLOT)];
     uint noiseIdx  = (pixX & 127u) | ((pixY << 7u) & 16256u) | ((frameIndex << 14u) & 114688u);
-    uint noiseWord = asuint(noiseBuf[noiseIdx].x);
+    uint noiseWord = noiseBuf[noiseIdx].x;
     float2 bnXY    = ((float2(noiseWord & 255u, (noiseWord >> 8u) & 255u) + 0.5f) * 0.00390625f) * 2.0f - 1.0f;
     uint   bnZBits = asuint(((float)((noiseWord >> 16u) & 255u) + 0.5f) * 0.00390625f);
 
@@ -643,7 +643,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     [branch]
     if (hasTrans & any(transTint > 0.0f))
     {
-        Buffer<float4> transProbeBuf = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
+        Buffer<uint4> transProbeBuf = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
         float3 transAcc  = 0.0f;
         float  transWSum = 0.0f;
         float3 transFb   = 0.0f;
@@ -663,7 +663,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             bool active = select(isFb, transWSum == 0.0f, pw > 0.0f);
             if (active)
             {
-                float3 rgb = unpack_rgb9e5(asuint(transProbeBuf[min(asuint(pid), BUF_MAX_INDEX)].x));
+                float3 rgb = unpack_rgb9e5(transProbeBuf[min(asuint(pid), BUF_MAX_INDEX)].x);
                 if (isFb)
                 {
                     transFb = rgb;
@@ -728,8 +728,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 diffFinal = (diffIrr * hfTint) * expCur.y;
     if (packFlag != 0u)
     {
-        RWTexture2D<float4> outDiffP = ResourceDescriptorHeap[min(tab1_448.y, NULL_VIEW_SLOT)];
-        outDiffP[pix] = asfloat(pack_rgb9e5(diffFinal)).xxxx;
+        RWTexture2D<uint4> outDiffP = ResourceDescriptorHeap[min(tab1_448.y, NULL_VIEW_SLOT)];
+        outDiffP[pix] = pack_rgb9e5(diffFinal).xxxx;
     }
     else
     {
@@ -739,19 +739,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     // 11. Store GI roughness/probe-age metadata.
     const uint probeMetaIdx = min(asuint(selectedProbe), BUF_MAX_INDEX);
-    Buffer<float4> probeAgeBuf = ResourceDescriptorHeap[min(tab0_1472.x, NULL_VIEW_SLOT)];
-    uint  ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
+    Buffer<uint4> probeAgeBuf = ResourceDescriptorHeap[min(tab0_1472.x, NULL_VIEW_SLOT)];
+    uint  ageByte = probeAgeBuf[probeMetaIdx].y;
     float agePow  = asfloat(cbMain.Load(min(cbMainBase + 128u, RAW_MAX_OFFSET)));
     float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
 
     float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
     uint  metaWord = select(noProbeFound, 128u, 0u) | ((uint)(7.0f * bentDotN) << 4u) | (uint)(15.0f * ageVal);
-    RWTexture2D<float4> outMetaTex = ResourceDescriptorHeap[min(tab1_320.y, NULL_VIEW_SLOT)];
-    outMetaTex[pix] = float4(asfloat(metaWord), 0.0f, 0.0f, 0.0f);
+    RWTexture2D<uint4> outMetaTex = ResourceDescriptorHeap[min(tab1_320.y, NULL_VIEW_SLOT)];
+    outMetaTex[pix] = uint4(metaWord, 0u, 0u, 0u);
 
     // 12. Specular octahedral probe atlas lookups (unified [loop] sharing tangent basis & probe header).
-    Texture2D<float4> giFlagsTex = ResourceDescriptorHeap[min(table_word_at(t1Base, 256u), NULL_VIEW_SLOT)];
-    uint giFlags = asuint(giFlagsTex.Load(int3(pix, 0)).y);
+    Texture2D<uint4> giFlagsTex = ResourceDescriptorHeap[min(table_word_at(t1Base, 256u), NULL_VIEW_SLOT)];
+    uint giFlags = giFlagsTex.Load(int3(pix, 0)).y;
     const bool doSpec1   = (giFlags & 4u) != 0u;
     const bool doSpec2   = ((giFlags >> 3u) & 1u) != 0u;
     const bool isEvenPix = ((pixX | pixY) & 1u) == 0u;
@@ -870,8 +870,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), posRel.z);
 
         float invRange = asfloat(cbTile.Load(min(cbTileBase + 2764u, RAW_MAX_OFFSET))); // +2752 .w
-        Buffer<float4> probeColorBuf = ResourceDescriptorHeap[min(tab1_000.x, NULL_VIEW_SLOT)];
-        uint p16 = asuint(probeColorBuf[probeMetaIdx].x);
+        Buffer<uint4> probeColorBuf = ResourceDescriptorHeap[min(tab1_000.x, NULL_VIEW_SLOT)];
+        uint p16 = probeColorBuf[probeMetaIdx].x;
 
         float c0 = saturate((float)(p16 & 63u) * 0.0158730168f);
         float c1 = saturate((float)((p16 >> 6u) & 31u) * 0.0322580636f);
@@ -879,7 +879,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         c0 = saturate(mad(invRange, c0, dz) / invRange);
 
         uint packed16 = (uint)(63.0f * c0) | ((uint)(31.0f * c1) << 6u) | ((uint)(31.0f * c2) << 11u);
-        RWTexture2D<float4> outHalfTex = ResourceDescriptorHeap[min(tab1_448.z, NULL_VIEW_SLOT)];
-        outHalfTex[pix >> 1u] = asfloat(packed16).xxxx;
+        RWTexture2D<uint4> outHalfTex = ResourceDescriptorHeap[min(tab1_448.z, NULL_VIEW_SLOT)];
+        outHalfTex[pix >> 1u] = packed16.xxxx;
     }
 }

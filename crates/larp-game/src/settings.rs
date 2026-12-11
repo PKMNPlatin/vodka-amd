@@ -52,6 +52,9 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The FSR version upscaling and frame generation are made at
+    /// (`larp_gpu::ffx`): 0 AMD's runtime's pick, 3 FSR 3.1, 4 FSR 4.
+    FsrVersion,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -94,6 +97,7 @@ impl Target {
             Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FsrVersion => Some("auto"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::ScreenEffect(_) => Some("on"),
@@ -117,6 +121,7 @@ impl Target {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrVersion
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::ScreenEffect(_)
@@ -412,7 +417,17 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("20", 20.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("240", 240.0),
+            c("280", 280.0),
+            c("unlimited", 300.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -506,10 +521,20 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FRAME_GENERATOR"),
     },
     Setting {
+        key: "fsr_version",
+        page: Page::Picture,
+        label: "FSR version",
+        about: "The FSR version AMD's runtime makes for upscaling and frame generation: auto (the newest the card has), FSR 4 (machine learning; upscaling on Radeon RX 6000 and later and Ryzen AI processors, frame generation on RX 9000) or FSR 3.1 (lighter on the card). A version the card lacks falls back to auto.",
+        target: Target::FsrVersion,
+        choices: &[c("auto", 0.0), c("fsr 4", 4.0), c("fsr 3.1", 3.0)],
+        when: When::Start("AMD's runtime takes the version when FSR's contexts are made"),
+        env: Some("LARP_FSR_VERSION"),
+    },
+    Setting {
         key: "reflex",
         page: Page::Picture,
-        label: "NVIDIA Reflex",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
+        label: "Reflex / Anti-Lag 2",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. NVIDIA Reflex on NVIDIA cards, AMD Anti-Lag 2 on Radeon cards. Boost also holds the card at its highest clock (NVIDIA only).",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,

@@ -77,7 +77,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -260,9 +260,36 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+/// `LARP_ALIAS_NO_COLOR_RT`: exclude color render targets (`ALLOW_RENDER_TARGET`)
+/// from the alias pool so RADV DCC / fast-clear metadata never produces colored
+/// speck artifacts across aliased color RTs, while still aliasing depth targets,
+/// UAV textures, and buffers to save VRAM. Default: `true` on Wine/Proton + AMD,
+/// `false` elsewhere (set `=0` or `=1` to override).
+fn skip_color_rt() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_ALIAS_NO_COLOR_RT") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => return true,
+                "0" | "off" | "false" | "no" => return false,
+                _ => {}
+            }
+        }
+        crate::host::on_wine() && larp_shader::emit::host_amd()
+    })
+}
+
+fn is_color_rt(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 != 0
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
+        return None;
+    }
+    if skip_color_rt() && is_color_rt(desc) {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -472,11 +499,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
     // until they are tried, CONTRIBUTING.md Rule 2.)
     let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    let exclude_color_rt = skip_color_rt();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
     for (&address, m) in members.range(range.0..range.1) {
+        if exclude_color_rt && is_color_rt(&m.desc) {
+            continue;
+        }
         // One the title gave no pages has no memory of the pool's.
         let mut its: Vec<[usize; 2]> = Vec::new();
         for page in under(address, m.end) {
