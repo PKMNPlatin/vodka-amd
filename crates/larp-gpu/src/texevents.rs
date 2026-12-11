@@ -1178,6 +1178,15 @@ fn late_pool() -> Option<&'static Arc<LatePool>> {
             let name = if workers == 1 { "larp-textures".to_string() } else { format!("larp-textures-{idx}") };
             let res = std::thread::Builder::new().name(name).spawn(move || {
                 crate::host::frame_thread();
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: lowers this background detile worker's priority so it does
+                    // not preempt title simulation or subrender threads during crowds.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                }
                 loop {
                     let item = {
                         let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());

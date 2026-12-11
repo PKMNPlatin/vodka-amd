@@ -2178,6 +2178,15 @@ fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile
                 if std::panic::catch_unwind(crate::host::frame_thread).is_err() {
                     tracing::warn!("mips: detile worker frame-thread setup panicked");
                 }
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: lowers this background detile worker's priority so it does
+                    // not preempt title simulation or subrender threads during crowds.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                }
                 loop {
                     let (handle, job) = {
                         let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
