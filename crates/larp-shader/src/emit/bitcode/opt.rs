@@ -6469,28 +6469,58 @@ impl Module {
     /// and clears `nonUniformIndex` on `dx.op.createHandleFromHeap` when its index is
     /// provably wave-uniform.
     fn fold_uniform_wave_reads(&mut self) -> bool {
+        self.fold_uniform_wave_reads_with(crate::emit::lower::heap_first_lane_enabled())
+    }
+
+    fn fold_uniform_wave_reads_with(&mut self, keep_heap_first_lane: bool) -> bool {
         let uni = self.wave_uniform_set();
         // Keep `nonUniformIndex = true` on handles that feed `dx.op.getDimensions`
         // (directly or via `annotateHandle`) to prevent AMD `amdxc64.dll+0x861b9f` crashes.
         let mut keep_nu = vec![false; self.insts.len()];
+        // Keep `waveReadLaneFirst` feeding `createHandleFromHeap` (directly or through
+        // the heap-limit UMin clamp) when `LARP_HEAP_FIRST_LANE` is enabled on Windows AMD,
+        // otherwise this pass strips the exact SGPR scalarization added for `amdxc64`.
+        let mut keep_rlf = vec![false; self.insts.len()];
         for blk in &self.blocks {
             for &id in &blk.body {
                 let Some(inst) = self.insts.get(id as usize) else { continue };
-                if let Op::Call(f, args) = &inst.op
-                    && self.funcs.get(*f as usize).is_some_and(|func| func.name == "dx.op.getDimensions")
-                    && let Some(&V::Inst(mut h)) = args.get(1)
-                {
-                    if let Some(slot) = keep_nu.get_mut(h as usize) {
-                        *slot = true;
-                    }
-                    if let Some(h_inst) = self.insts.get(h as usize)
-                        && let Op::Call(af, aargs) = &h_inst.op
-                        && self.funcs.get(*af as usize).is_some_and(|func| func.name == "dx.op.annotateHandle")
-                        && let Some(&V::Inst(inner)) = aargs.get(1)
+                if let Op::Call(f, args) = &inst.op {
+                    let fname = self.funcs.get(*f as usize).map(|func| func.name.as_str());
+                    if fname == Some("dx.op.getDimensions")
+                        && let Some(&V::Inst(mut h)) = args.get(1)
                     {
-                        h = inner;
                         if let Some(slot) = keep_nu.get_mut(h as usize) {
                             *slot = true;
+                        }
+                        if let Some(h_inst) = self.insts.get(h as usize)
+                            && let Op::Call(af, aargs) = &h_inst.op
+                            && self.funcs.get(*af as usize).is_some_and(|func| func.name == "dx.op.annotateHandle")
+                            && let Some(&V::Inst(inner)) = aargs.get(1)
+                        {
+                            h = inner;
+                            if let Some(slot) = keep_nu.get_mut(h as usize) {
+                                *slot = true;
+                            }
+                        }
+                    } else if keep_heap_first_lane
+                        && fname == Some("dx.op.createHandleFromHeap")
+                        && let Some(&V::Inst(idx)) = args.get(1)
+                    {
+                        if let Some(slot) = keep_rlf.get_mut(idx as usize) {
+                            *slot = true;
+                        }
+                        if let Some(idx_inst) = self.insts.get(idx as usize)
+                            && let Op::Call(bf, bargs) = &idx_inst.op
+                            && self.funcs.get(*bf as usize).is_some_and(|func| func.name == "dx.op.binary.i32")
+                            && bargs.first().is_some_and(|&op| self.int_k(op) == Some((32, 40)))
+                        {
+                            for &op_v in bargs.iter().skip(1) {
+                                if let V::Inst(inner) = op_v
+                                    && let Some(slot) = keep_rlf.get_mut(inner as usize)
+                                {
+                                    *slot = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -6507,6 +6537,7 @@ impl Module {
             if let Op::Call(f, args) = &inst.op {
                 let name = self.funcs[*f as usize].name.as_str();
                 if name.starts_with("dx.op.waveReadLaneFirst.")
+                    && !keep_rlf[id]
                     && args
                         .first()
                         .is_some_and(|&op| self.int_k(op) == Some((32, 118)))
@@ -13194,5 +13225,37 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn fold_uniform_wave_reads_keeps_heap_first_lane_when_enabled() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let k999999 = s.m.i32(999_999);
+        let bfalse = s.m.bool(false);
+        let gid = s.op(b, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[k0]);
+        let rlf_heap = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[gid]);
+        let clamped = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[rlf_heap, k999999]);
+        let h = s.op(b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[clamped, bfalse, bfalse]);
+        let rlf_other = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[gid]);
+        let ptr = s.m.global("out", s.t.i32, 3);
+        s.m.store(b, ptr, rlf_other);
+        let _ = h;
+        s.m.terminate(b, Term::Ret);
+
+        assert!(s.m.fold_uniform_wave_reads_with(true));
+        let V::Inst(clamped_id) = clamped else { panic!("expected inst") };
+        let Op::Call(_, args) = &s.m.insts[clamped_id as usize].op else { panic!("expected call") };
+        assert_eq!(args[1], rlf_heap, "heap-feeding waveReadLaneFirst must be preserved for AMD");
+        let stored_val = s.m.blocks[b]
+            .body
+            .iter()
+            .find_map(|&id| match s.m.insts[id as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            })
+            .expect("store");
+        assert_eq!(stored_val, gid, "unrelated uniform waveReadLaneFirst should still fold");
     }
 }
