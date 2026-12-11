@@ -181,6 +181,22 @@ fn main() -> Result<()> {
     larp_core::logging::init();
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
+    {
+        let mut vars: Vec<String> = std::env::vars()
+            .filter(|(k, _)| {
+                k.starts_with("LARP_")
+                    || k.starts_with("VICTORY_")
+                    || k.starts_with("PROTON_")
+                    || k.starts_with("RADV_")
+                    || k.starts_with("VKD3D_")
+            })
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        vars.sort();
+        if !vars.is_empty() {
+            tracing::info!(env = %vars.join(" "), "startup environment");
+        }
+    }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();

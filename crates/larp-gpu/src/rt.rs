@@ -2965,10 +2965,19 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
         All,
     }
     static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
+    let mode = *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+            Some("0" | "off") => Mode::Off,
+            Some("all" | "blas") => Mode::All,
+            _ => Mode::TlasOnly,
+        };
+        let label = match mode {
+            Mode::Off => "off",
+            Mode::TlasOnly => "top",
+            Mode::All => "all",
+        };
+        tracing::info!(mode = label, "host ray tracing: fast-trace preference (LARP_RT_FAST_TRACE)");
+        mode
     });
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
     let promote = match mode {
