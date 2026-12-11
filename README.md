@@ -169,6 +169,8 @@ Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and
 
 The script builds `vodka.exe` with `-C target-cpu=x86-64-v3`, compiles the replacement shaders through Cargo, and writes `dist\vodka-win64`, its ZIP, and `dist\SHA256SUMS.txt`. Use `-TargetDir` to choose the Cargo output location or `-SkipBuild` to repackage an existing compatible release build. To run a source build, extract the resulting ZIP outside the checkout and follow the quick start.
 
+On Linux, `scripts/build-release.sh` makes the same folder, ZIP and checksums with [cargo-xwin](https://github.com/rust-cross/cargo-xwin) (its first build downloads Microsoft's CRT and Windows SDK and accepts their license). Install `cargo-xwin`, `directx-shader-compiler` (dxc), pnpm, zip and unzip; it takes the same options (`--target-dir`, `--skip-build`, `--allow-dirty`).
+
 For a launcher build, install Node.js, pnpm, and WebView2. In `launcher\`, run `pnpm install` and `pnpm tauri build`. The packager bundles the launcher as `vodka-launcher.exe` when available.
 
 ## License and credits
