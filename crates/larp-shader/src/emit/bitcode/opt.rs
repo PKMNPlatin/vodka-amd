@@ -7101,7 +7101,8 @@ impl Module {
     /// Rewrites linear 176-byte interval scan loops (`[start, start + len)`
     /// covering `tid`) into a 32-lane wave-cooperative scan.
     fn rewrite_interval_scan_loops(&mut self) -> bool {
-        if self.blocks.len() < 5
+        if (crate::emit::lower::host_runs_wave64() && !crate::emit::lower::host_uses_wave32())
+            || self.blocks.len() < 5
             || !self
                 .funcs
                 .iter()
