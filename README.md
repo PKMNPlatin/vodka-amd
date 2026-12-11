@@ -58,7 +58,7 @@ reflex = on
 
 `upscaler_mode` takes `native` (DLAA: full resolution, Series X only), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
 
-FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
+FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). `fsr_version` picks the FSR version for both: `auto` (default, the newest your GPU has), `fsr 4` (ML upscaling on Radeon RX 6000 and later and Ryzen AI processors; ML frame generation on RX 9000) or `fsr 3.1`. A version your GPU lacks falls back to auto; the change applies on the next launch. The benchmark figures below count native rendered frames with frame generation disabled.
 
 ### PC Setup
 

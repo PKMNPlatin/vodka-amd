@@ -325,11 +325,12 @@ pub fn status() -> String {
 }
 
 /// The version of FSR frame generation that runs: the one AMD's runtime
-/// named for the last context made, else the newest it offers, which it
-/// makes unless told otherwise.
-fn fsr_version() -> String {
+/// named for the last context made, else the one the next context gets
+/// ([`crate::ffx::picked_name`]).
+pub(crate) fn fsr_version() -> String {
     held(&FSR_RUNS).clone().unwrap_or_else(|| {
-        FSR_VERSIONS.get().and_then(|v| v.first()).map_or_else(|| "?".to_owned(), |v| format!("{v} (offered)"))
+        crate::ffx::picked_name(crate::ffx::CREATE_FRAMEGENERATION)
+            .map_or_else(|| "none on this card".to_owned(), |name| format!("{name} (offered)"))
     })
 }
 
@@ -1216,6 +1217,7 @@ fn make_feature(made: Made) -> Option<Feature> {
         render = format_args!("{}x{}", render[0], render[1]),
         flags = format_args!("{:#x}", made.flags),
         version = %context.provider,
+        asked = crate::ffx::asked_version(),
         card_memory_mb = context.memory / (1 << 20),
         "FSR frame generation: context made"
     );

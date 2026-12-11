@@ -49,6 +49,9 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The FSR version upscaling and frame generation are made at
+    /// (`larp_gpu::ffx`): 0 AMD's runtime's pick, 3 FSR 3.1, 4 FSR 4.
+    FsrVersion,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -90,6 +93,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FsrVersion => Some("auto"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::ScreenEffect(_) => Some("on"),
@@ -112,6 +116,7 @@ impl Target {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrVersion
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::ScreenEffect(_)
@@ -493,6 +498,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "fsr_version",
+        page: Page::Picture,
+        label: "FSR version",
+        about: "The FSR version AMD's runtime makes for upscaling and frame generation: auto (the newest the card has), FSR 4 (machine learning; upscaling on Radeon RX 6000 and later and Ryzen AI processors, frame generation on RX 9000) or FSR 3.1 (lighter on the card). A version the card lacks falls back to auto.",
+        target: Target::FsrVersion,
+        choices: &[c("auto", 0.0), c("fsr 4", 4.0), c("fsr 3.1", 3.0)],
+        when: When::Start("AMD's runtime takes the version when FSR's contexts are made"),
+        env: Some("LARP_FSR_VERSION"),
     },
     Setting {
         key: "reflex",

@@ -10,10 +10,12 @@
 //! `ffx_framegeneration.h`): five calls taking chains of descriptions, each
 //! headed by its type and the next in the chain. The loader picks, for each
 //! effect, the newest version the device has (FSR 4 on the AMD cards that
-//! have it, else FSR 3.1); [`prepare`] says which versions it offers.
+//! have it, else FSR 3.1), unless the settings pin one ([`chosen`]);
+//! [`prepare`] says which versions it offers.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::core::Interface;
 
@@ -26,6 +28,7 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -219,6 +222,19 @@ pub struct ProviderVersion {
     pub name: *const u8,
 }
 
+/// `ffxOverrideVersion`: chained to a creation, the version to make.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub id: u64,
+}
+
+impl OverrideVersion {
+    pub const fn new(id: u64) -> Self {
+        Self { header: Header::new(OVERRIDE_VERSION), id }
+    }
+}
+
 pub type Context = *mut c_void;
 type Create = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
@@ -266,6 +282,24 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
+    // Same device all run
+    static KEPT: [OnceLock<Vec<(u64, String)>>; 2] = [const { OnceLock::new() }; 2];
+    let kept = match create_desc_type {
+        CREATE_UPSCALE => &KEPT[0],
+        CREATE_FRAMEGENERATION => &KEPT[1],
+        _ => return query_versions(create_desc_type),
+    };
+    if let Some(found) = kept.get() {
+        return found.clone();
+    }
+    let found = query_versions(create_desc_type);
+    if !found.is_empty() {
+        let _ = kept.set(found.clone());
+    }
+    found
+}
+
+fn query_versions(create_desc_type: u64) -> Vec<(u64, String)> {
     let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
     let mut count = 0u64;
     let mut q = GetVersions {
@@ -313,6 +347,78 @@ pub fn provider(context: &mut Context) -> Option<String> {
     }
     // SAFETY: a terminated string the runtime keeps.
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
+}
+
+/// The FSR major version the settings ask for; 0 leaves the pick to the runtime.
+static ASKED_MAJOR: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for FSR 4 or 3 (`major`), or the runtime's own pick (`None`); taken
+/// when a context is made.
+pub fn ask_version(major: Option<u32>) {
+    ASKED_MAJOR.store(major.filter(|major| matches!(major, 3 | 4)).unwrap_or(0), Relaxed);
+}
+
+/// What the settings ask for, as the menu names it.
+pub fn asked_version() -> &'static str {
+    match ASKED_MAJOR.load(Relaxed) {
+        4 => "FSR 4",
+        3 => "FSR 3.1",
+        _ => "auto",
+    }
+}
+
+/// The major version in one of the runtime's version names: `FSR 4.1.2 *` is 4.
+fn major_of(name: &str) -> Option<u32> {
+    let digits: String = name.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// The first of `offered` (newest first, as the runtime lists them) of `major`.
+fn newest_of(offered: &[(u64, String)], major: u32) -> Option<(u64, String)> {
+    offered.iter().find(|(_, name)| major_of(name) == Some(major)).cloned()
+}
+
+/// The version to make an effect at (`create_desc_type`): the newest the
+/// runtime offers of the major version asked for. None leaves the pick to
+/// the runtime: nothing asked, or nothing of that version on this card.
+pub fn chosen(create_desc_type: u64) -> Option<(u64, String)> {
+    let major = ASKED_MAJOR.load(Relaxed);
+    if major == 0 {
+        return None;
+    }
+    let offered = versions(create_desc_type);
+    let found = newest_of(&offered, major);
+    static SAID: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let is_upscaler = create_desc_type == CREATE_UPSCALE;
+    if found.is_none() && !SAID[usize::from(!is_upscaler)].swap(true, Relaxed) {
+        let effect = if is_upscaler { "upscaling" } else { "frame generation" };
+        let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
+        tracing::warn!(
+            "FSR: {} asked for, but the runtime offers {effect} at {} on this card; it picks its own",
+            asked_version(),
+            if names.is_empty() { "nothing".to_owned() } else { names.join(", ") }
+        );
+    }
+    found
+}
+
+/// The version a context of `create_desc_type` made now gets: the one asked
+/// for, else the newest offered (the runtime's own pick).
+pub fn picked_name(create_desc_type: u64) -> Option<String> {
+    chosen(create_desc_type).or_else(|| versions(create_desc_type).into_iter().next()).map(|(_, name)| name)
+}
+
+/// For the settings menu: what each effect runs, or would at its next context.
+pub fn status() -> String {
+    // Not loaded just for the menu
+    if api().is_none() {
+        return format!("AMD's FidelityFX runtime is not loaded in this run. Asked: {}.", asked_version());
+    }
+    let upscaler = crate::fsr::version()
+        .or_else(|| picked_name(CREATE_UPSCALE))
+        .unwrap_or_else(|| "none on this card".to_owned());
+    let framegeneration = crate::dlssfg::fsr_version();
+    format!("Upscaling {upscaler}; frame generation {framegeneration}. Asked: {}.", asked_version())
 }
 
 /// Loads the runtime from `LARP_FSR_PATH` once the host device is made.
@@ -364,4 +470,27 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_major_version_takes_the_newest_offered_of_it() {
+        // Newest first, the app's own before the driver's at a tie, as the runtime sorts them
+        let offered: Vec<(u64, String)> = [
+            ((4 << 22) | (1 << 12) | 2, "FSR 4.1.2"),
+            ((1 << 31) | (4 << 22) | (1 << 12) | 2, "FSR 4.1.2 *"),
+            ((3 << 22) | (1 << 12) | 6, "3.1.6"),
+        ]
+        .into_iter()
+        .map(|(id, name)| (id, name.to_owned()))
+        .collect();
+        assert_eq!(newest_of(&offered, 4).map(|(_, name)| name), Some("FSR 4.1.2".to_owned()));
+        assert_eq!(newest_of(&offered, 3).map(|(_, name)| name), Some("3.1.6".to_owned()));
+        assert_eq!(newest_of(&offered[2..], 4), None);
+        assert_eq!(major_of("FSR 4.1.2 *"), Some(4));
+        assert_eq!(major_of("FSR"), None);
+    }
 }
