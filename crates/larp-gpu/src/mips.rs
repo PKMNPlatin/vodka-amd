@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1985,13 +1985,15 @@ impl Landing {
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
     /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads, written
+// whole before the handle is handed out: a buffer of its own or a cut of an
+// arena that is only appended to, so its bytes do not change after that. It
+// is read after the handles' lock is let go ([`level_image`]).
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -2155,26 +2157,58 @@ struct LoadedDetile {
 }
 
 fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
-    static WORKER: OnceLock<Option<mpsc::Sender<(u64, LoadedDetile)>>> = OnceLock::new();
-    let sender = WORKER.get_or_init(|| {
-        let (send, receive) = mpsc::channel();
-        match std::thread::Builder::new().name("larp-detile".into()).spawn(move || {
-            if std::panic::catch_unwind(crate::host::frame_thread).is_err() {
-                tracing::warn!("mips: detile worker frame-thread setup panicked");
-            }
-            for (handle, job) in receive {
-                run_loaded_detile(handle, job);
-            }
-        }) {
-            Ok(_) => Some(send),
-            Err(error) => {
-                tracing::warn!(%error, "mips: loaded texture detiling falls back to the placing thread");
-                None
+    struct DetilePool {
+        queue: Mutex<std::collections::VecDeque<(u64, LoadedDetile)>>,
+        wake: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Option<Arc<DetilePool>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get() / 4)
+            .clamp(1, 3);
+        let pool = Arc::new(DetilePool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+        });
+        let mut spawned = 0usize;
+        for idx in 0..workers {
+            let p = pool.clone();
+            let name = if workers == 1 { "larp-detile".to_string() } else { format!("larp-detile-{idx}") };
+            match std::thread::Builder::new().name(name).spawn(move || {
+                if std::panic::catch_unwind(crate::host::frame_thread).is_err() {
+                    tracing::warn!("mips: detile worker frame-thread setup panicked");
+                }
+                loop {
+                    let (handle, job) = {
+                        let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    run_loaded_detile(handle, job);
+                }
+            }) {
+                Ok(_) => spawned += 1,
+                Err(error) => tracing::warn!(%error, idx, "mips: loaded texture detile worker spawn failed"),
             }
         }
+        if spawned == 0 {
+            tracing::warn!("mips: loaded texture detiling falls back to the placing thread");
+            return None;
+        }
+        Some(pool)
     });
-    match sender {
-        Some(sender) => sender.send((handle, job)).map_err(|mpsc::SendError((_, job))| job),
+    match pool {
+        Some(pool) => {
+            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back((handle, job));
+            drop(q);
+            pool.wake.notify_one();
+            Ok(())
+        }
         None => Err(job),
     }
 }
@@ -2226,7 +2260,7 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
     }
     let unsent = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
         made_ahead(hosted);
-        Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() })
+        Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() })
     } else {
         None
     };
@@ -2477,7 +2511,7 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        Upload(ID3D12Resource, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
         Wait(Arc<Landing>),
     }
@@ -2507,28 +2541,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         if let Some(landing) = &l.landing {
             return Some(Got::Wait(landing.clone()));
         }
-        let Some(plan) = plan(&shape, &hosted, level) else {
+        let Some(mut plan) = plan(&shape, &hosted, level) else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
         };
         match &l.unsent {
             Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
-                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
-                    };
-                    at.push((sub, f));
+                if let Err(sub) = upload_footprints(&mut plan.parts, &u.copies) {
+                    premise(NOT_READ, || {
+                        format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                    });
+                    return None;
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                Some(Got::Upload(u.buffer.clone(), u.base, plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2539,7 +2564,18 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     });
     let (hosted, plan) = loop {
         match look()? {
-            Got::Image(image) => return Some(image),
+            Got::Upload(buffer, base, plan) => {
+                // SAFETY: the buffer's clone keeps the mapping alive with no
+                // lock held, also if the drain sends the upload or the handle is
+                // released meanwhile; the footprints name bytes of the cut that
+                // do not change (`Unsent`). Read with the lock let go: the
+                // mapping is upload memory, slow to read, and every other
+                // handle's lookup would wait for it.
+                let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+                drop(buffer);
+                add(IMAGES_UPLOAD, 1);
+                return Some(plan.image(bytes));
+            }
             Got::Card(hosted, plan) => break (hosted, plan),
             Got::Wait(landing) => {
                 let began = std::time::Instant::now();
@@ -2672,6 +2708,18 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
         height: (d.Height >> host_level).max(1),
         depth,
     })
+}
+
+/// The detiling's footprints (`copies`) in place of the pieces' of `parts`,
+/// in the order of `parts`; `Err` with a subresource not detiled.
+fn upload_footprints(
+    parts: &mut [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> Result<(), u32> {
+    for (sub, footprint) in parts {
+        *footprint = copies.iter().find(|c| c.0 == *sub).ok_or(*sub)?.1;
+    }
+    Ok(())
 }
 
 /// The pieces `parts` (footprints from `base`) as one plain image: per
