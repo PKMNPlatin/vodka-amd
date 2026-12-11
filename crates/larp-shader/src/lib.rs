@@ -100,6 +100,7 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_CLASSIFIER_UINT",
     "LARP_F16_NATIVE",
+    "LARP_HEAP_FIRST_LANE",
     "LARP_INTERP_HIGH_HALF",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",

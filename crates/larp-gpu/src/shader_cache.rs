@@ -203,6 +203,9 @@ fn build() -> &'static [u8; 32] {
             hash.update(&[0]);
         }
         // host-dependent defaults: nothing when off, so other hosts keep their keys
+        if larp_shader::emit::heap_first_lane_enabled() {
+            hash.update(b"heap first lane\0");
+        }
         if let Some(value) = larp_shader::emit::no_live_quads_key() {
             hash.update(b"LARP_NO_LIVE_QUADS=");
             hash.update(value.as_bytes());

@@ -2817,6 +2817,23 @@ pub fn host_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether pixel programs read a uniform, non-constant heap index from the first lane
+/// (`LARP_HEAP_FIRST_LANE`, default Windows AMD): `amdxc64` took a VGPR index into a
+/// uniform heap handle for an address past the heap (`0x887A0006`, LarpCity #151, #636).
+pub fn heap_first_lane_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("LARP_HEAP_FIRST_LANE").ok());
+    heap_first_lane_for(host_amd(), super::on_wine(), asked.as_deref())
+}
+
+pub(super) fn heap_first_lane_for(is_amd: bool, is_wine: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => is_amd && !is_wine,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
@@ -3045,6 +3062,10 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     LANE_PAIRS.set(was);
     r
+}
+
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console

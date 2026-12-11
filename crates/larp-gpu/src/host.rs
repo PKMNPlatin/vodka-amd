@@ -1753,6 +1753,12 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(amd);
+        if amd {
+            tracing::info!(
+                heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                "host device: AMD GPU, AMD shader forms"
+            );
+        }
         if let Some(programs) = larp_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs,
