@@ -3076,11 +3076,35 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
+    if FORCED_WAVE32.get() {
+        return true;
+    }
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+thread_local! {
+    /// See [`with_forced_wave32`].
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host's widest waves are 64 lanes (AMD RDNA), which runs waves of 32 too.
+pub(super) fn host_runs_wave64() -> bool {
+    host_max_wave() == 64
+}
+
+/// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, the ones
+/// tested on NVIDIA, on a host whose widest waves are 64: for a program that does not
+/// translate for 64 lanes. A compute program of console wave32 then declares `WaveSize(32)`,
+/// as those forms take every host wave for 32 lanes.
+pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    let was = FORCED_WAVE32.replace(true);
+    let r = f();
+    FORCED_WAVE32.set(was);
+    r
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -3525,7 +3549,9 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // forced forms assume 32-lane host waves, as on NVIDIA
+            let is_forced_wave32 = FORCED_WAVE32.get() && wave == 32;
+            if console_lanes || one_wave && s.lds_dwords > 0 || is_forced_wave32 {
                 s.wave_size = Some(wave);
             }
         }

@@ -384,6 +384,22 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_for_host(container);
+    let is_refused = matches!(first, Err(ShaderError::Unsupported { .. }));
+    // AMD runs 32-lane waves too: a refusal gets the forms tested on NVIDIA
+    if is_refused
+        && lower::host_runs_wave64()
+        && !host_uses_wave32()
+        && let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container))
+    {
+        return Ok(shader);
+    }
+    first
+}
+
+/// [`translate`] with the forms of the host's wave size, or those
+/// [`lower::with_forced_wave32`] asks for.
+fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let mut native = translated_program(&c)?;
@@ -637,6 +653,26 @@ fn emit_forms(
     }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
+    // AMD: retried without early-outs or skips, as the 32-lane forms below are
+    let is_stuck_on_wave64 = !host_uses_wave32()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what));
+    if is_stuck_on_wave64 {
+        let forms = [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)];
+        for p in forms.iter().flatten() {
+            let Ok(st) = structure::structure(p) else { continue };
+            let Ok(io) = io::raise(p, native) else { continue };
+            let Ok(res) = resource::track(p, &native.layout, native.stage, Some(&st)) else { continue };
+            let again = emit_program(c, native, p, &st, &io, &res);
+            if again.is_ok() {
+                lower::take_needs();
+                return again.map(|(shader, _)| shader);
+            }
+        }
+        // drop the retries' needs
+        lower::take_needs();
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
