@@ -13286,6 +13286,51 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
+                let wave64 = self.x.native.wave64;
+                if name == "v_mbcnt_hi_u32_b32" && !wave64 {
+                    return Ok(b);
+                }
+                if self.s.m.int_k(a) == Some((32, 0)) {
+                    return Ok(b);
+                }
+                if self.s.m.int_k(a) == Some((32, u32::MAX as u64)) {
+                    let k32 = k(self, 32);
+                    let i32t = self.s.t.i32;
+                    if name == "v_mbcnt_lo_u32_b32" {
+                        let n = if !wave64 {
+                            lane
+                        } else {
+                            self.s
+                                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[lane, k32])
+                        };
+                        return Ok(if self.s.m.int_k(b) == Some((32, 0)) {
+                            n
+                        } else {
+                            self.s.m.bin(c, Bin::Add, n, b)
+                        });
+                    } else {
+                        // `v_mbcnt_hi(-1, b)` for wave64 (`lane < 64`): adds
+                        // `lane - min(lane, 32)`. When `b` already holds
+                        // `min(lane, 32)` from `v_mbcnt_lo(-1, 0)` (or
+                        // `min(lane, 32) + base`), the pair collapses directly
+                        // to `lane` (or `lane + base`).
+                        if self.s.m.is_umin_k(b, lane, 32) {
+                            return Ok(lane);
+                        }
+                        if let Some(other) = self.s.m.add_with_umin_k(b, lane, 32) {
+                            return Ok(self.s.m.bin(c, Bin::Add, lane, other));
+                        }
+                        let lo = self
+                            .s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[lane, k32]);
+                        let n = self.s.m.bin(c, Bin::Sub, lane, lo);
+                        return Ok(if self.s.m.int_k(b) == Some((32, 0)) {
+                            n
+                        } else {
+                            self.s.m.bin(c, Bin::Add, n, b)
+                        });
+                    }
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -15577,26 +15622,56 @@ impl<'a> Lower<'a> {
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
+        let corner_mask = super::corner_index_mask();
         let written = self.s.mesh.map(|m| {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
-        let mut indices = [z; 3];
-        for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
-                let n = self.s.m.i32(n);
-                let past = self.s.m.cmp(c, pred::IUGE, i, n);
-                culled = self.s.m.bin(c, Bin::Or, culled, past);
-            }
-            *slot = i;
-        }
+        let (culled, indices) =
+            if let Some(n) = written.filter(|&n| n.is_power_of_two() && n <= corner_mask + 1) {
+                let hi_bits = corner_mask & !(n - 1);
+                let bad_mask =
+                    self.s
+                        .m
+                        .i32(0x8000_0000 | hi_bits | (hi_bits << 10) | (hi_bits << 20));
+                let bad = self.s.m.bin(c, Bin::And, x, bad_mask);
+                let culled = self.s.m.cmp(c, pred::NE, bad, z);
+                let mask = self.s.m.i32(n - 1);
+                let mut indices = [z; 3];
+                for (k, slot) in indices.iter_mut().enumerate() {
+                    let i = if k == 0 {
+                        x
+                    } else {
+                        let shift = self.s.m.i32(10 * k as u32);
+                        self.s.m.bin(c, Bin::LShr, x, shift)
+                    };
+                    *slot = self.s.m.bin(c, Bin::And, i, mask);
+                }
+                (culled, indices)
+            } else {
+                let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+                let mask = self.s.m.i32(corner_mask);
+                let mut indices = [z; 3];
+                for (k, slot) in indices.iter_mut().enumerate() {
+                    let i = if k == 0 {
+                        x
+                    } else {
+                        let shift = self.s.m.i32(10 * k as u32);
+                        self.s.m.bin(c, Bin::LShr, x, shift)
+                    };
+                    let i = self.s.m.bin(c, Bin::And, i, mask);
+                    if let Some(n) = written {
+                        let n = self.s.m.i32(n);
+                        let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                        culled = self.s.m.bin(c, Bin::Or, culled, past);
+                    }
+                    *slot = i;
+                }
+                (culled, indices)
+            };
         // `LARP_MESH_EXACT`: a primitive naming a vertex at or past the program's own vertex
         // count is culled (live), or counted (verify).
         let culled = self.mesh_check_primitive(flat, culled, indices);
