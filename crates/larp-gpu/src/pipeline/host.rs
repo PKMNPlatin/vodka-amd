@@ -887,13 +887,27 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
+        // On AMD, place every stage's user-data root constants ahead of all
+        // root views so hot per-draw constants stay in the first user-data
+        // SGPRs instead of spilling behind another stage's descriptors (#5401).
+        let hoisted_user_data = if constants_first() {
+            let wanted = stages
+                .iter()
+                .map(|&(shader, visibility, quad)| {
+                    Some((translation(shader, quad, fallback)?.host.user_data_dwords(), visibility))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            hoist_user_data(&mut params, &wanted)
+        } else {
+            vec![None; stages.len()]
+        };
+        for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad, fallback)?;
             let t = &translated.host;
             let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
-                user_data: None,
+                user_data: hoisted_user_data[k],
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -905,19 +919,9 @@ impl HostPipeline {
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
-            if dwords > 0 {
+            if dwords > 0 && stage.user_data.is_none() {
                 stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
+                params.push(user_data_param(dwords, visibility));
             }
             for (slots, kind, out) in [
                 (
@@ -1002,13 +1006,20 @@ impl HostPipeline {
                         let param = params.len() as u32;
                         shared_sys_srvs.push((slot, param));
                         out.push((slot, param));
+                        // `SLOT_SHIFTS` and `SLOT_STRIDES` are read-only while executing (#5497);
+                        // only `SLOT_MEMORY` is mutated concurrently by the CPU.
+                        let sys_flags = if slot == larp_shader::emit::SLOT_MEMORY {
+                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                        } else {
+                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                        };
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: kind,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
                                 Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                     ShaderRegister: u32::from(slot),
                                     RegisterSpace: ROOT_CBV_SPACE,
-                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                    Flags: sys_flags,
                                 },
                             },
                             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -1018,10 +1029,13 @@ impl HostPipeline {
                     let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                     } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
-                        if is_shared_sys_srv(slot) {
+                        if slot == larp_shader::emit::SLOT_MEMORY {
                             // CPU-written asynchronously while GPU executes.
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                        } else if larp_shader::emit::sites::is_rtas_slot(slot) || !any_stage_stores {
+                        } else if matches!(slot, larp_shader::emit::SLOT_SHIFTS | larp_shader::emit::SLOT_STRIDES)
+                            || larp_shader::emit::sites::is_rtas_slot(slot)
+                            || !any_stage_stores
+                        {
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         } else {
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
@@ -1671,6 +1685,46 @@ fn code_bytes<'a>(code: &'a D3D12_SHADER_BYTECODE) -> &'a [u8] {
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
+}
+
+fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// Pushes one 32-bit root constant parameter per stage with `dwords > 0` ahead
+/// of all root views/tables so AMD drivers keep hot constants in user-data SGPRs.
+fn hoist_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    wanted: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    wanted
+        .iter()
+        .map(|&(dwords, visibility)| {
+            (dwords > 0).then(|| {
+                let index = params.len() as u32;
+                params.push(user_data_param(dwords, visibility));
+                (index, dwords)
+            })
+        })
+        .collect()
+}
+
+/// On AMD GPUs, place all stages' user-data root constants ahead of root views.
+/// Opt out with `LARP_ROOT_CONSTANTS_FIRST=0`.
+fn constants_first() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    larp_shader::emit::host_amd()
+        && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0"))
 }
 
 /// Root signature flags tailored to the active stages of the pipeline.
