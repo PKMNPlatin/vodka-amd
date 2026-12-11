@@ -1748,6 +1748,17 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
+        let amd = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x1002);
+        larp_shader::emit::set_host_amd(amd);
+        if let Some(programs) = larp_shader::emit::no_live_quads_key() {
+            tracing::info!(
+                programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),

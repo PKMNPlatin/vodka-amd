@@ -497,6 +497,10 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
+    if let Some(value) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+    }
     *hash.finalize().as_bytes()
 }
 

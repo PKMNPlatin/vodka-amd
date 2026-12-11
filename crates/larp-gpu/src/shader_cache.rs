@@ -202,6 +202,12 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        // host-dependent defaults: nothing when off, so other hosts keep their keys
+        if let Some(value) = larp_shader::emit::no_live_quads_key() {
+            hash.update(b"LARP_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
