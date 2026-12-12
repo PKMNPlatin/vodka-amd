@@ -809,6 +809,12 @@ function updateChrome(): void {
   updateTopbarLiveChip()
   updatePaletteTrigger()
 
+  const closeToggle = el<HTMLInputElement>('topbar-close-on-launch')
+  if (closeToggle) {
+    closeToggle.checked = !!config.launch.closeOnLaunch
+    closeToggle.disabled = !!process?.active || starting || stopping || runtimeBusy || updateInstalling
+  }
+
   const quickLaunch = el<HTMLButtonElement>('topbar-launch')
   if (quickLaunch) {
     const isRunning = !!process?.active
@@ -4422,6 +4428,10 @@ function mountShell(): void {
         <button type="button" class="btn text" data-process="shaders" title="${tx('Translate and cache the game\'s shaders ahead of play')}">
           ${icons.shaders}<span>${tx('Prepare Shaders')}</span>
         </button>
+        <label class="close-on-launch-toggle" title="${tx('Close the launcher once the game starts to free background WebView2 CPU and GPU usage')}">
+          <input type="checkbox" id="topbar-close-on-launch" data-option="closeOnLaunch"${config.launch.closeOnLaunch ? ' checked' : ''}>
+          <span>${tx('Close on launch')}</span>
+        </label>
         <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
           ${icons.play}<span>${tx('Play')}</span>
         </button>

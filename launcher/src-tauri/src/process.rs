@@ -794,6 +794,9 @@ impl Runner {
                 first.arg("nvprofile");
             }
         };
+        if kind == Kind::Play && config.launch.close_on_launch {
+            return self.execute_detached(first, output);
+        }
         let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize)?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
@@ -825,6 +828,38 @@ impl Runner {
             return Ok(report);
         }
         Ok(report)
+    }
+
+    fn execute_detached(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
+        let active = self.active.lock().unwrap();
+        ensure!(!active.cancelled, "Operation canceled");
+        drop(active);
+
+        let stdout_io = output
+            .log
+            .try_clone()
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+        let stderr_io = output
+            .log
+            .try_clone()
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+        command.stdin(Stdio::null()).stdout(stdout_io).stderr(stderr_io);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        }
+
+        let _child = command.spawn().context("Starting vodka.exe")?;
+        output.note("Closing launcher after starting vodka.exe (Close on launch enabled)");
+        let _ = output.log.flush();
+        output.app.exit(0);
+        // Keep this worker parked while Tauri exits so it does not emit a spurious post-run notice.
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
     }
 
     fn execute(&self, mut command: Command, output: &mut Output, minimize_window: bool) -> Result<RunReport> {
