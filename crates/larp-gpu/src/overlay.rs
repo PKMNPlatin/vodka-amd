@@ -187,6 +187,19 @@ pub fn panel_corner() -> u32 {
     PANEL_CORNER.load(Ordering::Relaxed)
 }
 
+/// F9 panel opacity percentage (20..=100, default 80).
+static PANEL_OPACITY: AtomicU32 = AtomicU32::new(80);
+
+/// Set the F9 panel opacity on its next present, within 20% to 100%.
+pub fn ask_panel_opacity(percent: u32) {
+    PANEL_OPACITY.store(percent.clamp(20, 100), Ordering::Relaxed);
+}
+
+/// The requested F9 panel opacity percentage (20..=100).
+pub fn panel_opacity() -> u32 {
+    PANEL_OPACITY.load(Ordering::Relaxed)
+}
+
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
@@ -961,11 +974,14 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        for &place in &PLACES {
+            if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(used) = record_one(host, list, back, format, texel, width, height, place) {
+                    buffers.extend(used);
+                }
+            }
+        }
         (!buffers.is_empty()).then_some(buffers)
     }
 
@@ -980,11 +996,11 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Vec<ID3D12Resource>> {
         let output = Output::new(place, width, height, format);
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn(output)?;
-            return record_prepared(list, back, width, height, place, &ready);
+            return record_prepared(host, list, back, format, width, height, place, &ready);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         if drawn.as_ref().is_some_and(|d| d.output != output) {
@@ -1008,17 +1024,78 @@ mod copy {
             d.panel = Some(prepare(host, &picture, format, texel, inset)?);
             d.number = number;
         }
-        record_prepared(list, back, width, height, place, d.panel.as_ref()?)
+        record_prepared(host, list, back, format, width, height, place, d.panel.as_ref()?)
     }
 
+    fn barrier(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: borrowed for the ResourceBarrier call only.
+                    pResource: unsafe { std::mem::transmute_copy(resource) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
+
+    fn corner_blend_texture(device: &ID3D12Device, width: u32, height: u32, format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+        static TEX: Mutex<Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>> = Mutex::new(None);
+        let mut guard = TEX.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref tex, w, h, f)) = *guard
+            && w == width
+            && h == height
+            && f == format
+        {
+            return Some(tex.clone());
+        }
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: plain default-heap 2D texture allocation for F9 alpha blending.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut tex,
+                )
+                .ok()?;
+        }
+        let tex = tex?;
+        *guard = Some((tex.clone(), width, height, format));
+        Some(tex)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_prepared(
+        host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        format: DXGI_FORMAT,
         width: u32,
         height: u32,
         place: Place,
         panel: &Prepared,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Vec<ID3D12Resource>> {
         let Prepared { buffer, footprint, inset } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
@@ -1041,6 +1118,45 @@ mod copy {
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
+        let opacity = if place == Place::Corner { super::panel_opacity() } else { 100 };
+        if opacity < 100
+            && let Some(tex) = corner_blend_texture(&host.device, f.Width, f.Height, format)
+        {
+            let to_tex = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed for CopyTextureRegion; `tex` is returned and kept alive.
+                pResource: unsafe { std::mem::transmute_copy(&tex) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            // SAFETY: `tex` starts in COPY_DEST and is restored to COPY_DEST; `back` starts
+            // in COPY_DEST and is restored to COPY_DEST after blending in RENDER_TARGET.
+            unsafe {
+                list.CopyTextureRegion(&to_tex, 0, 0, 0, &from, None);
+                list.ResourceBarrier(&[
+                    barrier(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    barrier(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ]);
+            }
+            let drew = crate::planes::record_rect(
+                host,
+                list,
+                back,
+                [x, y, f.Width, f.Height],
+                format,
+                &tex,
+                format,
+                opacity as f32 / 100.0,
+            );
+            unsafe {
+                list.ResourceBarrier(&[
+                    barrier(&tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    barrier(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+            }
+            if drew {
+                return Some(vec![buffer.clone(), tex]);
+            }
+        }
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
             pResource: unsafe { std::mem::transmute_copy(back) },
@@ -1051,7 +1167,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(vec![buffer.clone()])
     }
 
     #[cfg(test)]

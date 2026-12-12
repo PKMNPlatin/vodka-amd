@@ -33,6 +33,7 @@ SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
+    float opacity;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -63,6 +64,11 @@ float4 texel(Corner c) : SV_Target {
         );
         col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
         col.a = alpha;
+    }
+    // flags & 4: premultiplied constant-opacity overlay blit
+    if ((flags & 4u) != 0u) {
+        col.rgb *= opacity;
+        col.a = opacity;
     }
     return col;
 }
@@ -126,7 +132,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 2,
+                        Num32BitValues: 3,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -282,7 +288,7 @@ pub(crate) fn record(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
         let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        let constants = [crate::hdr::paper_white().to_bits(), flags, 1.0f32.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -294,6 +300,65 @@ pub(crate) fn record(
             MaxDepth: 1.0,
         }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+    true
+}
+
+/// Alpha-blends `plane` (already encoded in `format`) into `rect` (`[x, y, w, h]`)
+/// of `back` (in `RENDER_TARGET` state) at constant `opacity` (`0.0..=1.0`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_rect(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    rect: [u32; 4],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    opacity: f32,
+) -> bool {
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, true) else { return false };
+    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: viewed,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let target = host.rtv(0, Some(back), None);
+    let [x, y, w, h] = rect;
+    // SAFETY: an open list; a slot of our heap; live resources and objects.
+    unsafe {
+        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        crate::shows::wrote(cpu, Some(plane), "as an alpha-blended overlay panel");
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&pass.root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu);
+        let constants = [crate::hdr::paper_white().to_bits(), 4u32, opacity.clamp(0.0, 1.0).to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: x as f32,
+            TopLeftY: y as f32,
+            Width: w as f32,
+            Height: h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[RECT {
+            left: x as i32,
+            top: y as i32,
+            right: (x + w) as i32,
+            bottom: (y + h) as i32,
+        }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }

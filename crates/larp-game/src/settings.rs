@@ -85,6 +85,8 @@ pub enum Target {
     PanelScale,
     /// F9 performance overlay screen corner (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right).
     PanelCorner,
+    /// F9 performance overlay opacity (20%..=100%, default 80%).
+    PanelOpacity,
 }
 
 impl Target {
@@ -112,6 +114,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelCorner => Some("top left"),
+            Target::PanelOpacity => Some("80%"),
         }
     }
 
@@ -139,7 +142,8 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::PanelCorner => false,
+            | Target::PanelCorner
+            | Target::PanelOpacity => false,
         }
     }
 }
@@ -351,6 +355,13 @@ const PANEL_CORNERS: &[Choice] = &[
     c("top right", 1.0),
     c("bottom left", 2.0),
     c("bottom right", 3.0),
+];
+const PANEL_OPACITIES: &[Choice] = &[
+    c("20%", 0.20),
+    c("40%", 0.40),
+    c("60%", 0.60),
+    c("80%", 0.80),
+    c("100%", 1.00),
 ];
 
 const DENSITY_SCALE: &[Choice] = &[
@@ -816,6 +827,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: PANEL_CORNERS,
         when: When::Now,
         env: Some("LARP_PANEL_CORNER"),
+    },
+    Setting {
+        key: "panel_opacity",
+        page: Page::Picture,
+        label: "Performance overlay opacity",
+        about: "Opacity of the F9 performance overlay (default 80%).",
+        target: Target::PanelOpacity,
+        choices: PANEL_OPACITIES,
+        when: When::Now,
+        env: Some("LARP_PANEL_OPACITY"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

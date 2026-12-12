@@ -177,6 +177,16 @@ fn parse_panel_scale_env(text: &str) -> Option<f64> {
     parse_scale_env(text, 0.75, 2.0)
 }
 
+fn parse_panel_opacity_env(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if let Ok(percent) = text.parse::<f64>()
+        && (20.0..=100.0).contains(&percent)
+    {
+        return Some(percent / 100.0);
+    }
+    parse_scale_env(text, 0.20, 1.00)
+}
+
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     let t = text.trim();
     let v = if let Some(pct) = t.strip_suffix('%') {
@@ -278,6 +288,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "bottom right" | "bottom-right" | "bottom_right" | "bottomright" | "br" | "3" => Some(3.0),
             _ => None,
         },
+        Target::PanelOpacity => parse_panel_opacity_env(&text),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -333,6 +344,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::PanelCorner => larp_gpu::overlay::ask_panel_corner(value.unwrap_or(0.0).round() as u32),
+        Target::PanelOpacity => larp_gpu::overlay::ask_panel_opacity((value.unwrap_or(0.80) * 100.0).round() as u32),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -360,6 +372,7 @@ fn ours_status(target: Target) -> String {
         | Target::DrawScale
         | Target::PanelScale
         | Target::PanelCorner
+        | Target::PanelOpacity
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -741,7 +754,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::PanelCorner => None,
+            | Target::PanelCorner
+            | Target::PanelOpacity => None,
         }
     }
 }
@@ -781,7 +795,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::PanelCorner => {}
+            | Target::PanelCorner
+            | Target::PanelOpacity => {}
         }
     }
 }
