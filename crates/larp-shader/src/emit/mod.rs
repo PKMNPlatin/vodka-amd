@@ -171,11 +171,30 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+pub(super) fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
 fn amd_windows_switch(asked: Option<&str>) -> bool {
     match asked.map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => host_is_amd() && !std::env::var_os("WINEPREFIX").is_some(),
+        _ => host_is_amd() && !on_wine(),
     }
 }
 
@@ -559,14 +578,16 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     }
 }
 
-/// Whether killed pixels leave at the kill rather than go on with their quad: on AMD hosts,
-/// where the other form lost the device seconds into the world (larp #353, #430; why AMD's
-/// driver faults on it is not known). `LARP_NO_LIVE_QUADS`: `1` on, `0` off.
+/// Whether killed pixels leave at the kill rather than go on with their quad: on Windows AMD
+/// hosts, where the other form lost the device seconds into the world (larp #353, #430; why
+/// AMD's Windows driver faults on it is not known). Under Wine (RADV) leaving at the kill
+/// produces rainbow glass/reflections, so the default takes Windows AMD only.
+/// `LARP_NO_LIVE_QUADS`: `1` on, `0` off.
 pub fn no_live_quads() -> bool {
     match std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => lower::host_is_amd(),
+        _ => lower::host_is_amd() && !on_wine(),
     }
 }
 

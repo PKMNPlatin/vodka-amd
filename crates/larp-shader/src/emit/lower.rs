@@ -2869,9 +2869,13 @@ pub fn bvh_fences_enabled() -> bool {
 /// `LARP_HEAP_FIRST_LANE`: a pixel shader's uniform descriptor index that is not a constant is
 /// read from the first lane before its clamp. On Windows `amdxc64.dll` (RDNA 2 to 4, larp
 /// #151, #636) can otherwise make an address outside the view heap of it and lose the device
-/// (`0x887A0006`). From iceboerg00/larp-amd `5d7f95f`.
+/// (`0x887A0006`). Default Windows AMD only (not Wine/RADV). From iceboerg00/larp-amd `5d7f95f`.
 pub fn heap_first_lane_enabled() -> bool {
-    amd_switch("LARP_HEAP_FIRST_LANE")
+    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd() && !super::on_wine(),
+    }
 }
 
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
