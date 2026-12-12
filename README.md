@@ -107,6 +107,20 @@ VODKA carries the AMD fixes from LarpCity's AMD builds and `freaky-larp` (`larp-
 | `LARP_RT_FORCE_OPAQUE` | `0` (off) | Sets `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE` on BLAS triangle geometries so queries skip per-candidate alpha-test `Proceed()` loops (foliage/fences cast fuller RT shadows). |
 | `LARP_RT_SKIP_FAR` | `0` (off) | Binds an empty TLAS to `view 1` across all `_WithFar` shaders (not recommended indoors: can cause sky to reflect through interior floors). |
 
+#### Measured impact (AMD RDNA 2 reference system)
+
+Measured on an **AMD Ryzen 7 5800X3D + ASUS ROG Strix LC RX 6900 XT (16 GB, RDNA 2)** running Linux (CachyOS), Proton-GE, VKD3D-Proton, and system Mesa 26.3.2 RADV at **2560×1440, FSR 3.1 Balanced (`1488×832 → 2560×1440`), full hardware RT, native (no frame generation)**:
+
+| Optimization | Before | After | Measured impact |
+|---|---:|---:|---|
+| **ReBAR `GPU_UPLOAD` + root constants + barrier/prep fixes** | `36–41 fps` (`7.2–9.1 ms` prep) | `41–45 fps` (`2.2–3.3 ms` prep) | **+3 to +6 FPS**, CPU `preparing` time **−4.0 to −5.0 ms/frame** (~60% faster). |
+| **`LARP_COPY_ON_GRAPHICS=1`** | `35–40 fps` (`1.21 ms` SDMA wait, `6.5 ms` spikes) | `44–46 fps` (`0.00 ms` SDMA wait) | **+2 to +4 FPS**, eliminates SDMA `copy_queue` semaphore stalls and tightens p99. |
+| **`LARP_ASYNC_COMPUTE=1` (Linux RADV default)** | `39–41 fps` (`32.9` p10) | `43–46 fps` (`37–42` p10) | **+3 to +5 FPS** in city driving on Linux RADV (native Windows AMD stays safe at default `0`). |
+| **`LARP_RT_UPDATE_EVERY=2`** | `1.28 ms` BVH builds | `0.61 ms` BVH builds | **+0.8 to +1.2 FPS** (`~0.5–0.65 ms/frame` saved) with negligible visual impact. |
+| **Opt-in RT flags (`SKIP_SHADOW_FAR`, `SKIP_ALPHA_FAR`)** | `27.5 fps` p10 lows (10k+ draws) | `32.8–34.6 fps` p10 lows (10k+ draws) | **+1 to +2 FPS** avg, **+5 to +7 FPS** 10% lows in dense city/fence scenes while keeping GI, reflections, and shadows intact. |
+| **Close on launch toggle (launcher)** | ~45% CPU core + GPU used by WebView2 | `0%` background launcher load | Frees `msedgewebview2.exe` CPU/GPU overhead while `vodka.exe` runs detached. |
+| **Combined total (native, 1440p Balanced, full RT)** | **`35–41 fps`** avg (`~27.5` p10 lows) | **`46–55 fps`** normal / **`42–45 fps`** city / **`37 fps`** (`33–35` p10) in 10k–14k draw crowds | **+7 to +14 FPS** uplift and much tighter lows (**75–105 fps** with FSR 3.1 2× FG in Gamescope). |
+
 `fsr_version` (above) picks FSR 4 on Radeon cards that have it, and `reflex = on` drives AMD Anti-Lag 2 where NVIDIA Reflex is missing.
 
 ### PC Setup
