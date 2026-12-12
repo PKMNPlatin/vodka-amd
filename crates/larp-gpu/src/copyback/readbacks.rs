@@ -528,9 +528,65 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
+/// `LARP_COPYBACK_SCOPED_UAV=1`: opt-in optimization that uses per-resource UAV
+/// barriers on graphics-queue readback tails (keeping the global `UAV(NULL)`
+/// barrier on compute-queue submissions where culling/indirect UAVs may be
+/// read by graphics).
+pub(super) fn scoped_uav() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPYBACK_SCOPED_UAV")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| matches!(v, "1" | "on" | "true"));
+        if on {
+            tracing::info!("copyback: using per-resource UAV barriers on graphics-queue readbacks (LARP_COPYBACK_SCOPED_UAV=1)");
+        }
+        on
+    })
+}
+
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
-pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
+/// When `scoped` is true (graphics queue + `LARP_COPYBACK_SCOPED_UAV=1`), emits
+/// per-resource UAV barriers for the readback source buffers instead of a
+/// global NULL-resource UAV barrier.
+pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy], scoped: bool) {
     if copies.is_empty() {
+        return;
+    }
+    if scoped {
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
+        for c in copies {
+            let raw = windows::core::Interface::as_raw(&c.shadow.buffer);
+            if barriers.iter().any(|b| unsafe {
+                b.Anonymous.UAV.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r)) == Some(raw)
+            }) {
+                continue;
+            }
+            barriers.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(c.shadow.buffer.clone())),
+                    }),
+                },
+            });
+        }
+        // SAFETY: an open list; the card buffers and read-back buffers are live
+        // (the copies hold them); each range lies inside both.
+        unsafe {
+            list.ResourceBarrier(&barriers);
+            for c in copies {
+                for &(from, to) in &c.ranges {
+                    list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                }
+            }
+            for mut b in barriers {
+                std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+            }
+        }
         return;
     }
     // SAFETY: an open list; the card buffers and read-back buffers are live

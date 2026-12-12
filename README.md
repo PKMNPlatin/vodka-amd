@@ -94,6 +94,7 @@ VODKA carries the AMD fixes from LarpCity's AMD builds and `freaky-larp` (`larp-
 |---|---|---|
 | `LARP_ASYNC_COMPUTE` | `0` on Windows AMD, `1` on Linux Wine/RADV | True D3D12 async compute queue (disabled by default on native Windows AMD to avoid RDNA 4 `0x887A0006` device removals; safe and faster on Linux RADV). |
 | `LARP_COPY_ON_GRAPHICS` | `1` on Wine + ReBAR | Coalesces remaining small `copy_send` uploads onto the graphics queue to eliminate SDMA-to-GFX semaphore stalls. |
+| `LARP_COPYBACK_SCOPED_UAV` | `0` (off) | Uses per-resource UAV barriers on graphics-queue readback tails (keeping global `UAV(NULL)` on compute-queue submissions so culling UAVs stay synchronized). |
 | `LARP_ROOT_CONSTANTS_FIRST` | `1` on AMD | Hoists root user-data constants ahead of root views in AMD root signatures and marks `SLOT_SHIFTS`/`SLOT_STRIDES` static while executing. |
 | `LARP_RT_UPDATE_EVERY` | `1` (off) | Staggers in-place BLAS `PERFORM_UPDATE` refits (skinned NPCs/vehicles) to every `N`th frame (`N >= 2`) while keeping new builds and TLAS transforms full-rate. |
 | `LARP_RT_SKIP_SHADOW_FAR` | `0` (off) | Binds an empty TLAS to the far-field continuation view (`view 1`) in RT shadow shaders only, keeping GI and indoor reflections intact. |
