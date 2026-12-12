@@ -88,6 +88,23 @@ VODKA carries the AMD fixes from LarpCity's AMD builds and `freaky-larp` (`larp-
 - **AMD FSR async compute, ReBAR, and GPU optimizations.** FSR frame generation runs on a dedicated async compute queue with double-buffered pictures (and three swapchain buffers under Wine); ReBAR `GPU_UPLOAD` direct VRAM writes (`LARP_REBAR_FED_HEAP`, `LARP_REBAR_BUFOBJ`, `LARP_REBAR_TAKEN`) bypass staging copies on supported GPUs; remaining small `copy_send` uploads coalesce onto the graphics queue (`LARP_COPY_ON_GRAPHICS`, default on Wine + ReBAR) to eliminate SDMA-to-GFX semaphore stalls; streamed geometry buffers commit whole in VRAM on GPUs with at least 14 GiB dedicated memory to eliminate `UpdateTileMappings` stalls; and AMD root signatures hoist user-data constants ahead of root views (`LARP_ROOT_CONSTANTS_FIRST`) while marking `SLOT_SHIFTS`/`SLOT_STRIDES` SRVs `DATA_STATIC_WHILE_SET_AT_EXECUTE`.
 - **CPU, audio, and high-refresh optimizations.** `larp-recomp` (`LARP_RECOMP`) recompiles hot pure-CPU title functions in native Rust; `LARP_TEX_WORKERS` parallelizes texture detiling on below-normal background pools with coalesced macro-tile mip-tail strips; console affinity masks spread across physical cores first on symmetric CPUs (`LARP_CORES=spread`); XMA audio overlap and PCM packing are AVX2-vectorized; frame-rate caps up to 280 fps and unlimited are honored past the title's 60 fps startup clamp; and active `LARP_*`/`PROTON_*`/`RADV_*`/`VKD3D_*` environment variables and `LARP_RT_FAST_TRACE` mode are logged at startup (recommended on Linux/Proton: `PROTON_USE_NTSYNC=1 LARP_RT_FAST_TRACE=all`).
 
+#### `vodka-amd` environment flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `LARP_ASYNC_COMPUTE` | `0` on Windows AMD, `1` on Linux Wine/RADV | True D3D12 async compute queue (disabled by default on native Windows AMD to avoid RDNA 4 `0x887A0006` device removals; safe and faster on Linux RADV). |
+| `LARP_COPY_ON_GRAPHICS` | `1` on Wine + ReBAR | Coalesces remaining small `copy_send` uploads onto the graphics queue to eliminate SDMA-to-GFX semaphore stalls. |
+| `LARP_ROOT_CONSTANTS_FIRST` | `1` on AMD | Hoists root user-data constants ahead of root views in AMD root signatures and marks `SLOT_SHIFTS`/`SLOT_STRIDES` static while executing. |
+| `LARP_RT_UPDATE_EVERY` | `1` (off) | Staggers in-place BLAS `PERFORM_UPDATE` refits (skinned NPCs/vehicles) to every `N`th frame (`N >= 2`) while keeping new builds and TLAS transforms full-rate. |
+| `LARP_RT_SKIP_SHADOW_FAR` | `0` (off) | Binds an empty TLAS to the far-field continuation view (`view 1`) in RT shadow shaders only, keeping GI and indoor reflections intact. |
+| `LARP_RT_SKIP_ALPHA_FAR` | `0` (off) | Binds an empty TLAS to the outer/far structure (`view 0`) in `GatherAlphaVBuffer_WithFar`, keeping near-field fence/transparency RT intact. |
+| `LARP_RT_SKIP_ALPHA` | `0` (off) | Binds an empty TLAS to all views of `GatherAlphaVBuffer*`, cutting alpha/fence V-buffer RT traversal while keeping opaque GI, reflections, and shadows intact. |
+| `LARP_RT_PROBES_EVERY` | `1` (off) | Runs GI `ScreenProbes_TraceRays_*` dispatches every `N`th frame (`N >= 2`), letting the temporal GI accumulator reuse the previous frame's probe radiance. |
+| `LARP_RT_VBUF_EVERY` | `1` (off) | Experimental: runs `RaytraceVBuffer_*` dispatches every `N`th frame (`N >= 2`); may flicker reflections if the title clears the V-buffer each frame. |
+| `LARP_RT_CANDIDATE_CAP` | `0` (off) | Caps per-ray `Proceed()` candidate-loop iterations to `N` (`N >= 1`, e.g. `6`) in `RaytraceVBuffer` and `GatherAlphaVBuffer_WithFar` to limit RDNA 2 wave divergence on layered transparency. |
+| `LARP_RT_FORCE_OPAQUE` | `0` (off) | Sets `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE` on BLAS triangle geometries so queries skip per-candidate alpha-test `Proceed()` loops (foliage/fences cast fuller RT shadows). |
+| `LARP_RT_SKIP_FAR` | `0` (off) | Binds an empty TLAS to `view 1` across all `_WithFar` shaders (not recommended indoors: can cause sky to reflect through interior floors). |
+
 `fsr_version` (above) picks FSR 4 on Radeon cards that have it, and `reflex = on` drives AMD Anti-Lag 2 where NVIDIA Reflex is missing.
 
 ### PC Setup
