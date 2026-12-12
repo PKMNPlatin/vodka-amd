@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# The Windows release (dist/vodka-win64.zip and VILauncher-ready dist/vodka-amd-win64.zip) built on Linux
+# Needs cargo-xwin, dxc (directx-shader-compiler), pnpm (or corepack, unless --vilauncher), and python3
+#
+# Usage: scripts/build-release.sh [--target-dir DIR] [--skip-build] [--allow-dirty] [--vilauncher]
+#   --target-dir DIR  Cargo output directory (default CARGO_TARGET_DIR, then target/);
+#                     the launcher is built into DIR/launcher
+#   --skip-build      package existing builds of this commit made by this script
+#   --allow-dirty     package a checkout with uncommitted changes (test builds only)
+#   --vilauncher      only build and package dist/vodka-amd-win64.zip (single exe, no Tauri launcher)
+set -euo pipefail
+
+usage() { sed -n '5,10p' "$0" | sed 's/^# \{0,1\}//'; }
+fail() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+targetDir="${CARGO_TARGET_DIR:-}"
+skipBuild=false
+allowDirty=false
+viLauncherOnly=false
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target-dir) targetDir="${2:?--target-dir needs a directory}"; shift 2 ;;
+        --skip-build) skipBuild=true; shift ;;
+        --allow-dirty) allowDirty=true; shift ;;
+        --vilauncher) viLauncherOnly=true; shift ;;
+        -h | --help) usage; exit 0 ;;
+        *) usage >&2; fail "unknown option '$1'" ;;
+    esac
+done
+
+repository="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+targetDir="$(realpath -m "${targetDir:-$repository/target}")"
+launcherTargetDir="$targetDir/launcher"
+triple=x86_64-pc-windows-msvc
+launcherDir="$repository/launcher"
+
+commit="$(git -C "$repository" rev-parse HEAD)"
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail 'could not read the checkout commit'
+dirty="$(git -C "$repository" status --porcelain --untracked-files=no)"
+if [ -n "$dirty" ] && ! $allowDirty; then
+    fail "the checkout has uncommitted changes:"$'\n'"$dirty"$'\n'"Commit them or pass --allow-dirty."
+fi
+
+# one version everywhere: the launcher reads its own to offer updates
+jsonVersion() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$1"; }
+version="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$launcherDir/src-tauri/Cargo.toml" | head -1)"
+tauriVersion="$(jsonVersion "$launcherDir/src-tauri/tauri.conf.json")"
+packageVersion="$(jsonVersion "$launcherDir/package.json")"
+changelogVersion="$(sed -nE 's/^## ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "$repository/CHANGELOG.md" | head -1)"
+if [ -z "$version" ] || [ "$tauriVersion" != "$version" ] || [ "$packageVersion" != "$version" ] ||
+    [ "$changelogVersion" != "$version" ]; then
+    fail "versions disagree: launcher/src-tauri/Cargo.toml=$version, launcher/src-tauri/tauri.conf.json=$tauriVersion," \
+        "launcher/package.json=$packageVersion, CHANGELOG.md=$changelogVersion"
+fi
+
+# build IDs (VODKA-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;) in a file's bytes, or stdin's
+buildIds() { { grep -aoE 'VODKA-BUILD-ID:[0-9a-f]{12}-[0-9]{14};' "${1:--}" || true; } | sed 's/^VODKA-BUILD-ID://; s/;$//' | sort -u; }
+assertBuildId() {
+    local name="$1" ids="$2" expected="$3"
+    [ "$ids" = "$expected" ] ||
+        fail "$name has build ID ${ids:-none (a build made outside this script)}, expected $expected. Refusing to package a stale or foreign build."
+}
+
+executable="$targetDir/$triple/release/vodka.exe"
+launcherExecutable="$launcherTargetDir/$triple/release/larp-launcher.exe"
+
+if $skipBuild; then
+    requiredBins=("$executable")
+    $viLauncherOnly || requiredBins+=("$launcherExecutable")
+    for path in "${requiredBins[@]}"; do
+        [ -f "$path" ] || fail "release executable missing at '$path'. Run the script without --skip-build first."
+    done
+    buildId="$(buildIds "$executable")"
+    if [ "$(wc -l <<<"$buildId")" -ne 1 ] || [[ "$buildId" != "${commit:0:12}-"* ]]; then
+        fail "'$executable' was not built by this script from commit ${commit:0:12}. Run without --skip-build."
+    fi
+else
+    buildId="${commit:0:12}-$(date -u +%Y%m%d%H%M%S)"
+    dxc="${DXC:-$(command -v dxc || true)}"
+    [ -n "$dxc" ] || fail 'dxc not found: install directx-shader-compiler or name the compiler in DXC'
+    "$dxc" -help >/dev/null 2>&1 || fail "dxc failed to start at '$dxc'"
+    command -v cargo-xwin >/dev/null || fail 'cargo-xwin not found: install it (cargo install --locked cargo-xwin)'
+    if ! $viLauncherOnly; then
+        # checked before the long fat-LTO build rather than after it (#128)
+        if command -v pnpm >/dev/null; then
+            pnpm=(pnpm)
+        elif command -v corepack >/dev/null; then
+            pnpm=(corepack pnpm)
+        else
+            fail "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable'."
+        fi
+        "${pnpm[@]}" --version >/dev/null || fail "pnpm failed to start ('${pnpm[*]} --version')"
+    fi
+    # opus includes <Intsafe.h>, the SDK ships intsafe.h, and Linux is case sensitive
+    caseShims="$targetDir/xwin-case-shims"
+    mkdir -p "$caseShims"
+    printf '#include <intsafe.h>\n' >"$caseShims/Intsafe.h"
+    # clang-cl wants the target feature for intrinsics MSVC allows anywhere; x86-64-v3 is required anyway
+    # (CL, not _CL_: clang-cl appends _CL_ after cc-rs's "--")
+    export CL="/imsvc$caseShims /clang:-march=x86-64-v3${CL:+ $CL}"
+
+    # vodka.exe: fat LTO and one codegen unit, as the published builds are
+    (cd "$repository" && env -u CARGO_ENCODED_RUSTFLAGS DXC="$dxc" RUSTFLAGS='-C target-cpu=x86-64-v3' \
+        CARGO_TARGET_DIR="$targetDir" CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+        VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked -p larp --target "$triple")
+
+    if ! $viLauncherOnly; then
+        # vodka-launcher.exe: the web UI, then the Tauri program that embeds it
+        # pnpm 12 stops on esbuild's install script, which vite does not need: left unrun
+        # --ignore-scripts also stops pnpm 12 from adding an allowBuilds placeholder to pnpm-workspace.yaml
+        (cd "$launcherDir" && "${pnpm[@]}" install --frozen-lockfile --config.strict-dep-builds=false --ignore-scripts && "${pnpm[@]}" build)
+        (cd "$launcherDir/src-tauri" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR="$launcherTargetDir" \
+            VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked --target "$triple")
+    fi
+fi
+
+assertBuildId vodka.exe "$(buildIds "$executable")" "$buildId"
+$viLauncherOnly || assertBuildId vodka-launcher.exe "$(buildIds "$launcherExecutable")" "$buildId"
+
+# build.rs writes shader output below the checkout, whatever the target directory
+shaderSource="$repository/shaders/replace"
+shaderOutput="$repository/target/shader-replace"
+# RETIRED replacements (crates/larp-gpu/src/shader_replace.rs) stay out of clean installs (#227)
+retired="$(sed -n '/const RETIRED: &\[&str\] = &\[/,/\];/p' "$repository/crates/larp-gpu/src/shader_replace.rs" |
+    grep -oE '"[0-9a-f]{16}\.(compute|pixel|vertex|mesh)"' | tr -d '"' || true)"
+latestInclude="$(find "$repository/shaders" -type f \( -name '*.hlsli' -o -name '*.h' \) -printf '%T@ %p\n' |
+    sort -n | tail -1 | cut -d' ' -f2-)"
+shaderFiles=()
+hasHlsl=false
+for source in "$shaderSource"/*.hlsl "$shaderSource"/*.views "$shaderSource"/*.interface; do
+    [ -f "$source" ] || continue
+    file="${source##*/}"
+    stem="${file%.*}"
+    extension="${file##*.}"
+    if grep -qxF "${stem,,}" <<<"$retired"; then
+        continue
+    fi
+    if [ "$extension" = hlsl ]; then
+        hasHlsl=true
+        output="$shaderOutput/$stem.dxil"
+        [ -f "$output" ] || fail "missing shader output '$output'"
+        isStale=false
+        if [ "$(stat -c %s "$output")" -lt 32 ] || [ "$output" -ot "$source" ]; then
+            isStale=true
+        elif [ -n "$latestInclude" ] && [ "$output" -ot "$latestInclude" ]; then
+            isStale=true
+        fi
+        $isStale && fail "shader output '$output' is incomplete or stale. Rebuild before packaging."
+    else
+        output="$shaderOutput/$file"
+        [ -f "$output" ] || fail "missing shader output '$output'"
+        cmp -s "$output" "$source" || fail "shader metadata '$output' differs from its source. Rebuild before packaging."
+    fi
+    shaderFiles+=("$output")
+done
+$hasHlsl || fail 'no replacement shader sources found'
+mapfile -t shaderFiles < <(printf '%s\n' "${shaderFiles[@]}" | sort)
+
+package=vodka-win64
+zipName="$package.zip"
+viZipName="vodka-amd-win64.zip"
+dist="$repository/dist"
+release="$dist/$package"
+mkdir -p "$dist"
+stage="$(mktemp -d "$dist/.release-XXXXXXXX.part")"
+payload="$stage/$package"
+backup="$stage/previous"
+
+rootFiles=(vodka.exe vodka-launcher.exe LICENSE README.md CHANGELOG.md)
+declare -A subfolders=(
+    [scripts]='^get-runtimes\.ps1$'
+    [licenses]='^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
+    [shader-replace]='^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
+)
+copyNames=(LICENSE README.md CHANGELOG.md scripts/get-runtimes.ps1 licenses/D3D12MA-LICENSE.txt
+    licenses/D3D12MA-NOTICES.txt licenses/VI-Ultrawide-CREDITS.txt)
+copySources=(LICENSE README.md CHANGELOG.md scripts/get-runtimes.ps1 crates/larp-gpu/d3d12ma/LICENSE.txt
+    crates/larp-gpu/d3d12ma/NOTICES.txt crates/larp-ultrawide/CREDITS.txt)
+
+cleanup() {
+    if [ -d "$backup" ] && [ ! -e "$release" ]; then
+        printf 'warning: the previous release folder is still at %s\n' "$backup" >&2
+    elif [ -d "$stage" ]; then
+        rm -rf -- "$stage"
+    fi
+}
+trap cleanup EXIT
+
+# a release folder where someone installed runtimes or copied personal data is in use
+if [ -e "$release" ] || [ -L "$release" ]; then
+    [ -d "$release" ] && [ ! -L "$release" ] || fail "expected a normal release folder at '$release'"
+    for item in "$release"/* "$release"/.[!.]*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        name="${item##*/}"
+        [ ! -L "$item" ] || fail "move '$item' out of the release folder before rebuilding"
+        if [ -d "$item" ] && [ -n "${subfolders[$name]:-}" ]; then
+            for file in "$item"/* "$item"/.[!.]*; do
+                [ -e "$file" ] || [ -L "$file" ] || continue
+                if [ -d "$file" ] || [ -L "$file" ] || ! [[ "${file##*/}" =~ ${subfolders[$name]} ]]; then
+                    fail "move '$file' out of the release folder before rebuilding"
+                fi
+            done
+        elif [ -d "$item" ] || ! printf '%s\n' "${rootFiles[@]}" | grep -qxF "$name"; then
+            fail "move '$item' out of the release folder before rebuilding"
+        fi
+    done
+fi
+
+for folder in "${!subfolders[@]}"; do
+    mkdir -p "$payload/$folder"
+done
+cp -- "$executable" "$payload/vodka.exe"
+$viLauncherOnly || cp -- "$launcherExecutable" "$payload/vodka-launcher.exe"
+for index in "${!copyNames[@]}"; do
+    cp -- "$repository/${copySources[$index]}" "$payload/${copyNames[$index]}"
+done
+cp -- "${shaderFiles[@]}" "$payload/shader-replace/"
+
+makeZip() {
+    local archive="$1"
+    shift
+    if command -v zip >/dev/null; then
+        (cd "$payload" && zip -q -X -D -9 "$archive" -- "$@")
+    else
+        python3 -c '
+import os, sys, zipfile
+root, archive_path, entries = sys.argv[1], sys.argv[2], sys.argv[3:]
+with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for entry in entries:
+        zf.write(os.path.join(root, entry), entry)
+' "$payload" "$archive" "$@"
+    fi
+}
+
+verifyZip() {
+    local archive="$1" checkLauncher="$2"
+    shift 2
+    local zipped missing=() entryName name
+    zipped="$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$archive")"
+    for entryName in "$@"; do
+        grep -qxF -- "$entryName" <<<"$zipped" || missing+=("$entryName")
+    done
+    [ ${#missing[@]} -eq 0 ] || fail "the zip '${archive##*/}' is missing: ${missing[*]}"
+    local bins=(vodka.exe)
+    $checkLauncher && bins+=(vodka-launcher.exe)
+    for name in "${bins[@]}"; do
+        assertBuildId "zipped $name" "$(python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$archive" "$name" | buildIds)" "$buildId"
+    done
+}
+
+shaderEntries=()
+for shader in "${shaderFiles[@]}"; do
+    shaderEntries+=("shader-replace/${shader##*/}")
+done
+
+# VILauncher-ready archive: single executable (vodka.exe only) so local ZIP import
+# does not reject it for having multiple possible launch executables
+viEntryNames=(vodka.exe "${copyNames[@]}" "${shaderEntries[@]}")
+viZip="$stage/$viZipName"
+makeZip "$viZip" "${viEntryNames[@]}"
+verifyZip "$viZip" false "${viEntryNames[@]}"
+
+writtenZips=("$viZipName")
+if ! $viLauncherOnly; then
+    entryNames=(vodka.exe vodka-launcher.exe "${copyNames[@]}" "${shaderEntries[@]}")
+    zip="$stage/$zipName"
+    makeZip "$zip" "${entryNames[@]}"
+    verifyZip "$zip" true "${entryNames[@]}"
+    writtenZips=("$zipName" "$viZipName")
+fi
+
+(cd "$stage" && sha256sum "${writtenZips[@]}") >"$stage/SHA256SUMS.txt"
+
+if [ -e "$release" ]; then mv -- "$release" "$backup"; fi
+if ! mv -- "$payload" "$release"; then
+    if [ -e "$backup" ]; then mv -- "$backup" "$release"; fi
+    fail "could not move the new release folder into place at '$release'"
+fi
+$viLauncherOnly || mv -f -- "$zip" "$dist/$zipName"
+mv -f -- "$viZip" "$dist/$viZipName"
+mv -f -- "$stage/SHA256SUMS.txt" "$dist/SHA256SUMS.txt"
+
+echo "Wrote ${writtenZips[*]} and SHA256SUMS.txt in $dist: v$version, build $buildId (${#shaderFiles[@]} shader files)."

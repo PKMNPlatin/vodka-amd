@@ -227,8 +227,8 @@ pub(crate) fn near_heaps(va: u64) -> String {
 /// tiers 1 and 2; tier 3 hardware may take more.
 const PORTABLE_VIEWS: u32 = 1_000_000;
 
-/// The size of every host view heap on a host that takes more than
-/// [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
+/// The size of every host view heap with `LARP_VIEW_HEAP=uncapped` on a host
+/// that takes more than [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
 /// views in the retail game) plus the lists' slots ([`SINGLES`],
 /// [`STAGED`]) fits, and the last slot is the null slot every view index at
 /// or past it reads.
@@ -264,7 +264,10 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
+        // shaders/replace bakes in this heap's slots (null 999,999, title end 606,782)
+        let is_uncapped_asked = std::env::var("LARP_VIEW_HEAP")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("uncapped"));
+        let views = if is_uncapped_asked && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS

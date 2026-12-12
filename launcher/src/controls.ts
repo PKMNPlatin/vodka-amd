@@ -450,6 +450,7 @@ export const upscalingTabFields: string[] = [
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
+  'fsr_version',
   'useMfgUnlocker',
   'reflex',
 ]
@@ -493,6 +494,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
+  fsr_version: 'Auto uses the newest FSR your GPU supports. FSR 4 (ML) upscales on Radeon RX 6000+ and Ryzen AI; its frame generation needs RX 9000. FSR 3.1 is lighter. Applies on next launch.',
   reflex: 'Reduces the delay between input and what you see.',
   texture_detail: 'Lower this if you run out of video memory.',
   motion_blur: 'Blurs movement to make it look smoother.',
@@ -535,6 +537,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+    { value: '120', label: '120' },
+    { value: '144', label: '144' },
+    { value: '240', label: '240' },
+    { value: '280', label: '280' },
+    { value: 'unlimited', label: 'Unlimited', matches: ['unlimited', '300'] },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },
@@ -562,6 +569,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+  ],
+  fsr_version: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'fsr 4', label: 'FSR 4' },
+    { value: 'fsr 3.1', label: 'FSR 3.1' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },

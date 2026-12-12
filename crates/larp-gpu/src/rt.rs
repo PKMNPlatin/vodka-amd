@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -184,10 +184,109 @@ struct Copies {
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
-    /// Our pass that copies a range of the pool to another ([`COPY`]).
+    /// Our pass that copies a range of the pool to another ([`COPY`], or [`COPY_SRV`] with
+    /// `LARP_RT_COPY_SRV=1`).
     copy: Pass,
+    /// Whether `copy` reads the pool through a root SRV (`LARP_RT_COPY_SRV=1`).
+    copy_srv: bool,
     /// [`INSTANCES`], which also writes the instance array.
     instances: Pass,
+}
+
+/// `LARP_RT_SKIP_FAR=1`: opt-in GPU-load optimization that binds an empty TLAS
+/// to the far-field continuation structure (`view == 1`, `t249`) in `_WithFar`
+/// GI, reflection, and shadow shaders while leaving all portal/volume BVHs
+/// intact.
+fn skip_far() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_SKIP_FAR")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| matches!(v, "1" | "on" | "true"));
+        if on {
+            tracing::info!("host ray tracing: skipping far-field continuation TLAS (LARP_RT_SKIP_FAR=1)");
+        }
+        on
+    })
+}
+
+/// Shaders whose structure view 1 (`t249`) is the far-field continuation BVH
+/// (never a portal/volume BVH).
+fn is_far_view1(hash: &str) -> bool {
+    matches!(
+        hash,
+        "1250dc0656b3c091"
+            | "17829ac71aab4e8d"
+            | "306e8053bb5c7b83"
+            | "3592426e3e9142d8"
+            | "36f04a4ed0ad1d9b"
+            | "381ef16494cc782d"
+            | "43ce3255529b200a"
+            | "693d1d787d4a22eb"
+            | "6d7fe7745ab9c6d8"
+            | "7ec122fc9eedf367"
+            | "8e5d070d8d4793ea"
+            | "9ad3577822ed8af2"
+            | "b0f711280e298008"
+            | "b58eb3ca6ee46427"
+            | "c2d3fdeffa839418"
+            | "ca91c1392fd098a4"
+            | "d50c03da6d935d87"
+            | "d5f6125b52723fc9"
+            | "e9c39e7efe3c508d"
+            | "f22a76fcb967ee59"
+            | "f607780aa8e502d0"
+            | "fb515ca95d694c18"
+            | "ffd9788ba9fec033"
+    )
+}
+
+/// `LARP_RT_FORCE_OPAQUE=1`: opt-in GPU-load optimization that sets
+/// `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE` on every BLAS triangle geometry so
+/// hardware ray queries resolve hits in fixed-function hardware without running
+/// the per-candidate alpha-test `Proceed()` loops (foliage/fences cast fuller
+/// RT shadows; buildings, NPCs, lighting, and reflections stay intact).
+fn force_opaque() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_FORCE_OPAQUE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| matches!(v, "1" | "on" | "true"));
+        if on {
+            tracing::info!("host ray tracing: forcing opaque geometry flags (LARP_RT_FORCE_OPAQUE=1)");
+        }
+        on
+    })
+}
+
+/// `LARP_RT_UPDATE_EVERY=N` (N >= 2): opt-in GPU-load optimization that
+/// staggers in-place BLAS `PERFORM_UPDATE` refits (skinned NPCs/vehicles) to
+/// run every Nth frame while keeping all new BLAS builds, post-build queries,
+/// and TLAS instance-transform updates at full frame rate.
+fn blas_update_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let n = std::env::var("LARP_RT_UPDATE_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 2)
+            .unwrap_or(1);
+        if n >= 2 {
+            tracing::info!(every = n, "host ray tracing: staggering in-place BLAS updates (LARP_RT_UPDATE_EVERY)");
+        }
+        n
+    })
+}
+
+/// `LARP_RT_COPY_SRV=1`: opt-in RDNA2 RADV ray-tracing workaround where the
+/// pass copying triangle positions within the pool reads them through a root
+/// SRV (`t0`) instead of the UAV (`u0`) it writes. Off by default.
+fn copy_srv() -> bool {
+    std::env::var("LARP_RT_COPY_SRV").is_ok_and(|v| v.trim() == "1")
 }
 
 // SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
@@ -278,6 +377,9 @@ fn make_ready() -> Option<Ready> {
     };
     if !off() {
         tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+        if copies.copy_srv {
+            tracing::info!("host ray tracing: copies within the pool read it through an SRV (LARP_RT_COPY_SRV=1)");
+        }
     }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
@@ -310,7 +412,12 @@ fn make_ready() -> Option<Ready> {
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
-    let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
+    let copy_srv = copy_srv();
+    let copy = if copy_srv {
+        pass(device, "copies of positions", COPY_SRV, &COPY_SRV_ROOT)?
+    } else {
+        pass(device, "copies of positions", COPY, &COPY_ROOT)?
+    };
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = if off() {
@@ -332,7 +439,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, triangles, copy, copy_srv, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -734,9 +841,12 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Copies in the compacting mode made as clones because the source is kept whole
+/// ([`kept_whole`]).
+const C_COMPACT_WHOLE: usize = 53;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 54;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -1390,6 +1500,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     list.note_rt_read();
     let pool = ready.copies.gpu;
+    if view == 1 && skip_far() && is_far_view1(hash) {
+        list.keep(&ready.empty);
+        count(hash, P_BOUND_EMPTY);
+        return Some((ready.empty_gpu, pool));
+    }
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
@@ -2281,6 +2396,17 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let standing = (job.flags & 0x20 != 0)
                 .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
                 .flatten();
+            // Opt-in BLAS update throttling: when a valid updatable BLAS already
+            // stands at `dest` and no compacted-size query is waiting on it, stagger
+            // in-place deformation refits across frames while keeping TLAS updates
+            // and fresh builds at full rate.
+            let every = blas_update_every();
+            if every >= 2 && standing.is_some() && !job.top && job.posts.is_empty() {
+                let phase = crate::frame::current().wrapping_add(dest >> 12);
+                if !phase.is_multiple_of(every) {
+                    continue;
+                }
+            }
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
@@ -2492,6 +2618,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
+                // (its compacted size was answered as its full size)
+                if keeps_whole(from.updatable) {
+                    C[C_COMPACT_WHOLE].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 if !from.compactable {
                     C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
                     return None;
@@ -2532,6 +2663,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
+        // (rebuilt to take updates since its size was read: not compacted, and too small a
+        // range for a clone)
+        if compact.is_some() && keeps_whole(from.updatable) {
+            gone(m, dest);
+            return;
+        }
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -2612,7 +2749,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                if copies.copy_srv {
+                    l.list.SetComputeRootShaderResourceView(1, copies.gpu);
+                    l.list.SetComputeRootUnorderedAccessView(2, copies.gpu);
+                } else {
+                    l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                }
                 l.list.Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
@@ -2903,9 +3045,10 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         _ => return Err(Refusal::IndexFormat),
     };
     let present = |yes: bool| if yes { stand_in } else { 0 };
+    let geom_flags = (flags as i32 & 3) | if force_opaque() { D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 } else { 0 };
     let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3),
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(geom_flags),
         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                 Transform3x4: present(transform != 0),
@@ -2937,10 +3080,19 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
         All,
     }
     static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
+    let mode = *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+            Some("0" | "off") => Mode::Off,
+            Some("all" | "blas") => Mode::All,
+            _ => Mode::TlasOnly,
+        };
+        let label = match mode {
+            Mode::Off => "off",
+            Mode::TlasOnly => "top",
+            Mode::All => "all",
+        };
+        tracing::info!(mode = label, "host ray tracing: fast-trace preference (LARP_RT_FAST_TRACE)");
+        mode
     });
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
     let promote = match mode {
@@ -3545,6 +3697,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The distinct destination resources of `descs`, for scoped UAV barriers
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
+    // Beside each of `descs`: its compacted size was written by the CPU, no query is attached.
+    let mut sized_here: Vec<bool> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut build_memory = Vec::new();
@@ -3729,6 +3883,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (p.clone(), slots - 1)
             });
             let at = slot.as_ref().map(|s| s.1);
+            // One kept whole ([`kept_whole`]), built in full or updated: its compacted size is
+            // its full size (the prebuild's), written here and not asked of the card, so the
+            // title sizes its compaction copy's destination to that and the copy is a clone.
+            let whole = slot.is_some() && keeps_whole(flags & 0x1 != 0);
+            if let (true, Some((p, s))) = (whole, &slot) {
+                // SAFETY: the mapping of the call's post-build buffer, a qword a compactable
+                // build; no query writes this one, and the structure is not in the map (where
+                // a compaction copy reads it) before `put` below.
+                unsafe {
+                    std::ptr::write_volatile(p.data.cast::<u64>().add(*s as usize), info.ResultDataMaxSizeInBytes)
+                };
+            }
+            sized_here.push(whole);
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
@@ -3885,7 +4052,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
-        for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+        for (((desc, k, slot), (at, scratch_size, result_size)), &here) in descs.iter_mut().zip(build_memory).zip(&sized_here) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -3901,7 +4068,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }) {
                 l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
             }
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            let info = slot.filter(|_| !here).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
@@ -4092,6 +4259,24 @@ mod build_batch_tests {
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// Whether a structure is kept whole: under Wine, one built with `ALLOW_UPDATE`. Its compacted
+/// size is answered as its full size (written by the CPU, no post-build query, for its full
+/// build and its updates alike) and a compaction copy of it is a clone, so no compacted
+/// structure is ever updated in place under vkd3d-proton (#2426).
+fn kept_whole(updatable: bool, wine: bool) -> bool {
+    updatable && wine
+}
+
+/// [`kept_whole`] on this host; said once.
+fn keeps_whole(updatable: bool) -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let whole = kept_whole(updatable, crate::host::on_wine());
+    if whole && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("host ray tracing: under Wine, structures that take updates are not compacted (#2426)");
+    }
+    whole
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -4518,6 +4703,7 @@ const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
+const COPY_SRV_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
@@ -4835,13 +5021,36 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
+///
+/// Uses `RWStructuredBuffer<uint>` instead of `RWByteAddressBuffer::Load4`: Wine's builtin
+/// `d3dcompiler_47` (vkd3d-shader) does not implement `Load4` on `RWByteAddressBuffer`, which
+/// otherwise fails compilation and disables host ray tracing on Linux/Proton.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
+RWStructuredBuffer<uint> pool : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint s = source >> 2;
+    uint d = dest >> 2;
+    for (uint q = id.x; q < quads; q += threads) {
+        uint off = 4u * q;
+        pool[d + off]      = pool[s + off];
+        pool[d + off + 1u] = pool[s + off + 1u];
+        pool[d + off + 2u] = pool[s + off + 2u];
+        pool[d + off + 3u] = pool[s + off + 3u];
+    }
+}
+";
+
+/// [`COPY`] reading the pool through t0, an SRV of the same buffer (`LARP_RT_COPY_SRV=1`).
+const COPY_SRV: &str = r"
+cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
+ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+        pool.Store4(dest + 16u * q, src.Load4(source + 16u * q));
     }
 }
 ";
@@ -5680,7 +5889,8 @@ pub(crate) fn report(frames: f64) {
             "  host ray tracing, the title's calls per frame: builds {:.2}, rehydrates {:.2}, copies {:.2}; \
              compaction copies {:.2} \
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
-             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}; updates of a structure whose update \
+             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}, source kept whole under Wine \
+             {:.2}; updates of a structure whose update \
              before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
@@ -5694,6 +5904,7 @@ pub(crate) fn report(frames: f64) {
             mb(C_COMPACTED_TO),
             per(C_COMPACT_UNFLAGGED),
             per(C_COMPACT_UNREAD),
+            per(C_COMPACT_WHOLE),
             per(C_UPDATE_RESIZED),
             per(C_COPY_OTHER_MODE),
             per(C_POST_ASKED),

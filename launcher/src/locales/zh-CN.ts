@@ -961,6 +961,7 @@ export default {
   "The NVIDIA profile was not applied (administrator approval canceled or failed).": "未应用 NVIDIA 配置：管理员授权已取消或失败。",
   "The change was not made (administrator approval canceled or failed).": "未应用更改：管理员授权已取消或失败。",
   "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.": "减少输入延迟；「增强」还会维持显卡的高频率。适用于 NVIDIA 显卡。",
+  "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. NVIDIA Reflex on NVIDIA cards, AMD Anti-Lag 2 on Radeon cards. Boost also holds the card at its highest clock (NVIDIA only).": "减少输入延迟：NVIDIA 显卡使用 NVIDIA Reflex，Radeon 显卡使用 AMD Anti-Lag 2。「增强」还会维持显卡的高频率（仅限 NVIDIA）。",
   "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.": "驱动着色器堆仍为默认的 512 MB；8 GB 显卡可能遇到 0x887A0005 设备重置。",
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "已提高 vodka.exe 的驱动着色器堆上限，可减少 0x887A0005 设备重置。",
   "The files the game checks at start are there.": "游戏启动时所需检查的文件均已找到。",

@@ -902,6 +902,80 @@ impl Module {
         live
     }
 
+    /// The blocks block `b` branches to.
+    fn successors(&self, b: usize) -> Succs {
+        successors(self.blocks[b].term)
+    }
+
+    /// `LARP_JOIN_EDGES` (`super::join_edges`): a block with no phi and no instruction that
+    /// only jumps on is left out, the block before going straight on and the target's phis
+    /// naming that block. A loop whose exits all lead to one join then has one exit block, as
+    /// DXC writes it, not one empty block per exit, which AMD's compiler joined behind per-lane
+    /// flags (CS 8cb27ccf 144 -> 72 VGPRs). Not where the block before already reaches the
+    /// target, nor for the entry. Exact: no instruction moves; a block left out has no way in,
+    /// so [`Self::write`] leaves it out.
+    pub fn skip_empty_edges(&mut self) {
+        let count = self.blocks.len();
+        let reached = {
+            let mut seen = vec![false; count];
+            let mut stack = Vec::new();
+            if count > 0 {
+                seen[0] = true;
+                stack.push(0usize);
+            }
+            while let Some(block) = stack.pop() {
+                for &next in self.successors(block).iter() {
+                    if !seen[next] {
+                        seen[next] = true;
+                        stack.push(next);
+                    }
+                }
+            }
+            seen
+        };
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for block in (0..count).filter(|&block| reached[block]) {
+            for &next in self.successors(block).iter() {
+                preds[next].push(block);
+            }
+        }
+        for edge in 1..count {
+            let is_empty = self.blocks[edge].phis.is_empty() && self.blocks[edge].body.is_empty();
+            if !reached[edge] || !is_empty {
+                continue;
+            }
+            let Some(Term::Br(target)) = self.blocks[edge].term else {
+                continue;
+            };
+            let [before] = preds[edge][..] else { continue };
+            if target == edge || before == edge || self.successors(before).contains(&target) {
+                continue;
+            }
+            let to = |block: usize| if block == edge { target } else { block };
+            self.blocks[before].term = match self.blocks[before].term {
+                Some(Term::Br(block)) => Some(Term::Br(to(block))),
+                Some(Term::CondBr(condition, taken, not_taken)) => {
+                    Some(Term::CondBr(condition, to(taken), to(not_taken)))
+                }
+                other => other,
+            };
+            for &id in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == edge {
+                            *from = before;
+                        }
+                    }
+                }
+            }
+            preds[edge].clear();
+            if let Some(index) = preds[target].iter().position(|&block| block == edge) {
+                preds[target][index] = before;
+            }
+            self.blocks[edge].term = Some(Term::Ret);
+        }
+    }
+
     /// Gives every loop one latch ([`Self::split_shared_latches`],
     /// [`Self::unify_latches`]) and changes nothing else: no value is
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
@@ -1749,5 +1823,48 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+}
+
+#[cfg(test)]
+mod join_edges_tests {
+    use super::*;
+
+    #[test]
+    fn empty_edge_blocks_are_left_out() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let function_type = m.func_ty(i32t, vec![i32t, i32t]);
+        let f = m.function("dx.op.synthetic", function_type, Some(Attr::ReadNone), false);
+        let main_type = m.func_ty(void, vec![]);
+        m.function("main", main_type, None, true);
+        let (b0, e1, b2, e2, j, e3, k) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let c = m.cmp(b0, pred::EQ, zero, one);
+        m.terminate(b0, Term::CondBr(c, e1, b2));
+        m.terminate(e1, Term::Br(j));
+        let x = m.call(b2, f, vec![zero, one]);
+        m.terminate(b2, Term::Br(e2));
+        m.terminate(e2, Term::Br(j));
+        let p = m.phi(j, i32t);
+        m.set_phi(p, vec![(zero, e1), (x, e2)]);
+        // j also reaches k directly: its edge block on the other side stays
+        m.terminate(j, Term::CondBr(c, e3, k));
+        m.terminate(e3, Term::Br(k));
+        let q = m.phi(k, i32t);
+        m.set_phi(q, vec![(p, e3), (one, j)]);
+        let _ = m.call(k, f, vec![q, p]);
+        m.terminate(k, Term::Ret);
+        m.skip_empty_edges();
+        assert!(matches!(m.blocks[b0].term, Some(Term::CondBr(_, t, f)) if t == j && f == b2));
+        assert!(matches!(m.blocks[b2].term, Some(Term::Br(t)) if t == j));
+        let V::Inst(phi) = p else { unreachable!() };
+        let Op::Phi(incoming) = &m.insts[phi as usize].op else { panic!() };
+        assert_eq!(incoming.iter().map(|&(_, b)| b).collect::<Vec<_>>(), [b0, b2]);
+        assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
+        assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
+        let _ = m.write();
     }
 }

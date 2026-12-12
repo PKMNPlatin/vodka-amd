@@ -497,6 +497,24 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
+    let own = host_rules_for(container);
+    let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
+    if !may_retry_wave32 {
+        return own;
+    }
+    // AMD's 32-lane retry runs the 32-lane CODE rules too
+    let forced = super::lower::with_forced_wave32(|| host_rules_for(container));
+    if forced == own {
+        return own;
+    }
+    let mut both = blake3::Hasher::new();
+    both.update(&own);
+    both.update(&forced);
+    *both.finalize().as_bytes()
+}
+
+/// [`rules_for`] with the forms of the host's wave size.
+fn host_rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };

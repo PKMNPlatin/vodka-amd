@@ -128,7 +128,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
+pub use lower::{coherent_views_enabled, heap_first_lane_enabled, host_amd, host_float_bits, host_max_wave, host_uses_wave32, set_host_amd, set_host_max_wave, host_nvidia, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -167,6 +167,29 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+/// A translator switch on by default on Windows AMD: `1` turns it on, `0` off.
+fn amd_windows_switch(asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => lower::host_amd() && !on_wine(),
+    }
+}
+
+/// `LARP_LOOP_EXIT`: a loop whose latch is a block of its own meets its iteration limit in
+/// the branch before it and leaves through the loop's exit, not by returning at the latch
+/// ([`lower`]'s `folded_latch`); a lane the limit stops goes on after the loop.
+pub fn loop_exit() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    amd_windows_switch(ASKED.get_or_init(|| std::env::var("LARP_LOOP_EXIT").ok()).as_deref())
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks left out ([`bitcode::Module::skip_empty_edges`]).
+pub fn join_edges() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    amd_windows_switch(ASKED.get_or_init(|| std::env::var("LARP_JOIN_EDGES").ok()).as_deref())
 }
 
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
@@ -384,6 +407,22 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_for_host(container);
+    let is_refused = matches!(first, Err(ShaderError::Unsupported { .. }));
+    // AMD runs 32-lane waves too: a refusal gets the forms tested on NVIDIA
+    if is_refused
+        && lower::host_runs_wave64()
+        && !host_uses_wave32()
+        && let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container))
+    {
+        return Ok(shader);
+    }
+    first
+}
+
+/// [`translate`] with the forms of the host's wave size, or those
+/// [`lower::with_forced_wave32`] asks for.
+fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let mut native = translated_program(&c)?;
@@ -484,13 +523,114 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// Which pixel programs `LARP_NO_LIVE_QUADS` has translated with their killed lanes leaving at
+/// the kill ([`structure::without_live_quads`]) instead of going on with their quad. The quad
+/// form removed the device on AMD's Windows driver (`0x887A0006`, LarpCity #353, #430); under
+/// Wine (RADV) the other form gives rainbow glass, so the default takes Windows AMD only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoLiveQuads {
+    /// Unset or unreadable: every such program on Windows AMD ([`live_quads_host`]).
+    ByHost,
+    /// `0`, `off`, `none`.
+    None,
+    /// `1`, `on`, `all`.
+    All,
+    /// Program hashes (16 hex digits, comma separated), sorted.
+    Named(Vec<u64>),
+}
+
+fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
+    let value = value.map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    match value.as_str() {
+        "" => NoLiveQuads::ByHost,
+        "0" | "off" | "none" => NoLiveQuads::None,
+        "1" | "on" | "all" => NoLiveQuads::All,
+        list => {
+            let hash = |text: &str| (text.len() == 16).then(|| u64::from_str_radix(text, 16).ok()).flatten();
+            let named: Option<Vec<u64>> =
+                list.split(',').map(str::trim).filter(|text| !text.is_empty()).map(hash).collect();
+            match named {
+                Some(mut named) if !named.is_empty() => {
+                    named.sort_unstable();
+                    named.dedup();
+                    NoLiveQuads::Named(named)
+                }
+                _ => NoLiveQuads::ByHost,
+            }
+        }
+    }
+}
+
+impl NoLiveQuads {
+    fn takes(&self, is_host_taken: bool, hash: u64) -> bool {
+        match self {
+            NoLiveQuads::ByHost => is_host_taken,
+            NoLiveQuads::None => false,
+            NoLiveQuads::All => true,
+            NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    /// The cache key: nothing where no program is taken, so other hosts keep their keys.
+    fn key(&self, is_host_taken: bool) -> Option<String> {
+        match self {
+            NoLiveQuads::ByHost => is_host_taken.then(|| "all".to_owned()),
+            NoLiveQuads::None => None,
+            NoLiveQuads::All => Some("all".to_owned()),
+            NoLiveQuads::Named(named) => {
+                Some(named.iter().map(|hash| format!("{hash:016x}")).collect::<Vec<_>>().join(","))
+            }
+        }
+    }
+}
+
+fn no_live_quads() -> &'static NoLiveQuads {
+    static ASKED: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| parse_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+/// `LARP_NO_LIVE_QUADS` as it comes out on this host, for the cache key and the log: `all`,
+/// a list of hashes, or nothing. Read after the host device has said its vendor.
+pub fn no_live_quads_key() -> Option<String> {
+    no_live_quads().key(live_quads_host())
+}
+
+/// The host [`NoLiveQuads::ByHost`] takes programs on: AMD under Windows, not Wine.
+fn live_quads_host() -> bool {
+    lower::host_amd() && !on_wine()
+}
+
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
+/// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
+/// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    let is_taken = no_live_quads().takes(live_quads_host(), by_hash::hash(c));
+    if is_taken && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -637,6 +777,26 @@ fn emit_forms(
     }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
+    // AMD: retried without early-outs or skips, as the 32-lane forms below are
+    let is_stuck_on_wave64 = !host_uses_wave32()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what));
+    if is_stuck_on_wave64 {
+        let forms = [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)];
+        for p in forms.iter().flatten() {
+            let Ok(st) = structure::structure(p) else { continue };
+            let Ok(io) = io::raise(p, native) else { continue };
+            let Ok(res) = resource::track(p, &native.layout, native.stage, Some(&st)) else { continue };
+            let again = emit_program(c, native, p, &st, &io, &res);
+            if again.is_ok() {
+                lower::take_needs();
+                return again.map(|(shader, _)| shader);
+            }
+        }
+        // drop the retries' needs
+        lower::take_needs();
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -1422,4 +1582,72 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod no_live_quads_tests {
+    use super::{NoLiveQuads, parse_no_live_quads};
+
+    const FIRST: u64 = 0xc10e_7d95_d826_6d2a;
+    const SECOND: u64 = 0x43fc_2af1_f709_20f1;
+
+    #[test]
+    fn unset_takes_every_program_on_the_host_it_names_only() {
+        for unset in [None, Some(""), Some("  ")] {
+            let asked = parse_no_live_quads(unset);
+            assert_eq!(asked, NoLiveQuads::ByHost);
+            assert!(asked.takes(true, FIRST));
+            assert!(!asked.takes(false, FIRST));
+        }
+    }
+
+    #[test]
+    fn off_takes_none_and_all_takes_every_program_on_any_host() {
+        for off in ["0", "off", "none", " OFF "] {
+            let asked = parse_no_live_quads(Some(off));
+            assert_eq!(asked, NoLiveQuads::None, "{off:?}");
+            assert!(!asked.takes(true, FIRST) && !asked.takes(false, FIRST));
+        }
+        for all in ["1", "on", "all", "All"] {
+            let asked = parse_no_live_quads(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(true, FIRST) && asked.takes(false, FIRST));
+        }
+    }
+
+    #[test]
+    fn a_list_takes_only_the_programs_it_names() {
+        let asked = parse_no_live_quads(Some(" C10E7D95D8266D2A , 43fc2af1f70920f1,c10e7d95d8266d2a,"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![SECOND, FIRST]));
+        for is_host_taken in [false, true] {
+            assert!(asked.takes(is_host_taken, FIRST) && asked.takes(is_host_taken, SECOND));
+            assert!(!asked.takes(is_host_taken, FIRST + 1));
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_list_of_hashes_is_as_unset() {
+        for bad in ["yes", "c10e7d95", "c10e7d95d8266d2a,xyz", "c10e7d95d8266d2a;43fc2af1f70920f1", ","] {
+            assert_eq!(parse_no_live_quads(Some(bad)), NoLiveQuads::ByHost, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_cache_key_is_set_exactly_where_a_program_is_taken() {
+        let key = |value: Option<&str>, is_host_taken: bool| parse_no_live_quads(value).key(is_host_taken);
+        assert_eq!(key(None, false), None);
+        assert_eq!(key(Some("0"), true), None);
+        assert_eq!(key(None, true).as_deref(), Some("all"));
+        assert_eq!(key(Some("ALL"), false), key(None, true));
+        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
+        assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
+        assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a"), false), list);
+        for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
+            for is_host_taken in [false, true] {
+                let asked = parse_no_live_quads(value);
+                let takes_some = asked.takes(is_host_taken, FIRST) || asked.takes(is_host_taken, SECOND);
+                assert_eq!(asked.key(is_host_taken).is_some(), takes_some, "{value:?} {is_host_taken}");
+            }
+        }
+    }
 }
