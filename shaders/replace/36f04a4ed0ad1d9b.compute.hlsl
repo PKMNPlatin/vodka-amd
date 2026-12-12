@@ -208,6 +208,7 @@ float2 spvUnpackHalf2x16(uint value)
 
 void comp_main()
 {
+    uint _rt_cand_cap = view_shifts.Load<uint>(8388600u);
     uint4 _79 = asuint(_59_m0[3u]);
     uint _84 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint4 _95 = asuint(_59_m0[1u]);
@@ -612,6 +613,11 @@ void comp_main()
                                     // The title's stop (console 0x6d4-0x6dc): the count past 0xfffe ends the walk with
                                     // the cap flag all ones.
                                     site1_count = site1_count + 1u;
+                                    if (_rt_cand_cap != 0u && site1_count > _rt_cand_cap)
+                                    {
+                                        _770.Abort();
+                                        break;
+                                    }
                                     if (site1_count > 65534u)
                                     {
                                         _770.Abort();
@@ -1443,6 +1449,11 @@ void comp_main()
                                         // while the count is below 0xffff; the count is read after site 2 or 3
                                         // (0x2a20).
                                         site23_count = site23_count + 1u;
+                                        if (_rt_cand_cap != 0u && site23_count > _rt_cand_cap)
+                                        {
+                                            _1237.Abort();
+                                            break;
+                                        }
                                         if (!(site23_count < 65535u))
                                         {
                                             _1237.Abort();
@@ -1834,6 +1845,11 @@ void comp_main()
                                                     // The title's stop (console 0x2020 counts, 0x21e4 compares): as
                                                     // site 2's, from 0 again (0x2000).
                                                     site23_count = site23_count + 1u;
+                                                    if (_rt_cand_cap != 0u && site23_count > _rt_cand_cap)
+                                                    {
+                                                        _1372.Abort();
+                                                        break;
+                                                    }
                                                     if (!(site23_count < 65535u))
                                                     {
                                                         _1372.Abort();
@@ -2957,6 +2973,11 @@ void comp_main()
                                 // The title's stop (console 0x3c14 counts, 0x3c1c compares): the count reaching
                                 // 0xffffffff ends the walk; nothing after it reads the count.
                                 site4_count = site4_count + 1u;
+                                if (_rt_cand_cap != 0u && site4_count > _rt_cand_cap)
+                                {
+                                    _3034.Abort();
+                                    break;
+                                }
                                 if (site4_count == 4294967295u)
                                 {
                                     _3034.Abort();

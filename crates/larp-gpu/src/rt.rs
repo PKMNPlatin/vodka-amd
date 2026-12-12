@@ -396,6 +396,26 @@ pub(crate) fn should_skip_dispatch(hash: &str) -> bool {
     false
 }
 
+/// `LARP_RT_CANDIDATE_CAP=N` (N >= 1, e.g. 6): opt-in RDNA 2 RT wave-divergence
+/// guard that caps the per-ray `Proceed()` candidate-loop iterations inside
+/// `RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar` (`6d7fe7745ab9c6d8`)
+/// and `GatherAlphaVBuffer_WithFar` (`36f04a4ed0ad1d9b`). Written once to
+/// `SLOT_SHIFTS[SLOT_STRIDES_COUNT - 2]` (`view_shifts.Load(8388600u)`); 0 = off.
+pub(crate) fn candidate_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let n = std::env::var("LARP_RT_CANDIDATE_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(0);
+        if n >= 1 {
+            tracing::info!(cap = n, "host ray tracing: capping per-ray Proceed() candidates (LARP_RT_CANDIDATE_CAP)");
+        }
+        n
+    })
+}
+
 /// `LARP_RT_FORCE_OPAQUE=1`: opt-in GPU-load optimization that sets
 /// `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE` on every BLAS triangle geometry so
 /// hardware ray queries resolve hits in fixed-function hardware without running

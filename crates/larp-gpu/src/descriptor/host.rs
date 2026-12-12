@@ -2602,6 +2602,14 @@ impl<B> Shifts<B> {
     /// `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(buffer: B, card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        let cap = crate::rt::candidate_cap();
+        if cap > 0 && !card.is_null() {
+            // SAFETY: `card` maps `SLOT_STRIDES_COUNT` u32 dwords; slot `SLOT_STRIDES_COUNT - 2`
+            // (byte offset 8388600) is above the view heap and below the OOB clamp slot
+            // (`SLOT_STRIDES_COUNT - 1`), so RT replacement shaders read `LARP_RT_CANDIDATE_CAP`
+            // from `view_shifts.Load(8388600u)` with one wave-uniform scalar load.
+            unsafe { card.add(larp_shader::emit::SLOT_STRIDES_COUNT as usize - 2).write(cap) };
+        }
         Self { buffer, card, held }
     }
 }
