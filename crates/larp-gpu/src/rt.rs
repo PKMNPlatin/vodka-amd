@@ -322,6 +322,80 @@ fn is_alpha_vbuffer(hash: &str) -> bool {
     matches!(hash, "36f04a4ed0ad1d9b" | "3d121c93c7f9a057")
 }
 
+/// `LARP_RT_PROBES_EVERY=N` (N >= 2): opt-in temporal stagger that runs GI
+/// `ScreenProbes_TraceRays_*` dispatches every Nth frame, letting the temporal
+/// GI accumulator reuse the previous frame's probe radiance on skipped frames.
+fn probes_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let n = std::env::var("LARP_RT_PROBES_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 2)
+            .unwrap_or(1);
+        if n >= 2 {
+            tracing::info!(every = n, "host ray tracing: staggering GI screen-probe traces (LARP_RT_PROBES_EVERY)");
+        }
+        n
+    })
+}
+
+fn is_screen_probes_trace(hash: &str) -> bool {
+    matches!(
+        hash,
+        "0f9382de73901605"
+            | "306e8053bb5c7b83"
+            | "3adb6fc86da11a5b"
+            | "ca91c1392fd098a4"
+            | "d5f6125b52723fc9"
+            | "f22a76fcb967ee59"
+            | "f76abe011ea678b3"
+    )
+}
+
+/// `LARP_RT_VBUF_EVERY=N` (N >= 2): experimental opt-in temporal stagger that
+/// runs `RaytraceVBuffer_*` dispatches every Nth frame (targets the heaviest
+/// RT reflection/GI shader; may flicker if the title clears the V-buffer).
+fn vbuf_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let n = std::env::var("LARP_RT_VBUF_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 2)
+            .unwrap_or(1);
+        if n >= 2 {
+            tracing::info!(every = n, "host ray tracing: staggering RaytraceVBuffer dispatches (LARP_RT_VBUF_EVERY)");
+        }
+        n
+    })
+}
+
+fn is_raytrace_vbuffer(hash: &str) -> bool {
+    matches!(
+        hash,
+        "08e50a381bf0a55d"
+            | "0fa0a1fcb90a8d21"
+            | "381ef16494cc782d"
+            | "41d9434155880e8a"
+            | "6d7fe7745ab9c6d8"
+    )
+}
+
+/// Whether the current compute dispatch should be skipped on this frame by an
+/// opt-in temporal RT stagger (`LARP_RT_PROBES_EVERY` / `LARP_RT_VBUF_EVERY`).
+pub(crate) fn should_skip_dispatch(hash: &str) -> bool {
+    let pe = probes_every();
+    if pe >= 2 && is_screen_probes_trace(hash) && crate::frame::current() % pe != 0 {
+        return true;
+    }
+    let ve = vbuf_every();
+    if ve >= 2 && is_raytrace_vbuffer(hash) && crate::frame::current() % ve != 0 {
+        return true;
+    }
+    false
+}
+
 /// `LARP_RT_FORCE_OPAQUE=1`: opt-in GPU-load optimization that sets
 /// `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE` on every BLAS triangle geometry so
 /// hardware ray queries resolve hits in fixed-function hardware without running

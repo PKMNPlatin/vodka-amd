@@ -4914,6 +4914,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if p.stages.first().is_some_and(|s| crate::rt::should_skip_dispatch(&s.shader.hash)) {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -7943,6 +7946,11 @@ impl State {
                 return false;
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
+        }
+        if exec_kind == DISPATCH
+            && p.stages.first().is_some_and(|s| crate::rt::should_skip_dispatch(&s.shader.hash))
+        {
+            return true;
         }
         let ran = match exec_kind {
             DRAW | INDEXED => self.prepare_with(list, p, exec_kind == INDEXED),
