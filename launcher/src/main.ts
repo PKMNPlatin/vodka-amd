@@ -438,6 +438,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
   }
+  if (key === 'fsr_version') {
+    const upscalerUsesFsr = up !== 'off' && up !== 'dlss' && up !== 'xess'
+    const generatorUsesFsr = !fgOff && gen !== 'dlss' && gen !== 'xess'
+    if (!upscalerUsesFsr && !generatorUsesFsr) {
+      return { disabled: true, offHint: 'Only when Upscaler or Frame Generator is set to FSR or Auto.' }
+    }
+  }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
@@ -882,6 +889,12 @@ function updateChrome(): void {
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
   updateTopbarLiveChip()
   updatePaletteTrigger()
+
+  const closeToggle = el<HTMLInputElement>('topbar-close-on-launch')
+  if (closeToggle) {
+    closeToggle.checked = !!config.launch.closeOnLaunch
+    closeToggle.disabled = !!process?.active || starting || stopping || runtimeBusy || updateInstalling
+  }
 
   const quickLaunch = el<HTMLButtonElement>('topbar-launch')
   if (quickLaunch) {
@@ -4829,6 +4842,10 @@ function mountShell(): void {
         <button type="button" class="btn text" data-process="shaders" disabled>
           ${icons.shaders}<span>${tx('Prepare Shaders')}</span>
         </button>
+        <label class="close-on-launch-toggle" title="${tx('Close the launcher once the game starts to free background WebView2 CPU and GPU usage')}">
+          <input type="checkbox" id="topbar-close-on-launch" data-option="closeOnLaunch"${config.launch.closeOnLaunch ? ' checked' : ''}>
+          <span>${tx('Close on launch')}</span>
+        </label>
         <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
           ${icons.play}<span>${tx('Play')}</span>
         </button>

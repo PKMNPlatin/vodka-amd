@@ -576,6 +576,25 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
+    if larp_shader::emit::coherent_views_enabled() {
+        hash.update(b"coherent views\0");
+    }
+    if larp_shader::emit::heap_first_lane_enabled() {
+        hash.update(b"heap first lane\0");
+    }
+    if larp_shader::emit::loop_exit() {
+        hash.update(b"loop exit\0");
+    }
+    if larp_shader::emit::join_edges() {
+        hash.update(b"join edges\0");
+    }
+    if larp_shader::emit::no_live_quads() {
+        hash.update(b"no live quads\0");
+    }
+    if let Some(value) = larp_shader::emit::kills_go_on_key() {
+        hash.update(b"LARP_KILLS_GO_ON=");
+        hash.update(value.as_bytes());
+    }
     *hash.finalize().as_bytes()
 }
 

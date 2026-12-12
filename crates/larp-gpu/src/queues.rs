@@ -89,15 +89,38 @@ pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
+        // vodka-amd: default OFF on native Windows AMD cards. With the true compute queue an RX 9070 XT (RDNA 4, Windows)
+        // lost the device (0x887A0006 / 0x887A0004) on every load into the world; on Linux Wine/Proton (RADV) it is stable
+        // and recovers ~4-5 fps in city scenes. `LARP_ASYNC_COMPUTE=1`/`0` still overrides either way.
+        let windows_amd = default_adapter_is_amd() && !crate::host::on_wine();
         let on = !one()
             && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
                 Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-                _ => true,
+                Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES") => true,
+                _ => !windows_amd,
             };
+        if !on && windows_amd {
+            tracing::info!("host queues: async compute off by default on Windows AMD (vodka-amd); LARP_ASYNC_COMPUTE=1 turns it on");
+        }
         if on {
             tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
         }
         on
+    })
+}
+
+/// vodka-amd: whether the system's default adapter (the one `D3D12CreateDevice(None, ..)` takes) is AMD's.
+fn default_adapter_is_amd() -> bool {
+    static AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AMD.get_or_init(|| {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        // SAFETY: plain DXGI calls on objects we own; failures read as "not AMD".
+        unsafe {
+            CreateDXGIFactory1::<IDXGIFactory1>()
+                .and_then(|f| f.EnumAdapters1(0))
+                .and_then(|a| a.GetDesc1())
+                .is_ok_and(|d| d.VendorId == 0x1002)
+        }
     })
 }
 

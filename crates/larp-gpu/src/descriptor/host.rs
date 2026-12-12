@@ -226,8 +226,8 @@ pub(crate) fn near_heaps(va: u64) -> String {
 /// tiers 1 and 2; tier 3 hardware may take more.
 const PORTABLE_VIEWS: u32 = 1_000_000;
 
-/// The size of every host view heap on a host that takes more than
-/// [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
+/// The size of every host view heap with `LARP_VIEW_HEAP=uncapped` on a host
+/// that takes more than [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
 /// views in the retail game) plus the lists' slots ([`SINGLES`],
 /// [`STAGED`]) fits, and the last slot is the null slot every view index at
 /// or past it reads.
@@ -272,11 +272,14 @@ pub(crate) fn probe_view_limit() {
         // The replacement lighting shaders use the portable heap's fixed slots.
         // On Radeon, translating for the larger heap also crashes amdxc64
         // on RT resolves (vodka-rdna 1e96b93). Other drivers keep the probe.
-        let probe = probe_large_heap(
-            crate::host::on_wine(),
-            larp_shader::emit::host_is_amd(),
-            std::env::var("LARP_UNCAPPED_VIEWS").ok().as_deref(),
-        );
+        let is_uncapped_asked = std::env::var("LARP_VIEW_HEAP")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("uncapped"));
+        let probe = is_uncapped_asked
+            || probe_large_heap(
+                crate::host::on_wine(),
+                larp_shader::emit::host_is_amd(),
+                std::env::var("LARP_UNCAPPED_VIEWS").ok().as_deref(),
+            );
         let views = if probe && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
@@ -2621,6 +2624,14 @@ impl<B> Shifts<B> {
     /// `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(buffer: B, card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        let cap = crate::rt::candidate_cap();
+        if cap > 0 && !card.is_null() {
+            // SAFETY: `card` maps `SLOT_STRIDES_COUNT` u32 dwords; slot `SLOT_STRIDES_COUNT - 2`
+            // (byte offset 8388600) is above the view heap and below the OOB clamp slot
+            // (`SLOT_STRIDES_COUNT - 1`), so RT replacement shaders read `LARP_RT_CANDIDATE_CAP`
+            // from `view_shifts.Load(8388600u)` with one wave-uniform scalar load.
+            unsafe { card.add(larp_shader::emit::SLOT_STRIDES_COUNT as usize - 2).write(cap) };
+        }
         Self { buffer, card, held }
     }
 }

@@ -331,6 +331,11 @@ impl Context {
             return Err(format!("the context is not asked for: {why}"));
         }
         let mut backend = ffx::backend().ok_or("no host device")?;
+        let chosen = ffx::chosen(ffx::CREATE_FRAMEGENERATION);
+        let mut pinned = ffx::OverrideVersion::new(chosen.as_ref().map_or(0, |(id, _)| *id));
+        if chosen.is_some() {
+            backend.header.next = &mut pinned.header;
+        }
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
         let mut desc = CreateDesc {

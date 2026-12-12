@@ -125,10 +125,10 @@ pub fn ready() -> bool {
 static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
 /// The FSR version that answers: the one the last context made runs, else
-/// the newest the runtime offers (the one it picks).
+/// the one the next context gets ([`ffx::picked_name`]).
 pub fn version() -> Option<String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+    running.or_else(|| if ready() { ffx::picked_name(ffx::CREATE_UPSCALE) } else { None })
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
@@ -236,6 +236,12 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
+    let chosen = ffx::chosen(ffx::CREATE_UPSCALE);
+    let mut pinned = ffx::OverrideVersion::new(chosen.as_ref().map_or(0, |(id, _)| *id));
+    if chosen.is_some() {
+        pinned.header.next = backend.header.next;
+        backend.header.next = &mut pinned.header;
+    }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
         flags: title.flags,
@@ -267,6 +273,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
+        asked = ffx::asked_version(),
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;

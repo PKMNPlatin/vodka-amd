@@ -171,6 +171,26 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+fn amd_windows_switch(asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd() && !std::env::var_os("WINEPREFIX").is_some(),
+    }
+}
+
+/// `LARP_LOOP_EXIT`: a loop stopped by the iteration limit leaves through its own exit.
+pub fn loop_exit() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    amd_windows_switch(ASKED.get_or_init(|| std::env::var("LARP_LOOP_EXIT").ok()).as_deref())
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks left out ([`bitcode::Module::skip_empty_edges`]).
+pub fn join_edges() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    amd_windows_switch(ASKED.get_or_init(|| std::env::var("LARP_JOIN_EDGES").ok()).as_deref())
+}
+
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
 /// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop

@@ -263,11 +263,17 @@ pub(crate) fn behind<'a>(
     }
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
+    let scoped = !last.compute && readbacks::scoped_uav();
     // The textures are live (the runs and the work hold them).
     crate::barriers::record_textures(list, &to);
     buffers::record(list, &kept);
-    crate::barriers::record_textures(list, &from);
-    readbacks::record(list, &buffer_copies);
+    if scoped {
+        readbacks::record(list, &buffer_copies, true);
+        crate::barriers::record_textures(list, &from);
+    } else {
+        crate::barriers::record_textures(list, &from);
+        readbacks::record(list, &buffer_copies, false);
+    }
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);

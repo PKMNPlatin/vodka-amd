@@ -2605,6 +2605,8 @@ void run_copy(bool inc, uint lx, uint ly)
     }
 }
 
+// 32 lanes as tested on NVIDIA, AMD may pick 64
+[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {
