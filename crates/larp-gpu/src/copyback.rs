@@ -264,10 +264,13 @@ pub(crate) fn behind<'a>(
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
+    // Record buffer readbacks before restoring texture layouts so the pre-copy
+    // texture transitions and per-buffer UAV barriers overlap before the
+    // post-copy texture restore.
     crate::barriers::record_textures(list, &to);
     buffers::record(list, &kept);
-    crate::barriers::record_textures(list, &from);
     readbacks::record(list, &buffer_copies);
+    crate::barriers::record_textures(list, &from);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);

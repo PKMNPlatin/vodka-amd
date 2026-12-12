@@ -533,15 +533,37 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
+    // Use per-resource UAV barriers for the specific readback source buffers
+    // instead of a global NULL-resource UAV barrier, avoiding full-GPU pipeline
+    // and L2 cache flushes on every copyback tail (~7x/frame on RADV/VKD3D).
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
+    for c in copies {
+        let raw = windows::core::Interface::as_raw(&c.shadow.buffer);
+        if barriers.iter().any(|b| unsafe { b.Anonymous.UAV.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r)) == Some(raw) }) {
+            continue;
+        }
+        barriers.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(c.shadow.buffer.clone())),
+                }),
+            },
+        });
+    }
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        list.ResourceBarrier(&barriers);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
             }
+        }
+        for mut b in barriers {
+            std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
         }
     }
 }
