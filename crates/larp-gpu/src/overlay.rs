@@ -174,6 +174,19 @@ pub fn panel_scale() -> u32 {
     PANEL_PERCENT.load(Ordering::Relaxed)
 }
 
+/// F9 corner position: 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right.
+static PANEL_CORNER: AtomicU32 = AtomicU32::new(0);
+
+/// Move the F9 panel to a screen corner on its next present (0..=3).
+pub fn ask_panel_corner(corner: u32) {
+    PANEL_CORNER.store(if corner <= 3 { corner } else { 0 }, Ordering::Relaxed);
+}
+
+/// The requested F9 screen corner (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right).
+pub fn panel_corner() -> u32 {
+    PANEL_CORNER.load(Ordering::Relaxed)
+}
+
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
@@ -1014,7 +1027,12 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => match super::panel_corner() {
+                1 => (width - f.Width - inset, inset),
+                2 => (inset, height - f.Height - inset),
+                3 => (width - f.Width - inset, height - f.Height - inset),
+                _ => (inset, inset),
+            },
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {

@@ -83,6 +83,8 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// F9 performance overlay screen corner (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right).
+    PanelCorner,
 }
 
 impl Target {
@@ -109,6 +111,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::PanelCorner => Some("top left"),
         }
     }
 
@@ -135,7 +138,8 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::PanelCorner => false,
         }
     }
 }
@@ -341,6 +345,12 @@ const PANEL_SCALES: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
     c("200%", 2.0),
+];
+const PANEL_CORNERS: &[Choice] = &[
+    c("top left", 0.0),
+    c("top right", 1.0),
+    c("bottom left", 2.0),
+    c("bottom right", 3.0),
 ];
 
 const DENSITY_SCALE: &[Choice] = &[
@@ -796,6 +806,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: PANEL_SCALES,
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
+    },
+    Setting {
+        key: "panel_corner",
+        page: Page::Picture,
+        label: "Performance overlay position",
+        about: "Corner of the screen where the F9 performance overlay is shown.",
+        target: Target::PanelCorner,
+        choices: PANEL_CORNERS,
+        when: When::Now,
+        env: Some("LARP_PANEL_CORNER"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
