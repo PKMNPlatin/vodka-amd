@@ -301,6 +301,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::jobpool::install(&hash, image.base());
     // Surgical native Rust recompilation of hot pure-CPU title functions
     // (`LARP_RECOMP`, default on for pure-CPU subsystems; `LARP_RECOMP=0` disables).
     // Runs after all VODKA hooks so any function already patched fails prologue

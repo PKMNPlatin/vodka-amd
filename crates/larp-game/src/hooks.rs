@@ -368,6 +368,20 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
+/// The frame task graph's parallel-for batch-context pool (`apps/larp/src/jobpool.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct JobPool {
+    pub size_lookup: crate::mips::CallSite,
+    pub lookup: usize,
+    pub hash: u32,
+    pub default: u32,
+    pub pool: usize,
+    pub element_size_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub element_size: u32,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1198,6 +1212,8 @@ pub struct Hooks {
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
     pub range_allocator: Option<RangeAllocator>,
+    /// The frame task graph's parallel-for batch-context pool (`apps/larp` `jobpool`).
+    pub job_pool: Option<JobPool>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1676,6 +1692,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    job_pool: Some(JobPool {
+        // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
+        size_lookup: crate::mips::CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
+        lookup: 0x50C_EF40,
+        hash: 0x2B86_8553,
+        default: 1,
+        pool: 0x99A_AD38,
+        element_size_at: 0x8,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        element_size: 0x9660,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
