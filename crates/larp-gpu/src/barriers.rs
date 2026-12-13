@@ -1065,7 +1065,7 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
-        let resource = copy.texture.as_raw();
+        let host_resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -1073,8 +1073,17 @@ impl Read {
                 self.copies.len() - 1
             }
         };
+        let [from, to] = r.layout;
+        // Lazily materialize a depth texture's UAV colour twin only when an
+        // enhanced barrier actually enters or leaves UNORDERED_ACCESS.
+        let twin = if twin.is_some() {
+            twin
+        } else if depth_unordered && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS) {
+            crate::resource::ensure_twin(resource)
+        } else {
+            None
+        };
         if let Some(twin) = twin {
-            let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
             if emit_global {
                 // The shaders' unordered access is the twin's, a texture the
@@ -1090,7 +1099,7 @@ impl Read {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource,
+            resource: host_resource,
             sub: r.sub,
             flags: r.flags,
         });
