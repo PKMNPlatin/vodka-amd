@@ -2109,7 +2109,7 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
     skip_glass(
         hash,
         larp_shader::emit::host_is_amd(),
-        GLASS_SAFE.load(Ordering::Relaxed),
+        GLASS_SAFE.load(Ordering::Relaxed) || crate::host::on_wine(),
         *ASKED.get_or_init(|| glass_override(std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref())),
     )
 }
