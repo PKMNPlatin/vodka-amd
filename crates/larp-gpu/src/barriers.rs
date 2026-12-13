@@ -101,16 +101,23 @@ const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_SPLIT: u32 = 0x8000_0000;
 pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
+const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_CLEAR_UAV: u32 = 0x100_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x10000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -121,13 +128,17 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
+const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
@@ -240,11 +251,57 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// Whether host layout `layout` is a read-only or common layout.
+pub(crate) fn is_read_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMMON
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_SHADING_RATE_SOURCE
+            | 18
+            | LAYOUT_DIRECT_GENERIC_READ
+            | LAYOUT_DIRECT_SHADER_RESOURCE
+            | LAYOUT_DIRECT_COPY_SOURCE
+    )
+}
+
+/// Whether normal shader-resource transitions keep `LAYOUT_SHADER_RESOURCE`
+/// (preserving DCC/HTILE compression and omitting `SYNC_COPY`) while
+/// `dlssfg::dispatched` and `texture::alias` bracket their own mid-list reads
+/// via [`bracket_in_list`]. Opt out with `LARP_BARRIER_NO_COPY_SYNC=0`.
+pub(crate) fn no_copy_sync() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&v) = SKIP.get() {
+        return v;
+    }
+    if crate::host::host().is_none() {
+        return false;
+    }
+    *SKIP.get_or_init(|| {
+        let env_off = std::env::var("LARP_BARRIER_NO_COPY_SYNC")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if env_off {
+            return false;
+        }
+        tracing::info!("barriers: preserving LAYOUT_SHADER_RESOURCE (DCC/HTILE) with targeted copy brackets");
+        true
+    })
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
+#[cfg(test)]
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    side_with(layout, access, sync, depth_unordered, no_copy_sync())
+}
+
+fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, skip_copy_sync: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -258,11 +315,15 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
             }
         }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
-            if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
-                (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
-            } else {
+            if skip_copy_sync {
                 (layout, access, sync)
+            } else {
+                let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+                if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
+                    (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
+                } else {
+                    (layout, access, sync)
+                }
             }
         }
         _ => (layout, access, sync),
@@ -275,12 +336,14 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
 }
 
 /// The layout a title texture's host texture is made in for the layout the
-/// title creates it with ([`side`]'s; a texture the title creates in no
+/// title creates it with ([`side_with`]'s; a texture the title creates in no
 /// layout, a member of its alias pool, in the common one: the first
 /// barrier that names it leaves UNDEFINED, which any layout may be left
-/// as).
-pub(crate) fn made_in(layout: u32, depth_unordered: bool) -> u32 {
-    match side(layout, ACCESS_COMMON, SYNC_ALL, depth_unordered).0 {
+/// as). Readback-tracked textures keep `LAYOUT_GENERIC_READ` (`COPY_SOURCE`)
+/// even when [`no_copy_sync`] is enabled.
+pub(crate) fn made_in_for(layout: u32, depth_unordered: bool, readback: bool) -> u32 {
+    let skip_copy_sync = no_copy_sync() && !readback;
+    match side_with(layout, ACCESS_COMMON, SYNC_ALL, depth_unordered, skip_copy_sync).0 {
         LAYOUT_UNDEFINED => LAYOUT_COMMON,
         layout => layout,
     }
@@ -392,6 +455,57 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// The texture barriers that bracket an in-list layer read/copy on `texture`
+/// inside a title command list `list` (e.g. `dlssfg::dispatched` copying
+/// upscaler inputs or `texture::alias` copying a non-castable source).
+pub(crate) fn bracket_in_list(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    fallback_layout: u32,
+    access: u32,
+) -> (Vec<Texture>, Vec<Texture>) {
+    if texture.rest().is_some() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    for (sub, layout) in list.layouts_for_read_copy(texture, fallback_layout) {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around(&texture.texture, sub, layout, access);
+        there.push(to);
+        back.push(from);
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back)
+}
+
+/// Exact `(sync, access)` scope covering every legal D3D12 operation in
+/// tracked host texture `layout`, avoiding `SYNC_ALL + ACCESS_COMMON` full-GPU
+/// drains when bracketing layer copies or shader reads ([`around`]).
+fn around_scope(layout: u32) -> (u32, u32) {
+    match layout {
+        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        LAYOUT_RENDER_TARGET => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS => {
+            (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
+        }
+        LAYOUT_DEPTH_STENCIL_WRITE => {
+            (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)
+        }
+        LAYOUT_DEPTH_STENCIL_READ => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ),
+        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_COPY_SOURCE => (SYNC_COPY, ACCESS_COPY_SOURCE),
+        LAYOUT_COPY_DEST | LAYOUT_DIRECT_COPY_DEST => (SYNC_COPY, ACCESS_COPY_DEST),
+        LAYOUT_RESOLVE_SOURCE => (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE),
+        LAYOUT_RESOLVE_DEST => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+        LAYOUT_SHADING_RATE_SOURCE => (SYNC_PIXEL_SHADING, ACCESS_SHADING_RATE_SOURCE),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
@@ -403,8 +517,7 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let (sync, held) = around_scope(layout);
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -1064,7 +1177,9 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let skip_copy_sync = no_copy_sync() && !copy.readback();
+        let [before, after] =
+            [0, 1].map(|i| side_with(r.layout[i], r.access[i], r.sync[i], depth_unordered, skip_copy_sync));
         let host_resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,

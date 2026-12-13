@@ -1200,6 +1200,10 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// True when this title texture is a CPU readback target (`crate::copyback`),
+    /// fixed immutably at host-copy creation so `made_in_for` and `barriers::side_with`
+    /// keep `LAYOUT_GENERIC_READ` (`COPY_SOURCE`) even when `no_copy_sync()` is on.
+    readback: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1257,6 +1261,7 @@ struct Hosted {
     /// copy made after one is filled from its memory. It stays the host's
     /// otherwise.
     locked: std::sync::atomic::AtomicBool,
+    readback: std::sync::atomic::AtomicBool,
     /// The formats the title's own castable list names (device 0x3f8,
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
@@ -1570,6 +1575,29 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.get().is_none()
 }
 
+/// Marks title texture `this` as a CPU readback target before its host copy is
+/// created so `made_in_for` and `barriers::side_with` keep `LAYOUT_GENERIC_READ`
+/// (`COPY_SOURCE`) even when `barriers::no_copy_sync()` is enabled.
+pub(crate) fn mark_readback(this: This) {
+    if !this.is_null() {
+        resource(this).host.readback.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether `desc` describes a single-subresource linear row-major
+/// (`D3D12_TEXTURE_LAYOUT_ROW_MAJOR == 1`) GPU-written color target.
+fn is_readback_candidate(desc: &ResourceDesc) -> bool {
+    const DEPTH: u32 = 0x2;
+    const WRITE_TARGET: u32 = 0x1 | 0x4;
+    desc.dimension != BUFFER
+        && desc.layout == 1
+        && desc.flags & DEPTH == 0
+        && desc.flags & WRITE_TARGET != 0
+        && desc.sample_count <= 1
+        && desc.mip_levels <= 1
+        && desc.depth_or_array_size <= 1
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
@@ -1599,7 +1627,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     // In the layout the title created it with, as the host has that
     // layout (`crate::barriers`): the title's barriers of it start
     // there.
-    let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
+    let readback = is_readback_candidate(&r.desc) || r.host.readback.load(Relaxed);
+    let layout = crate::barriers::made_in_for(r.host.layout, r.desc.flags & 6 == 6, readback);
     // A title's object at an address may be a member of the alias
     // pool, placed in its heap (`crate::poolheap`).
     let at = match r.backing {
@@ -1633,6 +1662,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
+    host.readback = readback;
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -1934,7 +1964,13 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            readback: false,
         }
+    }
+
+    /// Whether this host texture is tracked as a CPU readback target.
+    pub(crate) fn readback(&self) -> bool {
+        self.readback
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -2622,6 +2658,7 @@ fn new_resource(
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
+            readback: std::sync::atomic::AtomicBool::new(false),
             casts: casts.into(),
         },
     })

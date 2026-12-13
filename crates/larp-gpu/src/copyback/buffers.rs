@@ -316,6 +316,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     if desc.flags() & DEPTH != 0 || desc.samples() > 1 {
         return Err("a depth or multisampled texture");
     }
+    // Mark as a readback target before creating a new host copy so `made_in_for`
+    // and `barriers::side_with` keep `LAYOUT_GENERIC_READ` (`COPY_SOURCE`) under `no_copy_sync`.
+    crate::resource::mark_readback(this);
     // A host copy made before the ask may hold a write sent before it.
     let before = crate::resource::host_copy_made(this);
     let Some(copy) = before.clone().or_else(|| crate::resource::host_copy(this)) else {
