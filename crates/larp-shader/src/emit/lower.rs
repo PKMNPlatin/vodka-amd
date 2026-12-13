@@ -2823,6 +2823,22 @@ pub fn host_is_amd() -> bool {
 }
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD RDNA (32/64-lane waves),
+/// enabling RDNA-native float lowering (`LARP_RDNA_FLOAT`).
+pub fn set_host_rdna(on: bool) {
+    HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Active RDNA float lowering bits (`0` on non-RDNA hosts).
+pub(super) fn host_rdna() -> u32 {
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        0
+    }
+}
 
 /// Tells the translator whether the host GPU is an RX 6000 card (RDNA 2,
 /// [`super::rdna2_device`]): the AMD-only forms not yet run there are off by default then
@@ -5871,7 +5887,7 @@ impl<'a> Lower<'a> {
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if self.fast_fp() || host_float_bits() & 1 != 0 {
+        if self.fast_fp() || host_float_bits() & 1 != 0 || host_rdna() & super::rdna::MAX_MIN != 0 {
             return r;
         }
         let c = self.cur;
@@ -6199,8 +6215,8 @@ impl<'a> Lower<'a> {
             let t = self.binary(36, hi, third);
             return self.binary(35, lo, t);
         }
-        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
-        if host_float_bits() & 4 != 0 {
+        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner / wizardslop).
+        if host_float_bits() & 4 != 0 || host_rdna() & super::rdna::MED3 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -6341,6 +6357,10 @@ impl<'a> Lower<'a> {
     /// `r > k ? k : r` into `minNum` (`FMNMX`) and swallowing NaN.
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let r = self.unary(22, a);
+        // RDNA's native v_fract_f32 never reaches 1.0 (16-bit stays spelled out).
+        if host_rdna() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
+            return r;
+        }
         let c = self.cur;
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
@@ -6420,6 +6440,25 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        if host_rdna() & super::rdna::LEGACY != 0 {
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if a == b || (fa && fb) || not_zero(self, a) || not_zero(self, b) {
+                return m;
+            }
+            let zero = self.s.m.f32(0);
+            let asked = match (fa, fb) {
+                (true, _) => a,
+                (_, true) => b,
+                _ => {
+                    let (a, b) = (self.unary(6, a), self.unary(6, b));
+                    self.binary(36, a, b)
+                }
+            };
+            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+            return self.s.m.select(c, z, zero, m);
         }
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
             && !self.has_class_check

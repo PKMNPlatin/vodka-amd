@@ -2211,6 +2211,15 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            larp_shader::emit::set_host_rdna(rdna);
+            if rdna {
+                tracing::info!(
+                    forms = larp_shader::emit::host_rdna_float(),
+                    "host device: AMD RDNA float forms active: {:#x} of 0xf (LARP_RDNA_FLOAT; NVIDIA unaffected)",
+                    larp_shader::emit::host_rdna_float()
+                );
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
