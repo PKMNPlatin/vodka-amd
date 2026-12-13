@@ -14977,7 +14977,7 @@ fn fg_async_compute_enabled() -> bool {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
