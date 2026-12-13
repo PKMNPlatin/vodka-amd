@@ -2,15 +2,16 @@
 # The Windows release (dist/vodka-win64.zip and VILauncher-ready dist/vodka-amd-win64.zip) built on Linux
 # Needs cargo-xwin, dxc (directx-shader-compiler), pnpm (or corepack, unless --vilauncher), and python3
 #
-# Usage: scripts/build-release.sh [--target-dir DIR] [--skip-build] [--allow-dirty] [--vilauncher]
+# Usage: scripts/build-release.sh [--target-dir DIR] [--skip-build] [--allow-dirty] [--vilauncher] [--portable]
 #   --target-dir DIR  Cargo output directory (default CARGO_TARGET_DIR, then target/);
 #                     the launcher is built into DIR/launcher
 #   --skip-build      package existing builds of this commit made by this script
 #   --allow-dirty     package a checkout with uncommitted changes (test builds only)
 #   --vilauncher      only build and package dist/vodka-amd-win64.zip (single exe, no Tauri launcher)
+#   --portable        build for portable x86-64-v3 instead of auto-detecting the host CPU
 set -euo pipefail
 
-usage() { sed -n '5,10p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '5,11p' "$0" | sed 's/^# \{0,1\}//'; }
 fail() {
     printf 'error: %s\n' "$*" >&2
     exit 1
@@ -20,12 +21,14 @@ targetDir="${CARGO_TARGET_DIR:-}"
 skipBuild=false
 allowDirty=false
 viLauncherOnly=false
+portable=false
 while [ $# -gt 0 ]; do
     case "$1" in
         --target-dir) targetDir="${2:?--target-dir needs a directory}"; shift 2 ;;
         --skip-build) skipBuild=true; shift ;;
         --allow-dirty) allowDirty=true; shift ;;
         --vilauncher) viLauncherOnly=true; shift ;;
+        --portable) portable=true; shift ;;
         -h | --help) usage; exit 0 ;;
         *) usage >&2; fail "unknown option '$1'" ;;
     esac
@@ -98,9 +101,23 @@ else
     caseShims="$targetDir/xwin-case-shims"
     mkdir -p "$caseShims"
     printf '#include <intsafe.h>\n' >"$caseShims/Intsafe.h"
-    # Target CPU microarchitecture: defaults to portable x86-64-v3 for releases;
-    # set TARGET_CPU=znver3 (or native) for local host-tuned builds.
-    targetCpu="${TARGET_CPU:-x86-64-v3}"
+    # Target CPU microarchitecture: auto-detect host CPU by default (e.g. znver3),
+    # or use portable x86-64-v3 when --portable is passed (or fallback if undetected).
+    detectHostCpu() {
+        local detected=""
+        if command -v clang >/dev/null 2>&1; then
+            detected="$(clang -march=native -E -v - </dev/null 2>&1 | sed -nE 's/.*-target-cpu ([^ ]+).*/\1/p' | head -n 1 || true)"
+        fi
+        printf '%s\n' "${detected:-x86-64-v3}"
+    }
+    if $portable; then
+        targetCpu="x86-64-v3"
+    elif [ -n "${TARGET_CPU:-}" ] && [ "$TARGET_CPU" != "auto" ]; then
+        targetCpu="$TARGET_CPU"
+    else
+        targetCpu="$(detectHostCpu)"
+    fi
+    printf 'Building vodka.exe with target-cpu=%s\n' "$targetCpu"
 
     # clang-cl wants the target feature for intrinsics MSVC allows anywhere; x86-64-v3 is required anyway
     # (CL, not _CL_: clang-cl appends _CL_ after cc-rs's "--")
