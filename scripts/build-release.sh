@@ -98,12 +98,16 @@ else
     caseShims="$targetDir/xwin-case-shims"
     mkdir -p "$caseShims"
     printf '#include <intsafe.h>\n' >"$caseShims/Intsafe.h"
+    # Target CPU microarchitecture: defaults to portable x86-64-v3 for releases;
+    # set TARGET_CPU=znver3 (or native) for local host-tuned builds.
+    targetCpu="${TARGET_CPU:-x86-64-v3}"
+
     # clang-cl wants the target feature for intrinsics MSVC allows anywhere; x86-64-v3 is required anyway
     # (CL, not _CL_: clang-cl appends _CL_ after cc-rs's "--")
-    export CL="/imsvc$caseShims /clang:-march=x86-64-v3${CL:+ $CL}"
+    export CL="/imsvc$caseShims /clang:-march=$targetCpu${CL:+ $CL}"
 
     # vodka.exe: fat LTO and one codegen unit, as the published builds are
-    (cd "$repository" && env -u CARGO_ENCODED_RUSTFLAGS DXC="$dxc" RUSTFLAGS='-C target-cpu=x86-64-v3' \
+    (cd "$repository" && env -u CARGO_ENCODED_RUSTFLAGS DXC="$dxc" RUSTFLAGS="-C target-cpu=$targetCpu" \
         CARGO_TARGET_DIR="$targetDir" CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
         VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked -p larp --target "$triple")
 
