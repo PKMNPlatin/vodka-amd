@@ -10539,6 +10539,53 @@ impl Host {
         }
     }
 
+    /// Ahead of submission `number`'s lists: asynchronous compaction of static
+    /// prebuilt ray-tracing BLASes (`crate::rt::plan_static_compactions`) into
+    /// smaller slab leases on the graphics queue.
+    fn rt_compact(&self, number: u64, mut pre: Option<&mut PreludeSends>) {
+        let Some(batch) = crate::rt::plan_static_compactions() else { return };
+        let _zone = larp_tracy::zone!("rt: static blas compaction");
+        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
+        let Some((lease, list)) = self.small_list() else {
+            return;
+        };
+        let ahead = pre.is_none();
+        crate::cardzones::layer(&list, ahead, "layer: rt static blas compaction");
+        // SAFETY: `list` is open (its last submission finished); source & dest
+        // slab buffers stay live until `number` finishes.
+        let recorded = unsafe { batch.record(&list) };
+        crate::cardzones::layer_close(&list);
+        if !recorded {
+            let _ = unsafe { list.Close() };
+            keep_small(number, (lease, list), Vec::new());
+            return;
+        }
+        // SAFETY: open list of ours.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                list.Close()?;
+                let cl: ID3D12CommandList = list.cast()?;
+                if let Some(batch) = pre.as_deref_mut() {
+                    batch.lists.push(Some(cl));
+                } else {
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cl)]);
+                }
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            tracing::warn!(error = %e, "rt static blas compaction list could not be sent");
+            keep_small(number, (lease, list), Vec::new());
+            return;
+        }
+        batch.commit_and_retire();
+        self.sends_made.store(true, Ordering::Relaxed);
+        keep_small(number, (lease, list), Vec::new());
+        if pre.is_none() {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
+    }
+
     pub(crate) fn tiles_after_copies(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
@@ -11464,6 +11511,9 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        // Async static world BLAS compaction (`crate::rt`): shrinks prebuilt
+        // slab BLASes by ~50% on the graphics queue ahead of this submission.
+        self.rt_compact(this_submission, prelude_sends.as_mut());
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
