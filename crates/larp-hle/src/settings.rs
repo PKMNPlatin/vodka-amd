@@ -880,13 +880,26 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let alpha_trans_low = matches!(
+        std::env::var("LARP_ALPHA_TRANS_LOW").as_deref(),
+        Ok("1" | "on" | "true" | "yes")
+    );
+    let vol_raymarch_low = matches!(
+        std::env::var("LARP_VOL_RAYMARCH_LOW").as_deref(),
+        Ok("1" | "on" | "true" | "yes")
+    );
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        let eff_written = if alpha_trans_low && o.def.key == "alpha_transmission" {
+            Some(0.0)
+        } else {
+            o.written()
+        };
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match eff_written {
             None => {
                 if first
                     || o.title.is_none()
@@ -925,6 +938,25 @@ pub unsafe fn applying(block: *mut u8) {
         unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
         if first {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
+        }
+    }
+    if vol_raymarch_low {
+        // SAFETY: `block` is `BLOCK_SIZE` (`0x6F8`) bytes valid and writable.
+        let v_5e4_orig = unsafe { block.add(0x5E4).cast::<u32>().read_unaligned() };
+        if (1..=3).contains(&v_5e4_orig) {
+            // Opt-in `LARP_VOL_RAYMARCH_LOW=1` (default OFF): lower unexposed `+0x5E4`
+            // volumetric raymarch tier to 0 (2x coarser raymarch step while keeping all
+            // volumetric fog/cloud enable flags intact).
+            // SAFETY: as above.
+            unsafe { block.add(0x5E4).cast::<u32>().write_unaligned(0u32) };
+            if first {
+                ours.push(format!("vol_raymarch_5e4 0 (the title's {v_5e4_orig})"));
+                tracing::info!(
+                    was = v_5e4_orig,
+                    now = 0u32,
+                    "settings: vol_raymarch_5e4 lowered to 0 (LARP_VOL_RAYMARCH_LOW=1)"
+                );
+            }
         }
     }
     // SAFETY: the caller's block, writable.
