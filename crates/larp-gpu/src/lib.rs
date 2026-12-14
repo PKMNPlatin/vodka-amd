@@ -63,6 +63,7 @@ pub mod ffx;
 pub mod fsr;
 pub mod xess;
 pub mod xefg;
+mod write_ranges;
 mod fsrfg;
 pub mod capture;
 pub mod console;
