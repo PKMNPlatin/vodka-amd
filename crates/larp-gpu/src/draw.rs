@@ -4775,42 +4775,49 @@ impl State {
         if !vertex_stands {
             self.input_vertex = None;
             self.input_copies.retain(|c| c.0);
-            // Whether every slot the layout reads got its host copy (one
-            // without is asked again by the next draw).
-            let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
-                count = slot + 1;
-                if v.address == 0 || v.size == 0 {
-                    continue;
-                }
-                let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
-                    return false;
-                };
-                let Some(shadow) = shadow.cloned() else {
-                    whole = false;
-                    continue;
-                };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
-                    StrideInBytes: v.stride,
-                };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
-            }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
-            }
-            if whole {
+            if slots == 0 {
                 self.input_vertex = Some(vertex_key);
+            } else {
+                // Whether every slot the layout reads got its host copy (one
+                // without is asked again by the next draw).
+                let mut whole = true;
+                let max_slot = (32 - slots.leading_zeros()) as usize;
+                let mut views = [std::mem::MaybeUninit::<D3D12_VERTEX_BUFFER_VIEW>::uninit(); 32];
+                for slot in 0..max_slot {
+                    if slots & (1 << slot) == 0 {
+                        views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
+                        continue;
+                    }
+                    let v = self.vertex[slot];
+                    if v.address == 0 || v.size == 0 {
+                        views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
+                        continue;
+                    }
+                    let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
+                        return false;
+                    };
+                    let Some(shadow) = shadow.cloned() else {
+                        whole = false;
+                        views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
+                        continue;
+                    };
+                    shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                    views[slot].write(D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: shadow.gpu(v.address),
+                        SizeInBytes: v.size,
+                        StrideInBytes: v.stride,
+                    });
+                    self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                }
+                // SAFETY: `views[..max_slot]` was initialized in every slot `0..max_slot`,
+                // and `D3D12_VERTEX_BUFFER_VIEW` is `Copy`; the views name live host buffers.
+                unsafe {
+                    let init = std::slice::from_raw_parts(views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), max_slot);
+                    l.IASetVertexBuffers(0, Some(init));
+                }
+                if whole {
+                    self.input_vertex = Some(vertex_key);
+                }
             }
         }
         if !index_stands {
@@ -5107,7 +5114,7 @@ impl State {
             };
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
-                let mut stack_values = [0u32; 64];
+                let mut stack_values = [std::mem::MaybeUninit::<u32>::uninit(); 64];
                 let mut heap_values = if dwords > stack_values.len() {
                     let mut v = std::mem::take(&mut self.scratch.values);
                     v.clear();
@@ -5118,7 +5125,15 @@ impl State {
                 };
                 let values: &mut [u32] = match heap_values.as_mut() {
                     Some(v) => v.as_mut_slice(),
-                    None => &mut stack_values[..dwords],
+                    None => {
+                        // SAFETY: zero-initializing only the `dwords` prefix avoids zeroing
+                        // all 256 bytes on every stage bind (~18k×/frame).
+                        unsafe {
+                            let s = std::slice::from_raw_parts_mut(stack_values.as_mut_ptr().cast::<u32>(), dwords);
+                            s.fill(0);
+                            s
+                        }
+                    }
                 };
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
