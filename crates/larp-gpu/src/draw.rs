@@ -2006,6 +2006,131 @@ impl Seen {
     }
 }
 
+/// Whether `readable`'s answer for a view without a staged slot (a view a
+/// list names by a single slot of its own, or one a record names outside
+/// the staged region) is remembered for the list ([`looked`]); `false`
+/// asks as before.
+const LOOKED: bool = true;
+
+/// The answers `readable` gave for a view without a staged slot, per host
+/// list and kind: what a later use in the same list needs ([`Steady`]),
+/// while the list and the epochs the answer stands under do. [`Seen`]'s
+/// bits are for numbered staged slots, which these views have none of
+/// (ported from `Androtim/MiniXS#635`, GPL-3.0-or-later).
+mod looked {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct Looked {
+        live: u64,
+        list: u64,
+        refresh: u64,
+        textures: u64,
+        entries: Vec<(View, u16, Steady)>,
+    }
+
+    const MOST: usize = 4096;
+
+    impl Looked {
+        const fn new() -> Looked {
+            Looked { live: 0, list: 0, refresh: 0, textures: 0, entries: Vec::new() }
+        }
+
+        fn clear(&mut self) {
+            (self.live, self.list, self.refresh, self.textures) = (0, 0, 0, 0);
+            self.entries.clear();
+        }
+
+        fn begin(&mut self, list: &HostList, live: u64) {
+            if self.live != live {
+                self.clear();
+                self.live = live;
+            }
+            self.when(list);
+        }
+
+        fn when(&mut self, list: &HostList) {
+            let id = list.id();
+            if self.list != id {
+                self.list = id;
+                self.entries.clear();
+                self.refresh = list.refresh_key().1;
+                self.textures = list.texture_writes();
+                return;
+            }
+            let refresh = list.refresh_key().1;
+            let textures = list.texture_writes();
+            if refresh != self.refresh || textures != self.textures {
+                self.refresh = refresh;
+                self.textures = textures;
+                self.entries.retain(|(_, _, steady)| matches!(steady, Steady::Held { .. }));
+            }
+        }
+
+        fn find(&self, view: &View, word: u16) -> Option<Steady> {
+            let at = self.entries.binary_search_by(|(v, k, _)| v.cmp(view).then_with(|| k.cmp(&word))).ok()?;
+            Some(self.entries[at].2)
+        }
+
+        fn add(&mut self, view: &View, word: u16, steady: Steady) -> bool {
+            if self.entries.len() >= MOST {
+                return false;
+            }
+            match self.entries.binary_search_by(|(v, k, _)| v.cmp(view).then_with(|| k.cmp(&word))) {
+                Ok(at) => self.entries[at].2 = steady,
+                Err(at) => self.entries.insert(at, (view.clone(), word, steady)),
+            }
+            true
+        }
+    }
+
+    thread_local! {
+        static MEMO: RefCell<Looked> = const { RefCell::new(Looked::new()) };
+    }
+
+    fn kind_word(kind: ResourceType) -> u16 {
+        match kind {
+            ResourceType::Srv => 0,
+            ResourceType::Sampler => 1,
+            ResourceType::Cbv => 2,
+            ResourceType::Uav => 3,
+            ResourceType::Other(n) => 4 + u16::from(n),
+        }
+    }
+
+    pub(super) fn begin(list: &HostList, live: u64) {
+        if LOOKED {
+            MEMO.with_borrow_mut(|m| m.begin(list, live));
+        }
+    }
+
+    pub(super) fn clear() {
+        if LOOKED {
+            MEMO.with_borrow_mut(Looked::clear);
+        }
+    }
+
+    pub(super) fn ready(list: &HostList, view: &View, kind: ResourceType) -> Option<Steady> {
+        if !LOOKED {
+            return None;
+        }
+        MEMO.with_borrow_mut(|m| {
+            m.when(list);
+            m.find(view, kind_word(kind))
+        })
+    }
+
+    pub(super) fn done(list: &HostList, view: &View, kind: ResourceType, steady: Steady) {
+        if !LOOKED || matches!(steady, Steady::Object) {
+            return;
+        }
+        let _ = MEMO.with_borrow_mut(|m| {
+            m.when(list);
+            m.add(view, kind_word(kind), steady)
+        });
+    }
+}
+
 /// A staged entry of a list, for the report's counts (diagnostics builds):
 /// its slot answered by the kept views' table, by the slot its record
 /// carried, by the fallback (the binding thread's views of per-frame
@@ -3585,6 +3710,7 @@ impl State {
         held.reuse();
         live.end();
         seen.clear();
+        looked::clear();
         root_uav_slots.reuse();
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         for slot in persistent_fast.iter_mut() {
@@ -4718,6 +4844,7 @@ impl State {
                         };
                         let live = self.live.begin();
                         self.seen.begin(list, live);
+                        looked::begin(list, live);
                         (heap, host, heap_key, staged_here, list.id(), self.live.serial())
                     })
                 }
@@ -9388,6 +9515,13 @@ fn readable(
 ) -> Lookup<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
+    let unnumbered = staged.is_none();
+    if unnumbered
+        && let Some(steady) = looked::ready(list, view, kind)
+    {
+        return Ok(Some(steady));
+    }
+    let key_view = unnumbered.then(|| view.clone());
     #[cfg(feature = "diagnostics")]
     let _timed = drawstat::span(drawstat::READABLE, drawstat::READABLE_T);
     #[cfg(feature = "diagnostics")]
@@ -9406,6 +9540,9 @@ fn readable(
     if crate::descriptor::stage::of_nothing(view) {
         #[cfg(feature = "diagnostics")]
         drawstat::add(found, 1);
+        if let Some(key) = &key_view {
+            looked::done(list, key, kind, Steady::Any);
+        }
         return Ok(Some(Steady::Any));
     }
     let mut steady = None;
@@ -9624,6 +9761,11 @@ fn readable(
     }
     #[cfg(feature = "diagnostics")]
     drawstat::add(found, 1);
+    if let Some(key) = &key_view
+        && let Some(steady) = steady
+    {
+        looked::done(list, key, kind, steady);
+    }
     Ok(steady)
 }
 
