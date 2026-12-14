@@ -5543,22 +5543,34 @@ impl State {
             _lock: std::sync::MutexGuard<'a, ()>,
         }
         impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+            fn begin(
+                claimed: &AtomicU64,
+                completed: &'a AtomicU64,
+                lock: &'a std::sync::Mutex<()>,
+                frame: u64,
+            ) -> Option<Self> {
                 let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
+                if claimed.load(Ordering::Acquire) >= stamp {
+                    return None;
+                }
+                if claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
                     return None;
                 }
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                // A strictly newer frame may have claimed and finished while we waited
+                // for `lock`; skip the obsolete earlier frame rather than running it
+                // after a newer pass.
                 (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
             }
             fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
+                self.completed.fetch_max(self.stamp, Ordering::Release);
             }
         }
-        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static CLAIMED: AtomicU64 = AtomicU64::new(0);
+        static COMPLETED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+        let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
