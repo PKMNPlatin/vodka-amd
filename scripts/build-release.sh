@@ -2,13 +2,14 @@
 # The Windows release (dist/vodka-win64.zip and VILauncher-ready dist/vodka-amd-win64.zip) built on Linux
 # Needs cargo-xwin, dxc (directx-shader-compiler), pnpm (or corepack, unless --vilauncher), and python3
 #
-# Usage: scripts/build-release.sh [--target-dir DIR] [--skip-build] [--allow-dirty] [--vilauncher] [--portable]
+# Usage: scripts/build-release.sh [--target-dir DIR] [--skip-build] [--allow-dirty] [--vilauncher] [--portable] [--fast]
 #   --target-dir DIR  Cargo output directory (default CARGO_TARGET_DIR, then target/);
 #                     the launcher is built into DIR/launcher
 #   --skip-build      package existing builds of this commit made by this script
 #   --allow-dirty     package a checkout with uncommitted changes (test builds only)
 #   --vilauncher      only build and package dist/vodka-amd-win64.zip (single exe, no Tauri launcher)
 #   --portable        build for portable x86-64-v3 instead of auto-detecting the host CPU
+#   --fast            use thin LTO and 16 codegen units for much faster local builds (still builds both zips)
 set -euo pipefail
 
 usage() { sed -n '5,11p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -22,6 +23,7 @@ skipBuild=false
 allowDirty=false
 viLauncherOnly=false
 portable=false
+fast=false
 while [ $# -gt 0 ]; do
     case "$1" in
         --target-dir) targetDir="${2:?--target-dir needs a directory}"; shift 2 ;;
@@ -29,6 +31,7 @@ while [ $# -gt 0 ]; do
         --allow-dirty) allowDirty=true; shift ;;
         --vilauncher) viLauncherOnly=true; shift ;;
         --portable) portable=true; shift ;;
+        --fast) fast=true; shift ;;
         -h | --help) usage; exit 0 ;;
         *) usage >&2; fail "unknown option '$1'" ;;
     esac
@@ -123,9 +126,16 @@ else
     # (CL, not _CL_: clang-cl appends _CL_ after cc-rs's "--")
     export CL="/imsvc$caseShims /clang:-march=$targetCpu${CL:+ $CL}"
 
-    # vodka.exe: fat LTO and one codegen unit, as the published builds are
+    # vodka.exe: fat LTO and one codegen unit by default, or thin LTO / 16 CGUs with --fast
+    if $fast; then
+        ltoMode="thin"
+        codegenUnits="16"
+    else
+        ltoMode="fat"
+        codegenUnits="1"
+    fi
     (cd "$repository" && env -u CARGO_ENCODED_RUSTFLAGS DXC="$dxc" RUSTFLAGS="-C target-cpu=$targetCpu" \
-        CARGO_TARGET_DIR="$targetDir" CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+        CARGO_TARGET_DIR="$targetDir" CARGO_PROFILE_RELEASE_LTO="$ltoMode" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$codegenUnits" \
         VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked -p larp --target "$triple")
 
     if ! $viLauncherOnly; then
