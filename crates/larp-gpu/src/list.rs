@@ -1950,11 +1950,9 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-#[cfg(feature = "diagnostics")]
 pub(crate) const RECORDING_SHARDS: usize = 32;
 
 /// Recording threads use separate counter shards while the report drains them.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn recording_shard() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -2499,8 +2497,9 @@ mod state {
     }
 }
 
+#[inline]
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LIST_COUNTERS[recording_shard()].draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2605,17 +2604,36 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[inline]
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LIST_COUNTERS[recording_shard()].dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cache-line padded per-thread draw/dispatch counters so `larp-list-*` and
+/// recording threads never bounce a shared `DRAWS`/`DISPATCHES` cache line.
+#[repr(align(64))]
+struct ListCounterShard {
+    draws: std::sync::atomic::AtomicU64,
+    dispatches: std::sync::atomic::AtomicU64,
+}
+
+static LIST_COUNTERS: [ListCounterShard; RECORDING_SHARDS] = [const {
+    ListCounterShard {
+        draws: std::sync::atomic::AtomicU64::new(0),
+        dispatches: std::sync::atomic::AtomicU64::new(0),
+    }
+}; RECORDING_SHARDS];
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    let (mut draws, mut dispatches) = (0u64, 0u64);
+    for shard in &LIST_COUNTERS {
+        draws = draws.wrapping_add(shard.draws.swap(0, Relaxed));
+        dispatches = dispatches.wrapping_add(shard.dispatches.swap(0, Relaxed));
+    }
+    (draws, dispatches)
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
