@@ -105,7 +105,8 @@ pub(crate) struct HostHeap {
 /// no record has (generation 0, which no record of a table entry carries
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
-const REMADE_AWAY: u64 = u32::MAX as u64;
+pub(super) const KEPT_STRIPES: usize = 64;
+pub(super) const REMADE_AWAY: u64 = u32::MAX as u64;
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1577,6 +1578,55 @@ impl HostHeap {
         };
         self.set_shift(index, 0);
         self.keep(index, stand_in);
+    }
+
+    /// Incrementally reclaims standing title slots in stripe `stripe_idx` whose
+    /// `VIEWS` table entry has already ended via [`super::forget`] (destroyed
+    /// `Resource` objects that the title neither freed nor overwrote in the
+    /// bindless heap). Scans `made_ready` lock-free, filters via `VIEWS`, then
+    /// acquires `made.lock(index)` before re-verifying and calling `unmake`.
+    pub(crate) fn sweep_stale_kept_stripe(&self, stripe_idx: usize, handle: impl Fn(u32) -> u64) -> usize {
+        if self.sampler || self.kept.is_empty() || self.made_ready.is_empty() {
+            return 0;
+        }
+        let limit = (self.count as usize).min(self.made_ready.len());
+        let mut candidates = Vec::new();
+        for index in (stripe_idx..limit).step_by(KEPT_STRIPES) {
+            let key = self.made_ready[index].load(std::sync::atomic::Ordering::Relaxed);
+            if super::is_table_entry_key(key) {
+                candidates.push((index as u32, key));
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        super::filter_ended_table_entries(&mut candidates);
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut reclaimed = 0usize;
+        for (index, expected_key) in candidates {
+            let mut made = self.made.lock(index);
+            if made.get() != expected_key {
+                continue;
+            }
+            let slot_handle = handle(index);
+            let [tag, i, generation] = super::read_record::<3>(slot_handle);
+            // If the title already wrote a new live view into this slot before
+            // mirroring caught up, leave it untouched.
+            if tag == VIEW_TAG && view_at(i, generation).is_some() {
+                continue;
+            }
+            // Keep slots held back by `slotfree` / `texevents` for in-flight lists.
+            if crate::texevents::freed_held(slot_handle, None, false) {
+                continue;
+            }
+            self.unmake(&mut made, index);
+            self.note_buffer(index, None);
+            crate::texevents::not_shown(slot_handle);
+            reclaimed += 1;
+        }
+        reclaimed
     }
 
     /// The title slots that hold buffer views.

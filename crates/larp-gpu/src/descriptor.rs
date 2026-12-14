@@ -307,6 +307,63 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
 }
 
+/// Whether `key` (`generation << 32 | entry_index`) stored in `HostHeap::made`
+/// names a table-entry view of a `Resource` object (`View::Shader` /
+/// `View::Unordered`, whose generation lives in `VIEWS` and bumps on
+/// `Resource::drop`), rather than a placed/constant/mip view or sentinel.
+pub(super) fn is_table_entry_key(key: u64) -> bool {
+    key != 0 && key != host::REMADE_AWAY && ((key >> 32) as u32 >> KIND_SHIFT) == 0
+}
+
+/// Retains only `(slot_index, key)` candidates whose `VIEWS` table entry has
+/// already ended (the underlying `Resource` was destroyed via [`forget`]).
+pub(super) fn filter_ended_table_entries(candidates: &mut Vec<(u32, u64)>) {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    candidates.retain(|&(_, key)| {
+        let entry = key as u32 as usize;
+        let generation = (key >> 32) as u32;
+        views.list.get(entry).is_none_or(|&(_, current)| current != generation)
+    });
+}
+
+fn sweep_stale_kept_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SWEEP_STALE_KEPT").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::debug!(on, "descriptors: incremental stale standing-slot VRAM sweep (LARP_SWEEP_STALE_KEPT)");
+        on
+    })
+}
+
+/// Incrementally sweeps one of the 64 standing-slot stripes per presented
+/// frame across live shader-visible view heaps, nulling and retiring standing
+/// descriptor slots whose underlying `Resource` was already destroyed via
+/// [`forget`] (`LARP_SWEEP_STALE_KEPT=0` disables; ported from `Androtim/MiniXS#695`, GPL-3.0-or-later).
+pub(crate) fn sweep_stale_kept_stripe() -> usize {
+    if !sweep_stale_kept_enabled() {
+        return 0;
+    }
+    static STRIPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let stripe = STRIPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % host::KEPT_STRIPES;
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut reclaimed = 0usize;
+    for &(start, _, at) in live.iter() {
+        // SAFETY: registered heaps are live (removed on drop under write lock).
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.desc.kind != VIEWS_KIND {
+            continue;
+        }
+        if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
+            reclaimed += host.sweep_stale_kept_stripe(stripe, |index| {
+                start + u64::from(index) * u64::from(step)
+            });
+        }
+    }
+    reclaimed
+}
+
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
