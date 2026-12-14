@@ -7,6 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
@@ -18,14 +22,229 @@ struct Views {
     /// write guards must guard every address a block shows at
     /// ([`aliases_of_block`]).
     by_bytes: BTreeMap<(usize, u64), BTreeSet<usize>>,
+    /// The runs of views that follow one another without a gap, by start:
+    /// their ends ([`shown`]'s answer without the lock). Kept only while
+    /// [`Views::odd`] is 0 and not [`Views::stale`].
+    spans: BTreeMap<usize, usize>,
+    /// Neighbouring views that overlap, plus views empty or past the end of
+    /// the address space: while any, [`shown`] walks [`Views::views`] under
+    /// the lock, as it always did, so its answers stay the same.
+    odd: usize,
+    /// [`Views::spans`] no longer follows [`Views::views`] (it went
+    /// [`Views::odd`]); rebuilt at the next [`Views::publish`] that finds
+    /// none odd.
+    stale: bool,
 }
 
-static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
+static VIEWS: Mutex<Views> = Mutex::new(Views {
+    views: BTreeMap::new(),
+    by_bytes: BTreeMap::new(),
+    spans: BTreeMap::new(),
+    odd: 0,
+    stale: false,
+});
+
+/// [`Views::spans`] as [`shown`] reads it without the lock.
+static SHOWN: ShownCache = ShownCache::new();
+
+/// The most runs [`SHOWN`] holds; with more, [`shown`] takes the lock.
+const SHOWN_INLINE: usize = 64;
+
+/// A seqlock copy of up to [`SHOWN_INLINE`] runs (start, end), sorted by
+/// start. Written only under [`VIEWS`]' lock; read with no lock and no
+/// atomic read-modify-write, falling back to the lock while it is being
+/// written or holds too many runs. Adapted from Mae McConigly's
+/// larpcity/larp #1260 (d1393cc2, GPL-3.0-or-later).
+struct ShownCache {
+    seq: AtomicUsize,
+    /// Runs held, or `usize::MAX`: none usable (too many, or odd views).
+    count: AtomicUsize,
+    slots: [(AtomicUsize, AtomicUsize); SHOWN_INLINE],
+}
+
+impl ShownCache {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicUsize::new(0),
+            count: AtomicUsize::new(0),
+            slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; SHOWN_INLINE],
+        }
+    }
+
+    /// Publishes `spans`, or with `None` that there is nothing usable.
+    /// Callers are serialized (under [`VIEWS`]' lock).
+    fn publish(&self, spans: Option<&BTreeMap<usize, usize>>) {
+        let n = spans.map_or(usize::MAX, |s| s.len());
+        let n = if n > SHOWN_INLINE { usize::MAX } else { n };
+        if n == usize::MAX && self.count.load(Relaxed) == usize::MAX {
+            return;
+        }
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        std::sync::atomic::fence(Release);
+        if let Some(spans) = spans.filter(|_| n != usize::MAX) {
+            for (slot, (&start, &end)) in self.slots.iter().zip(spans) {
+                slot.0.store(start, Relaxed);
+                slot.1.store(end, Relaxed);
+            }
+        }
+        self.count.store(n, Relaxed);
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    /// `f` of a consistent snapshot of the runs, or `None` while being
+    /// written or unusable.
+    #[inline]
+    fn read<R>(&self, f: impl FnOnce(&[(AtomicUsize, AtomicUsize)]) -> R) -> Option<R> {
+        let s1 = self.seq.load(Acquire);
+        let count = self.count.load(Relaxed);
+        if s1 & 1 != 0 || count > SHOWN_INLINE {
+            return None;
+        }
+        let r = f(&self.slots[..count]);
+        std::sync::atomic::fence(Acquire);
+        (self.seq.load(Relaxed) == s1).then_some(r)
+    }
+
+    /// Whether one run holds `[at, end)`, if known without the lock.
+    #[inline]
+    fn try_contains(&self, at: usize, end: usize) -> Option<bool> {
+        self.read(|slots| {
+            let i = slots.partition_point(|slot| slot.0.load(Relaxed) <= at);
+            i > 0 && end <= slots[i - 1].1.load(Relaxed)
+        })
+    }
+}
+
+/// Whether views `a` then `b` (base, bytes; by base) overlap.
+fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0.saturating_add(a.1) > b.0
+}
+
+/// Whether a view is empty or runs past the end of the address space.
+fn odd_view(at: usize, len: usize) -> bool {
+    len == 0 || at.checked_add(len).is_none()
+}
 
 /// The unit of [`Views::by_bytes`]: the write guards' block.
 const ALIAS_BLOCK: usize = 64 << 10;
 
 impl Views {
+    /// The view (base, bytes) before `at` and after it.
+    fn neighbours(&self, at: usize) -> (Option<(usize, usize)>, Option<(usize, usize)>) {
+        (
+            self.views.range(..at).next_back().map(|(&b, w)| (b, w.0)),
+            self.views.range(at.saturating_add(1)..).next().map(|(&b, w)| (b, w.0)),
+        )
+    }
+
+    /// How many of [`Views::odd`] the view (base, bytes) `x` between
+    /// `prev` and `next` makes, less those of `prev` and `next` alone.
+    fn odd_of(prev: Option<(usize, usize)>, x: (usize, usize), next: Option<(usize, usize)>) -> (usize, usize) {
+        let pair = prev.zip(next).is_some_and(|(p, n)| overlap(p, n));
+        let with = usize::from(odd_view(x.0, x.1))
+            + usize::from(prev.is_some_and(|p| overlap(p, x)))
+            + usize::from(next.is_some_and(|n| overlap(x, n)));
+        (with, usize::from(pair))
+    }
+
+    /// Inserts the view at `at` (replacing one at the same base), keeping
+    /// [`Views::by_bytes`], [`Views::spans`] and [`Views::odd`].
+    fn put(&mut self, at: usize, view: (usize, usize, u64)) {
+        self.take(at);
+        let fresh = self.odd == 0 && !self.stale;
+        let (prev, next) = self.neighbours(at);
+        let (with, without) = Self::odd_of(prev, (at, view.0), next);
+        self.odd = self.odd + with - without;
+        self.views.insert(at, view);
+        self.index(at, view, true);
+        if fresh && self.odd == 0 {
+            let (mut start, mut end) = (at, at + view.0);
+            if let Some((&s, _)) = self.spans.range(..at).next_back().filter(|(_, e)| **e == at) {
+                self.spans.remove(&s);
+                start = s;
+            }
+            if let Some(e) = self.spans.remove(&end) {
+                end = e;
+            }
+            self.spans.insert(start, end);
+        } else {
+            self.stale = true;
+        }
+    }
+
+    /// Removes the view at `at`, keeping what [`Views::put`] keeps.
+    fn take(&mut self, at: usize) -> Option<(usize, usize, u64)> {
+        let view = *self.views.get(&at)?;
+        let fresh = self.odd == 0 && !self.stale;
+        let (prev, next) = self.neighbours(at);
+        let (with, without) = Self::odd_of(prev, (at, view.0), next);
+        self.odd = self.odd + without - with;
+        self.views.remove(&at);
+        self.index(at, view, false);
+        if fresh {
+            // Not odd before: the view lies whole in one run.
+            if let Some((&s, &e)) = self.spans.range(..=at).next_back() {
+                self.spans.remove(&s);
+                if s < at {
+                    self.spans.insert(s, at);
+                }
+                if at + view.0 < e {
+                    self.spans.insert(at + view.0, e);
+                }
+            }
+        } else {
+            self.stale = true;
+        }
+        Some(view)
+    }
+
+    /// Tells [`SHOWN`] the runs, rebuilding them if they went stale.
+    fn publish(&mut self, cache: &ShownCache) {
+        if self.odd != 0 {
+            cache.publish(None);
+            return;
+        }
+        if self.stale {
+            self.spans.clear();
+            let mut run: Option<(usize, usize)> = None;
+            for (&base, &(bytes, ..)) in &self.views {
+                match &mut run {
+                    Some((_, end)) if *end == base => *end += bytes,
+                    _ => {
+                        if let Some((s, e)) = run {
+                            self.spans.insert(s, e);
+                        }
+                        run = Some((base, base + bytes));
+                    }
+                }
+            }
+            if let Some((s, e)) = run {
+                self.spans.insert(s, e);
+            }
+            self.stale = false;
+        }
+        cache.publish(Some(&self.spans));
+    }
+
+    /// [`shown`] under the lock: the views from the one `at` lies in, each
+    /// starting where the last ended, reach `end`.
+    fn shown(&self, at: usize, end: usize) -> bool {
+        let Some((&base, &(bytes, ..))) =
+            self.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at)
+        else {
+            return false;
+        };
+        let mut reached = base + bytes;
+        while reached < end {
+            let Some(&(bytes, ..)) = self.views.get(&reached) else {
+                return false;
+            };
+            reached += bytes;
+        }
+        true
+    }
+
     /// Adds (or, with `add` false, removes) the blocks of the view at `at`
     /// to [`Views::by_bytes`]. Views not aligned to blocks are left out.
     fn index(&mut self, at: usize, (len, section, offset): (usize, usize, u64), add: bool) {
@@ -115,10 +334,8 @@ fn views() -> std::sync::MutexGuard<'static, Views> {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views();
-        if let Some(old) = v.views.insert(at, (len, section, offset)) {
-            v.index(at, old, false);
-        }
-        v.index(at, (len, section, offset), true);
+        v.put(at, (len, section, offset));
+        v.publish(&SHOWN);
     }
     // Writable from now on: guarded blocks at other addresses of these
     // bytes are noted written (`crate::watch`; not under our lock, which
@@ -137,11 +354,13 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
-        if let Some(view) = v.views.remove(&base) {
-            v.index(base, view, false);
-        }
+    if gone.is_empty() {
+        return;
     }
+    for base in gone {
+        v.take(base);
+    }
+    v.publish(&SHOWN);
 }
 
 /// Whether views the runtime mapped show every byte of `[at, at + len)`
@@ -149,19 +368,8 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// in place). Holds only while the caller excludes changes of the mapping
 /// over the range (`crate::watch::title_memory_reading_now`).
 pub(crate) fn shown(at: usize, len: usize) -> bool {
-    let v = views();
     let end = at + len.max(1);
-    let Some((&base, &(bytes, ..))) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
-        return false;
-    };
-    let mut reached = base + bytes;
-    while reached < end {
-        let Some(&(bytes, ..)) = v.views.get(&reached) else {
-            return false;
-        };
-        reached += bytes;
-    }
-    true
+    SHOWN.try_contains(at, end).unwrap_or_else(|| views().shown(at, end))
 }
 
 #[cfg(test)]
@@ -172,10 +380,8 @@ mod tests {
     /// [`title_memory_view`] does, without telling the write guards.
     fn map(at: usize, len: usize, section: usize, offset: u64) {
         let mut v = views();
-        if let Some(old) = v.views.insert(at, (len, section, offset)) {
-            v.index(at, old, false);
-        }
-        v.index(at, (len, section, offset), true);
+        v.put(at, (len, section, offset));
+        v.publish(&SHOWN);
     }
 
     /// What [`aliases_of_range`] gives, as the blocks' own answers would.
@@ -318,6 +524,95 @@ mod tests {
         // A shorter replacement at the same base must drop the old tail.
         update(8..11, Some((b, 4)));
         update(0..BLOCKS, None);
+    }
+
+    fn fresh_views() -> Views {
+        Views { views: BTreeMap::new(), by_bytes: BTreeMap::new(), spans: BTreeMap::new(), odd: 0, stale: false }
+    }
+
+    /// The runs a snapshot of `cache` holds.
+    fn snapshot(cache: &ShownCache) -> Option<Vec<(usize, usize)>> {
+        cache.read(|slots| slots.iter().map(|s| (s.0.load(Relaxed), s.1.load(Relaxed))).collect())
+    }
+
+    /// The lock-free answer matches the walk under the lock through random
+    /// maps, replacements, cuts, gaps, overlaps and empty views.
+    #[test]
+    fn shown_without_the_lock_matches_the_walk() {
+        const UNIT: usize = 0x1000;
+        const BASE: usize = 0x10_0000;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut v, cache) = (fresh_views(), ShownCache::new());
+        for step in 0..4000 {
+            let at = BASE + next(48) * UNIT;
+            match next(8) {
+                0..=3 => v.put(at, (next(6) * UNIT, 1, 0)),
+                4 => v.put(at, (1 + next(3 * UNIT), 1, 0)),
+                _ => {
+                    let len = (1 + next(8)) * UNIT;
+                    let end = at + len;
+                    let first = v.views.range(..=at).next_back().filter(|(b, w)| **b + w.0 > at).map(|(b, _)| *b);
+                    let gone: Vec<usize> =
+                        first.into_iter().chain(v.views.range(at + 1..end).map(|(b, _)| *b)).collect();
+                    for base in gone {
+                        v.take(base);
+                    }
+                }
+            }
+            v.publish(&cache);
+            for _ in 0..16 {
+                let (at, len) = (BASE - UNIT + next(56) * UNIT + next(3) * 0x10, next(10) * UNIT);
+                let end = at + len.max(1);
+                let walk = v.shown(at, end);
+                if let Some(fast) = cache.try_contains(at, end) {
+                    assert_eq!(fast, walk, "step {step}, {at:#x}..{end:#x}");
+                }
+            }
+        }
+    }
+
+    /// Readers racing a writer that keeps replacing the runs see whole
+    /// snapshots only, never a mix of two.
+    #[test]
+    fn shown_snapshots_are_never_torn() {
+        use std::sync::atomic::AtomicBool;
+        let a: BTreeMap<usize, usize> = (0..SHOWN_INLINE).map(|i| (i * 100, i * 100 + 10)).collect();
+        let b: BTreeMap<usize, usize> = (0..SHOWN_INLINE / 2).map(|i| (i * 200 + 50, i * 200 + 90)).collect();
+        let (a_v, b_v): (Vec<_>, Vec<_>) =
+            (a.iter().map(|(&s, &e)| (s, e)).collect(), b.iter().map(|(&s, &e)| (s, e)).collect());
+        let cache = ShownCache::new();
+        cache.publish(Some(&a));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let mut seen = 0usize;
+                    while !done.load(Relaxed) {
+                        if let Some(runs) = snapshot(&cache) {
+                            assert!(runs == a_v || runs == b_v, "torn snapshot of {} runs", runs.len());
+                            seen += 1;
+                        }
+                    }
+                    assert!(seen > 0);
+                });
+            }
+            for i in 0..200_000 {
+                cache.publish(Some(if i % 2 == 0 { &b } else { &a }));
+                if i % 1000 == 0 {
+                    cache.publish(None);
+                }
+            }
+            cache.publish(Some(&a));
+            // Give each reader a chance at a settled snapshot.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            done.store(true, Relaxed);
+        });
     }
 
     /// Not a check: how long the views of a frame reset take to look up, by
