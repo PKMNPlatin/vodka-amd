@@ -1187,8 +1187,35 @@ fn choose_form(
             return local.map(|(shader, _)| shader);
         }
     }
+    lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
+    let mut seed_offsets: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for &b in &original_needs {
+        if let Some(blk) = p.blocks.get(b) {
+            seed_offsets.insert(blk.offset);
+        }
+    }
+    if let Err(ShaderError::Unsupported { offset, what }) = &original
+        && *offset != 0
+        && (lower::needs_every_lane(what) || *what == lower::LANE_MASK)
+    {
+        seed_offsets.insert(*offset);
+    }
+    // A console wave64 compute program on a Wave64 host (AMD) refused where not every lane
+    // runs: try selective skip stripping first so unrelated per-lane skips stay intact.
+    if !host_uses_wave32()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+        && selective_skips_enabled()
+    {
+        for deep in [false, true] {
+            if let Some(shader) = try_selective_skips(c, native, p, deep, &seed_offsets, |r| r.is_ok()) {
+                return Ok(shader);
+            }
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -1255,6 +1282,11 @@ fn choose_form(
                 return again.map(|(shader, _)| shader);
             }
         }
+        if selective_skips_enabled()
+            && let Some(shader) = try_selective_skips(c, native, p, false, &seed_offsets, done)
+        {
+            return Ok(shader);
+        }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
         for f in &forms {
             if let Some((p, st, io, res)) = f {
@@ -1268,6 +1300,14 @@ fn choose_form(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                // Selective deep skip stripping: strips only the skips/early-outs enclosing
+                // cross-lane / LDS ops that blocked lowering, keeping unrelated per-lane skips
+                // intact so empty waves still skip dead lighting/material/RT branches.
+                if selective_skips_enabled()
+                    && let Some(shader) = try_selective_skips(c, native, p, true, &seed_offsets, done)
+                {
+                    return Ok(shader);
+                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
@@ -1717,6 +1757,72 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();
     r.map(|(form, wave)| (form.shader, wave))
+}
+
+/// `LARP_SELECTIVE_SKIPS` (default ON; `0`/`off`/`false`/`no` disables):
+/// strips only the `s_cbranch_execz` skips and early-outs that actually guard cross-lane /
+/// shared-memory ops blocking lowering (`ir::without_skips_for`), keeping unrelated per-lane
+/// skips intact so inactive waves still skip dead work.
+pub fn selective_skips_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_SELECTIVE_SKIPS").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// Tries stripping only the early-outs and pure `s_cbranch_execz` skips whose guarded region
+/// contains a machine byte offset that blocked lowering, growing the offset set across up to 6
+/// fixpoint rounds so unrelated per-lane skips remain intact.
+fn try_selective_skips(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    deep: bool,
+    seed: &std::collections::HashSet<usize>,
+    done: impl Fn(&Result<(Form, Option<u32>), ShaderError>) -> bool,
+) -> Option<Form> {
+    if seed.is_empty() {
+        return None;
+    }
+    let mut need = seed.clone();
+    for _ in 0..6 {
+        let Some(cur_p) = ir::without_skips_for(p, deep, Some(&need)) else {
+            return None;
+        };
+        let Ok(st) = structure::structure(&cur_p) else {
+            return None;
+        };
+        let Ok(io) = io::raise(&cur_p, native) else {
+            return None;
+        };
+        let Ok(res) = resource::track(&cur_p, &native.layout, native.stage, Some(&st)) else {
+            return None;
+        };
+        lower::take_needs();
+        let again = emit_program(c, native, &cur_p, &st, &io, &res);
+        let more_needs = lower::take_needs();
+        if done(&again) {
+            return again.ok().map(|(shader, _)| shader);
+        }
+        let before = need.len();
+        for b in more_needs {
+            if let Some(blk) = cur_p.blocks.get(b) {
+                need.insert(blk.offset);
+            }
+        }
+        if let Err(ShaderError::Unsupported { offset, what }) = &again
+            && *offset != 0
+            && (lower::needs_every_lane(what) || *what == lower::LANE_MASK)
+        {
+            need.insert(*offset);
+        }
+        if need.len() == before {
+            return None;
+        }
+    }
+    None
 }
 
 /// The translated program, and the wave size it requires of the host.

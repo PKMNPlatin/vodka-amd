@@ -144,6 +144,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_NO_LIVE_QUADS",
     "LARP_PLAIN_INTS",
     "LARP_RDNA_FLOAT",
+    "LARP_SELECTIVE_SKIPS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
