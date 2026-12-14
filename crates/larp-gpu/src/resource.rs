@@ -2694,6 +2694,9 @@ impl Drop for Resource {
                 }
             }
         }
+        // Retire staged views before taking the host copy: kept views hold a
+        // host resource clone that must drop first.
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         let lazy_twin = self.host.twin.take();
         #[cfg(feature = "diagnostics")]
@@ -2731,7 +2734,6 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
