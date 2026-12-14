@@ -482,6 +482,63 @@ pub(crate) fn bracket_in_list(
     (there, back)
 }
 
+/// `LARP_SCOPED_COPY_BARRIER` (default ON; `0`/`off` to disable):
+/// replaces legacy global NULL UAV barriers before `CopyBufferRegion` with
+/// stage-scoped D3D12 Enhanced Barriers so copybacks/uploads do not stall
+/// unrelated GPU stages or flush L2 unnecessarily.
+pub(crate) fn scoped_copy_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_SCOPED_COPY_BARRIER")
+            .and_then(|v| v.into_string().ok())
+            .map(|v| v.trim().to_ascii_lowercase())
+            .is_none_or(|v| v != "0" && v != "off" && v != "false" && v != "no");
+        tracing::info!(on, "barriers: stage-scoped copy-source barriers (LARP_SCOPED_COPY_BARRIER)");
+        on
+    })
+}
+
+/// Scoped barrier before `CopyBufferRegion` reading from a shader-written buffer
+/// (`copyback::readbacks`, `Host::prelude`, `Host::readback_up_send`, `HostList::copy_late`).
+/// Synchronizes only shading/copy writes to `COPY_SOURCE` instead of emitting a
+/// legacy global NULL UAV barrier.
+///
+/// # Safety
+/// `list` must be an open graphics command list.
+pub(crate) unsafe fn before_buffer_copy_source(list: &ID3D12GraphicsCommandList) {
+    if scoped_copy_barrier()
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        let global = D3D12_GLOBAL_BARRIER {
+            SyncBefore: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC(
+                (SYNC_ALL_SHADING | SYNC_COPY) as i32,
+            ),
+            SyncAfter: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC(SYNC_COPY as i32),
+            AccessBefore: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS(
+                (ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST) as i32,
+            ),
+            AccessAfter: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS(
+                ACCESS_COPY_SOURCE as i32,
+            ),
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+        };
+        // SAFETY: caller guarantees `list` is open; `global` lives across the call.
+        unsafe { list7.Barrier(&[group]) };
+        return;
+    }
+    // SAFETY: caller guarantees `list` is open.
+    unsafe {
+        list.ResourceBarrier(&[windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
+            Type: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }]);
+    }
+}
+
 /// Exact `(sync, access)` scope covering every legal D3D12 operation in
 /// tracked host texture `layout`, avoiding `SYNC_ALL + ACCESS_COMMON` full-GPU
 /// drains when bracketing layer copies or shader reads ([`around`]).
