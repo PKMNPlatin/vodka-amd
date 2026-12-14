@@ -1252,7 +1252,13 @@ extern "system" fn submit(this: QueueRef) {
     // Workers recheck the lane predicate under this lock. Release it first
     // so a woken worker can start a read without contending with Submit.
     drop(lanes);
-    scheduler.work.notify_all();
+    // At most one read each can start: a worker per submitted command, not
+    // the whole pool to contend for the lock and sleep again. A worker
+    // rechecks for work before it waits, so a running one takes the rest;
+    // staging and shutdown wakes stay `notify_all`.
+    for _ in 0..pending.clamp(1, 64) {
+        scheduler.work.notify_one();
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never

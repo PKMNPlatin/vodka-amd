@@ -503,6 +503,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// The one-entry null list of a stage that reads no view table, made
+    /// on this host list and title heap: `(HostList::id, heap_key, view)`.
+    null_list: Option<(u64, usize, u32)>,
     /// Per-list cache of single-slot SRV/UAV views created by [`State::view_entry`]
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
@@ -560,6 +563,10 @@ pub(crate) struct State {
     noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
+    /// True only right after [`State::clear_for_recycle`], so the
+    /// [`State::reset`] of an untouched spare state skips a second
+    /// [`State::clear`].
+    recycled_clean: bool,
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -1356,6 +1363,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.mark_used();
         self.memo.clear();
         self.direct.list = (0, 0);
         self.direct.at.clear();
@@ -1390,6 +1398,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles = SingleSlots::default();
         self.list_views.clear();
+        self.null_list = None;
         self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
@@ -3576,8 +3585,24 @@ fn trace_graphics_bind(
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        self.clear();
+        if !std::mem::take(&mut self.recycled_clean) {
+            self.clear();
+        }
         self.pipeline = pipeline as usize;
+    }
+
+    /// Marks this state used, so the next [`Self::reset`] runs a full
+    /// [`Self::clear`].
+    #[inline]
+    pub(crate) fn mark_used(&mut self) {
+        self.recycled_clean = false;
+    }
+
+    /// Clears this state for the spare states (`list.rs`) and marks it
+    /// clean, so an untouched [`Self::reset`] skips a second [`Self::clear`].
+    pub(crate) fn clear_for_recycle(&mut self) {
+        self.clear();
+        self.recycled_clean = true;
     }
 
     /// Resets D3D12 command-list state between two coalesced title lists
@@ -3588,6 +3613,7 @@ impl State {
     /// so the next title list sees a fresh D3D12 command list.
     pub(crate) fn reset_for_coalesce(&mut self, pipeline: This) {
         use crate::host::Reuse;
+        self.mark_used();
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.fills = self.fills.wrapping_add(1);
@@ -3692,6 +3718,7 @@ impl State {
             lent,
             singles,
             list_views,
+            null_list,
             byte_views,
             own_cache_list,
             own_table_cache,
@@ -3715,6 +3742,7 @@ impl State {
             kept_ptrs,
             noted_pipelines,
             kept_unk,
+            recycled_clean,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3779,6 +3807,7 @@ impl State {
         }
         *singles = SingleSlots::default();
         list_views.reuse();
+        *null_list = None;
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
@@ -3803,6 +3832,7 @@ impl State {
         kept_ptrs.clear();
         noted_pipelines.clear();
         kept_unk.reuse();
+        *recycled_clean = false;
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -4427,6 +4457,7 @@ impl State {
     /// Empty trailing lists and compute-only segments pay zero graphics state
     /// setup cost.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         self.place_slab.clear();
@@ -7468,7 +7499,20 @@ impl State {
             }
         }
         // A stage that reads no view table here still reads its view.
+        // Its one-entry null list is made once per host list and heap.
         let lone = starts.is_empty();
+        if lone && words.is_empty() {
+            if let Some(view) = self.null_list_view(list.id(), heap_key) {
+                return Some(host.gpu_handle(view));
+            }
+            let (chunk, _) = self.put(list, heap_key, host, &[host.title_null()])?;
+            let Some(&view) = self.list_views.get(&(heap_key, chunk)) else {
+                once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
+                return None;
+            };
+            self.null_list = Some((list.id(), heap_key, view));
+            return Some(host.gpu_handle(view));
+        }
         if lone {
             words.push(host.title_null());
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
@@ -8001,6 +8045,12 @@ impl State {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => readable(list, kind, &view, None)?.map(Steady::lasts),
         })
+    }
+
+    /// The cached null list view ([`State::null_list`]) of host list `list`
+    /// and title heap `heap`.
+    fn null_list_view(&self, list: u64, heap: usize) -> Option<u32> {
+        self.null_list.filter(|&(id, key, _)| id == list && key == heap).map(|(_, _, view)| view)
     }
 
     /// The list at `at` (a root slot's of graphics or of compute, or a
@@ -8552,6 +8602,7 @@ impl State {
                 && !batches.iter().any(|&(h, first, n)| h == heap && (first..first + n).contains(&index))
         };
         self.list_views.retain(|&(heap, _), index| keep(heap, *index));
+        self.null_list = None;
         self.byte_views.retain(|&(heap, ..), index| keep(heap, *index));
         self.last_list_view = (0, 0, 0);
         self.singles = singles;

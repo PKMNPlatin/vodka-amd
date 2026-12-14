@@ -15,17 +15,20 @@
 //! list opened on it holds a [`Lease`] until its recording is done with:
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
-//! and every lease is back, the allocator is reset and kept for the next
-//! thread that needs one. The lists the card may still run hold their
+//! and every lease is back, the allocator is reset and returned to the
+//! free pool of the thread that last took it, so a thread recording dozens
+//! of lists a frame does not rotate its grown allocators into lighter
+//! threads' pools (nor contend one shared lock for them). Allocators whose
+//! thread has ended go to a shared pool any thread may take from. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -66,7 +69,48 @@ struct State {
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
+    /// The free pool of the thread that last took it; none, or a thread
+    /// that has ended, sends it to [`FREE`].
+    home: Weak<Home>,
 }
+
+/// One thread's reset allocators, by kind (LIFO for hot reuse).
+#[derive(Default)]
+struct Home {
+    by_kind: Mutex<[Vec<Arc<Pooled>>; 3]>,
+}
+
+impl Home {
+    fn push(&self, kind: usize, pooled: Arc<Pooled>) {
+        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+        FREE_COUNT.fetch_add(1, Relaxed);
+    }
+
+    fn pop(&self, kind: usize) -> Option<Arc<Pooled>> {
+        let p = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+        if p.is_some() {
+            FREE_COUNT.fetch_sub(1, Relaxed);
+        }
+        p
+    }
+}
+
+impl Drop for Home {
+    /// Its thread ended (and no `free` is pushing to it): its reset
+    /// allocators go to the shared pool; those still leased find no home
+    /// and follow when freed.
+    fn drop(&mut self) {
+        let by_kind = self.by_kind.get_mut().unwrap_or_else(|e| e.into_inner());
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for (kind, kept) in by_kind.iter_mut().enumerate() {
+            FREE_COUNT.fetch_sub(kept.len(), Relaxed);
+            free[kind].append(kept);
+        }
+    }
+}
+
+/// Reset allocators held in every thread's [`Home`] pool.
+static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for Pooled {
     fn drop(&mut self) {
@@ -109,10 +153,12 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Allocators reset, with no list recorded from them, by kind.
+/// Allocators reset, with no list recorded from them, whose thread has
+/// ended, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// Resets an allocator no lease and no thread holds and keeps it for reuse,
+/// in its thread's [`Home`] pool if that thread lives, else in [`FREE`].
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
@@ -122,13 +168,19 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let home = lock(&pooled).home.upgrade();
+    match home {
+        Some(home) => home.push(kind, pooled),
+        None => FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled),
+    }
 }
 
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 3],
+    /// Its free pool, made on its first allocator.
+    home: Option<Arc<Home>>,
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -182,7 +234,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -204,7 +256,8 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let p = take(kind, true)?;
+                    let home = taken.home.get_or_insert_with(Arc::default).clone();
+                    let p = take(kind, Some(&home))?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
@@ -213,7 +266,7 @@ fn open_with<T>(
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false)?;
+            let p = take(kind, None)?;
             claim(&p, frame);
             Ok(p)
         })?;
@@ -237,10 +290,11 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     true
 }
 
-/// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
-/// or by one list alone.
-fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+/// A reset allocator of `kind`, kept (in the thread's `home` first, then
+/// the shared pool) or made, taken by a thread (`home`) or by one list
+/// alone.
+fn take(kind: usize, home: Option<&Arc<Home>>) -> windows::core::Result<Arc<Pooled>> {
+    let kept = home.and_then(|h| h.pop(kind)).or_else(|| FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop());
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -254,7 +308,10 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             Arc::new(Pooled { allocator, kind, recording: AtomicBool::new(false), state: Mutex::default() })
         }
     };
-    lock(&pooled).taken = taken;
+    let mut state = lock(&pooled);
+    state.taken = home.is_some();
+    state.home = home.map(Arc::downgrade).unwrap_or_default();
+    drop(state);
     Ok(pooled)
 }
 
@@ -316,7 +373,8 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>()
+        + FREE_COUNT.load(Relaxed);
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",

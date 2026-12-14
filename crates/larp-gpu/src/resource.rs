@@ -1937,11 +1937,7 @@ pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
 
 /// The bytes the host allocates for a texture described by `desc`.
 fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
-    let Some(host) = crate::host::host() else {
-        return 0;
-    };
-    // SAFETY: a plain query on a live device.
-    unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+    crate::hostmem::allocation_bytes(&desc).unwrap_or(0)
 }
 
 impl HostTexture {

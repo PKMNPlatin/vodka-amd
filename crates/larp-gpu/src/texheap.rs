@@ -78,7 +78,7 @@ const NARROW_SEARCH: u32 = 2;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
-fn info_cache() -> bool {
+pub(crate) fn info_cache() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     crate::perf_flags::env_bool(&ON, "LARP_TEXTURE_ALLOC_INFO_CACHE", "placed textures' allocation info asked once")
 }
