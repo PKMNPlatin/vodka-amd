@@ -2732,13 +2732,14 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
-// AMD's driver compiler can crash with more than eight jobs in flight
-// (larp #208). Keep explicit overrides and the lower memory caps.
+// Windows AMD's `amdxc64` driver compiler can crash with more than eight jobs
+// in flight (larp #208). On Wine/RADV (Mesa ACO), the compiler is thread-safe
+// and scales cleanly to all logical cores during startup shader compilation.
 fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, amd: bool) -> (usize, usize) {
     if let Some(n) = asked {
         return (n, n);
     }
-    let cap = if amd { 8 } else { usize::MAX };
+    let cap = if amd && !crate::host::on_wine() { 8 } else { usize::MAX };
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
 }
 
