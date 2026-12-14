@@ -254,14 +254,14 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     bool tileSkip = false;
     if (tileMaskEnable != 0u)
     {
-        Texture2D<float4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1664u), NULL_VIEW_SLOT)];
-        tileSkip = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
+        Texture2D<uint4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1664u), NULL_VIEW_SLOT)];
+        tileSkip = (tileMaskTex.Load(int3(pix >> 4u, 0)).x != 0u);
     }
 
     uint camBase;
     ByteAddressBuffer camBuf = open_raw_word(tab1_0.x, camBase);
     RWTexture2D<float4> outMatClass = ResourceDescriptorHeap[min(tab1_0.z, NULL_VIEW_SLOT)];
-    RWTexture2D<float4> outGiFlags  = ResourceDescriptorHeap[min(tab1_1.z, NULL_VIEW_SLOT)];
+    RWTexture2D<uint4>  outGiFlags  = ResourceDescriptorHeap[min(tab1_1.z, NULL_VIEW_SLOT)];
 
     const bool active = (depth != 0.0f) & !tileSkip;
     if (!active)
@@ -273,7 +273,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         RWTexture2D<float4> outClr128 = ResourceDescriptorHeap[min(tab1_1.x, NULL_VIEW_SLOT)];
         outClr224[clampedPix] = 0.0f;
         outClr128[clampedPix] = 0.0f;
-        outGiFlags[pix] = 0.0f;
+        outGiFlags[pix] = 0u;
     }
 
     if (!WaveActiveAnyTrue(active))
@@ -353,8 +353,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         float env1608 = asfloat(envBuf.Load(raw_off(envBase, 1608u)));
         maskCoord = uint2(min(maskDim.x - 1u, pix.x), min(maskDim.y - 1u, pix.y >> 4u));
 
-        Texture2D<float4> waterMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1952u), NULL_VIEW_SLOT)];
-        uint waterWord = asuint(waterMaskTex.Load(int3(maskCoord, 0)).x);
+        Texture2D<uint4> waterMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1952u), NULL_VIEW_SLOT)];
+        uint waterWord = waterMaskTex.Load(int3(maskCoord, 0)).x;
         waterMaskBit = (waterWord & (1u << (pix.y & 15u))) != 0u;
 
         bool envFlag = (env1608 < 0.999000013f)
@@ -406,13 +406,13 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         // Load remaining GBuffer channels.
         Texture2D<float4> gbNormTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 4672u), NULL_VIEW_SLOT)];
         Texture2D<float4> gbSpecTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 3008u), NULL_VIEW_SLOT)];
-        Texture2D<float4> gbMetaTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1728u), NULL_VIEW_SLOT)];
+        Texture2D<uint4>  gbMetaTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1728u), NULL_VIEW_SLOT)];
         Texture2D<float4> gbAuxTex  = ResourceDescriptorHeap[min(tab0_auxPair.y, NULL_VIEW_SLOT)];
         Texture2D<float4> gbExtTex  = ResourceDescriptorHeap[min(table_word_at(t0Base, 5056u), NULL_VIEW_SLOT)];
 
         float4 gbNorm = gbNormTex.Load(int3(pix, 0));
         float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
-        uint   gbMetaY = asuint(gbMetaTex.Load(int3(pix, 0)).y);
+        uint   gbMetaY = gbMetaTex.Load(int3(pix, 0)).y;
         float4 gbAux  = gbAuxTex.Load(int3(pix, 0));
         float4 gbExt  = gbExtTex.Load(int3(pix, 0));
 
@@ -497,8 +497,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         {
             // Eye / wet-decal / car-paint paths (matId 21, 22, 29).
             uint pixIdx = (uint)mad(cam68.x, (float)pix.y, (float)pix.x);
-            Buffer<float4> bitBuf = ResourceDescriptorHeap[min(table_word_at(t0Base, 416u), NULL_VIEW_SLOT)];
-            uint pixBit = asuint(bitBuf[min(pixIdx >> 5u, BUF_MAX_INDEX)].x) & (1u << (pixIdx & 31u));
+            Buffer<uint4> bitBuf = ResourceDescriptorHeap[min(table_word_at(t0Base, 416u), NULL_VIEW_SLOT)];
+            uint pixBit = bitBuf[min(pixIdx >> 5u, BUF_MAX_INDEX)].x & (1u << (pixIdx & 31u));
 
             uint blendFlag = 0u;
             float blendWetW = 0.0f;
@@ -858,8 +858,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
     if ((qHasAny != 0u) & (((pix.x | pix.y) & 1u) == 0u))
     {
-        RWTexture2D<float4> outHalfQuad = ResourceDescriptorHeap[min(tab1_0.y, NULL_VIEW_SLOT)];
-        outHalfQuad[pix >> 1u] = asfloat(qBits);
+        RWTexture2D<uint4> outHalfQuad = ResourceDescriptorHeap[min(tab1_0.y, NULL_VIEW_SLOT)];
+        outHalfQuad[pix >> 1u] = qBits.xxxx;
     }
 
     if (!active)
@@ -903,8 +903,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 }
                 else if (waterMaskBit)
                 {
-                    Texture2D<float4> waterMask2Tex = ResourceDescriptorHeap[min(table_word_at(t0Base, 4064u), NULL_VIEW_SLOT)];
-                    uint w2 = asuint(waterMask2Tex.Load(int3(maskCoord, 0)).x);
+                    Texture2D<uint4> waterMask2Tex = ResourceDescriptorHeap[min(table_word_at(t0Base, 4064u), NULL_VIEW_SLOT)];
+                    uint w2 = waterMask2Tex.Load(int3(maskCoord, 0)).x;
                     if ((w2 & (1u << (pix.y & 15u))) == 0u)
                     {
                         needEval = false;
@@ -1010,5 +1010,5 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             }
         }
     }
-    outGiFlags[pix] = asfloat(giFlags);
+    outGiFlags[pix] = giFlags.xxxx;
 }

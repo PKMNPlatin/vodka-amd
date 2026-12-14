@@ -323,6 +323,21 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::jobpool::install(&hash, image.base());
+    // Surgical native Rust recompilation of hot pure-CPU title functions
+    // (`LARP_RECOMP`, default on for pure-CPU subsystems; `LARP_RECOMP=0` disables).
+    // Runs after all VODKA hooks so any function already patched fails prologue
+    // verification and is left untouched.
+    // SAFETY: mapped title image of `size_of_image` bytes; no title thread runs yet.
+    let _recomp = unsafe {
+        larp_recomp::apply_asked(
+            image.base(),
+            image.info().size_of_image as usize,
+            0,
+            1,
+            larp_recomp::mem::Callbacks::default(),
+        )
+    };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -342,6 +357,7 @@ pub fn run(
     // A direct entry-point return bypasses the CRT exit hook. Drain before
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
+    larp_recomp::log_summary();
     println!("title exited with {code}");
     Ok(())
 }

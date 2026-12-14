@@ -335,7 +335,13 @@ struct Heap {
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     #[allow(dead_code)]
     shadow: Arc<Shadow>,
+    /// Persistent ReBAR `GPU_UPLOAD` CPU write pointer (`0` when using staging).
+    mapped: usize,
 }
+
+/// Persistent ReBAR `GPU_UPLOAD` CPU write pointer published before `RANGE` so
+/// `written_sharded` can copy directly into VRAM with zero staging or locks.
+static FED_MAPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Maximum announcement size buffered into cached RAM for coalescing before
 /// upload staging (`heapfeed` small-write coalescer).
@@ -1103,6 +1109,13 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if let Some(mapped) = self.heap.as_ref().and_then(|h| (h.mapped != 0).then_some(h.mapped as *mut u8)) {
+            // SAFETY: `mapped` is persistently mapped `D3D12_HEAP_TYPE_GPU_UPLOAD`
+            // VRAM covering `[start, end)`, and `from..to` is clamped inside it.
+            let dst = unsafe { mapped.add(from - start) };
+            take(from, dst, to - from);
+            return Ok(());
+        }
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
@@ -1694,6 +1707,18 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         count(REFUSED, 1);
         count(REFUSED + 1, (to - from - kept) as u64);
     }
+    let mapped = FED_MAPPED.load(Ordering::Acquire);
+    if mapped != 0 {
+        for &(a, b) in pieces {
+            // SAFETY: `mapped` is persistently mapped `D3D12_HEAP_TYPE_GPU_UPLOAD`
+            // VRAM covering `[start, stop)`, and `[a, b)` is clamped inside it.
+            let dst = unsafe { (mapped as *mut u8).add(a - start) };
+            take(a, dst, b - a);
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (b - a) as u64);
+        }
+        return true;
+    }
     let (index, shard) = my_shard(shards);
     let writing = &SHARD_WRITING[index].0;
     let coalesce = coalesce_on();
@@ -2068,23 +2093,30 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        let filled = match first_fill(version, feed.before_fill, direct::post_cut(), || {
-            feed.queue(start, start, end, &mut made)
-        }) {
-            Ok(filled) => filled,
-            Err(want) => {
-                #[cfg(feature = "diagnostics")]
-                {
-                    feed.model = None;
+        let mapped = shadow.fed_mapped;
+        let filled = if mapped != 0 {
+            // Direct initial fill into persistently mapped ReBAR GPU_UPLOAD VRAM.
+            take(start, mapped as *mut u8, end - start);
+            true
+        } else {
+            match first_fill(version, feed.before_fill, direct::post_cut(), || {
+                feed.queue(start, start, end, &mut made)
+            }) {
+                Ok(filled) => filled,
+                Err(want) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        feed.model = None;
+                    }
+                    drop(feed);
+                    drop(made.take());
+                    let Some(m) = want.make() else {
+                        no_upload_memory();
+                        return false;
+                    };
+                    made = Some(m);
+                    continue;
                 }
-                drop(feed);
-                drop(made.take());
-                let Some(m) = want.make() else {
-                    no_upload_memory();
-                    return false;
-                };
-                made = Some(m);
-                continue;
             }
         };
         #[cfg(feature = "diagnostics")]
@@ -2094,11 +2126,11 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped });
         // A staged fill starts with every stripe pending. A mapped fill
         // has no copy in flight (submission 0) and a real first-use mark.
-        if let Some(mapped) = shadow.fed_mapping() {
-            feed.direct = mapped as usize;
+        if let Some(direct_mapped) = shadow.fed_mapping() {
+            feed.direct = direct_mapped as usize;
             direct::start(end - start);
             if filled {
                 direct::sent(std::iter::once((0, len)), 0);
@@ -2111,14 +2143,21 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
         }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        FED_MAPPED.store(mapped, Ordering::Release);
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements; nothing compared, nothing fetched back, no guards"
-        );
+        if mapped != 0 {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: direct ReBAR GPU_UPLOAD VRAM (LARP_REBAR_FED_HEAP=1); zero staging copies, zero copy-queue sync"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }

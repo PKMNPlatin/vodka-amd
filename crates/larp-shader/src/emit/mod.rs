@@ -134,7 +134,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
-pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use lower::{host_is_rdna2, set_host_rdna, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -151,6 +151,49 @@ pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+
+/// Bit flags for [`rdna_float`] (`LARP_RDNA_FLOAT`, ported from `MiniXS` / `wizard369op/wizardslop`).
+pub mod rdna {
+    /// `v_max_f32` / `v_min_f32`: host FMax/FMin without signed-zero normalization.
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32`: plain product when finite/non-zero, or single compare when one factor can be 0/NaN/Inf.
+    pub const LEGACY: u32 = 2;
+    /// `v_med3_f32` between two ordered constants: minimum of maximum.
+    pub const MED3: u32 = 4;
+    /// `v_fract_f32`: host Frc as-is.
+    pub const FRACT: u32 = 8;
+    /// All RDNA float forms enabled.
+    pub const ALL: u32 = 15;
+}
+
+/// On an AMD RDNA host ([`set_host_rdna`]): which console float instructions are emitted as
+/// single RDNA-native host operations (`LARP_RDNA_FLOAT`, bitmask of [`rdna`]; all on by
+/// default on RDNA hosts, `0` on non-RDNA hosts).
+pub fn rdna_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let Some(raw) = std::env::var("LARP_RDNA_FLOAT").ok() else {
+            return rdna::ALL;
+        };
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("off") || s == "0" {
+            return 0;
+        }
+        if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("on") {
+            return rdna::ALL;
+        }
+        let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => s.parse::<u32>().ok(),
+        };
+        parsed.map_or(rdna::ALL, |v| v & rdna::ALL)
+    })
+}
+
+/// The bits of [`rdna_float`] active on this host (`0` on non-RDNA hosts): for the shader cache key.
+pub fn host_rdna_float() -> u32 {
+    lower::host_rdna()
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -173,6 +216,45 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+pub(super) fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+fn amd_windows_switch(asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd() && !on_wine(),
+    }
+}
+
+/// `LARP_LOOP_EXIT`: a loop stopped by the iteration limit leaves through its own exit.
+pub fn loop_exit() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    amd_windows_switch(ASKED.get_or_init(|| std::env::var("LARP_LOOP_EXIT").ok()).as_deref())
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks left out ([`bitcode::Module::skip_empty_edges`]).
+pub fn join_edges() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    amd_windows_switch(ASKED.get_or_init(|| std::env::var("LARP_JOIN_EDGES").ok()).as_deref())
 }
 
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
@@ -650,14 +732,16 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     }
 }
 
-/// Whether killed pixels leave at the kill rather than go on with their quad: on AMD hosts,
-/// where the other form lost the device seconds into the world (larp #353, #430; why AMD's
-/// driver faults on it is not known). `LARP_NO_LIVE_QUADS`: `1` on, `0` off.
+/// Whether killed pixels leave at the kill rather than go on with their quad: on Windows AMD
+/// hosts, where the other form lost the device seconds into the world (larp #353, #430; why
+/// AMD's Windows driver faults on it is not known). Under Wine (RADV) leaving at the kill
+/// produces rainbow glass/reflections, so the default takes Windows AMD only.
+/// `LARP_NO_LIVE_QUADS`: `1` on, `0` off.
 pub fn no_live_quads() -> bool {
     match std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => lower::host_is_amd(),
+        _ => lower::host_is_amd() && !on_wine(),
     }
 }
 

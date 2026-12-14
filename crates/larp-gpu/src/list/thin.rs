@@ -58,14 +58,41 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads (384:
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
+/// Larger chunk threshold when `LARP_COALESCE_THIN_LISTS` is active so small
+/// single-chunk lists stay whole until `close()` for submit-time coalescing.
+const COALESCE_CHUNK: usize = 4096;
 
 fn chunk() -> usize {
-    CHUNK
+    if coalesce_group_size() >= 2 { COALESCE_CHUNK } else { CHUNK }
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
 /// more share the last.
 const MOST_THREADS: usize = 32;
+
+/// `LARP_COALESCE_THIN_LISTS`: coalesce up to `N` consecutive title command
+/// lists of the same kind within a single submission onto one shared host
+/// `ID3D12GraphicsCommandList` (opt-in; `1` = 10 lists/host-list, or `2..=32`).
+/// Reduces RADV per-command-buffer overhead while keeping parallel translation
+/// across groups.
+fn coalesce_group_size() -> usize {
+    static GROUP: OnceLock<usize> = OnceLock::new();
+    *GROUP.get_or_init(|| {
+        let val = std::env::var("LARP_COALESCE_THIN_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
+        let n = match val.as_deref() {
+            None | Some("" | "0" | "off" | "false" | "no") => 0,
+            Some("1" | "on" | "true" | "yes") => 10,
+            Some(s) => s.parse::<usize>().ok().filter(|&n| n >= 2).map_or(0, |n| n.min(32)),
+        };
+        if n >= 2 {
+            tracing::info!(
+                group = n,
+                "deferred lists: coalescing up to {n} title lists per host command list (LARP_COALESCE_THIN_LISTS)"
+            );
+        }
+        n
+    })
+}
 
 /// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
 /// host device).
@@ -293,6 +320,10 @@ impl Front {
     }
 
     fn hand_over(&mut self) {
+        self.hand_over_inner(false);
+    }
+
+    fn hand_over_inner(&mut self, closing: bool) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
@@ -300,22 +331,28 @@ impl Front {
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         let refs = std::mem::take(&mut self.refs);
+        // Hold back small single-chunk lists at `close()` for submit-time
+        // coalescing when `LARP_COALESCE_THIN_LISTS` is active.
+        let defer_small = closing && coalesce_group_size() >= 2;
         let schedule = {
             let mut inner = held(&recording.inner);
+            let is_small = inner.chunks.is_empty() && inner.back == 0 && !inner.scheduled;
             inner.chunks.push(words);
             inner.advance(&recording.handed);
             if !refs.is_empty() {
                 inner.refs.extend(refs);
             }
-            let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
-            if newly_scheduled && let Some(t) = inner.trace_mut() {
-                t.queued = Some(std::time::Instant::now());
+            if defer_small && is_small {
+                false
+            } else {
+                let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
+                if newly_scheduled && let Some(t) = inner.trace_mut() {
+                    t.queued = Some(std::time::Instant::now());
+                }
+                newly_scheduled
             }
-            newly_scheduled
         };
         if !schedule {
-            // A thread (of ours, or the title's) is on it and takes this
-            // chunk too, in order.
             return;
         }
         // Not deferring: translated here, at once, as without the deferral
@@ -335,7 +372,7 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        self.hand_over();
+        self.hand_over_inner(true);
     }
 }
 
@@ -567,6 +604,9 @@ struct Inner {
     progress_waiters: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// Additional closed recordings coalesced onto this recording's single host
+    /// command list (`LARP_COALESCE_THIN_LISTS`).
+    coalesced_tail: Vec<Arc<Recording>>,
 }
 
 impl Inner {
@@ -724,9 +764,74 @@ impl Recording {
             .unwrap_or_else(|_| crate::host::fail(format_args!("a thread that translates lists panicked")))
     }
 
+    /// Translates `self` plus its `coalesced_tail` recordings onto ONE shared
+    /// host `ID3D12GraphicsCommandList` (`LARP_COALESCE_THIN_LISTS`).
+    fn run_coalesced(self: &Arc<Self>, tail: Vec<Arc<Recording>>) {
+        let back = back_list(self.kind);
+        {
+            let mut inner = held(&self.inner);
+            inner.back = back as usize;
+            self.back_ptr.store(back as usize, Release);
+        }
+        let mut all_kept: Vec<Vec<u64>> = Vec::new();
+        let mut all_refs: Vec<usize> = Vec::new();
+        let last_idx = tail.len();
+        for (idx, rec) in std::iter::once(self.clone()).chain(tail.into_iter()).enumerate() {
+            let coalesce_reset = idx > 0;
+            let suppress_close = idx < last_idx;
+            let (chunks, refs) = {
+                let mut inner = held(&rec.inner);
+                let chunks = std::mem::take(&mut inner.chunks);
+                let refs = std::mem::take(&mut inner.refs);
+                inner.finished = chunks.len();
+                inner.closed = true;
+                inner.scheduled = false;
+                (chunks, refs)
+            };
+            for chunk in chunks {
+                let _ = translate_with_mode(back, &chunk, &rec.abandoned, coalesce_reset, suppress_close);
+                all_kept.push(chunk);
+            }
+            all_refs.extend(refs);
+            rec.translated.store(rec.handed.load(Acquire), Release);
+            if idx > 0 {
+                rec.done.store(true, Release);
+                if rec.waiters.load(Acquire) != 0 {
+                    rec.moved.notify_all();
+                }
+            }
+        }
+        let wake = {
+            let mut inner = held(&self.inner);
+            inner.closed = true;
+            inner.scheduled = false;
+            self.done.store(true, Release);
+            inner.needs_wake(true, &self.waiters)
+        };
+        if wake {
+            self.moved.notify_all();
+        }
+        give_back(all_kept);
+        if !all_refs.is_empty() {
+            release_refs(all_refs);
+        }
+    }
+
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with taking the next chunk under a single `self.inner` lock.
     fn run(self: &Arc<Self>, worker: bool) -> Option<Arc<Self>> {
+        let coalesced_tail = {
+            let mut inner = held(&self.inner);
+            if inner.coalesced_tail.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut inner.coalesced_tail)
+            }
+        };
+        if !coalesced_tail.is_empty() {
+            self.run_coalesced(coalesced_tail);
+            return None;
+        }
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut tracing = false;
@@ -992,6 +1097,20 @@ pub(crate) fn for_external(this: This) -> This {
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
     };
+    if coalesce_group_size() >= 2 && recording.back_ptr.load(Acquire) == 0 {
+        let need_run = {
+            let mut inner = held(&recording.inner);
+            if !inner.scheduled && !inner.chunks.is_empty() {
+                inner.scheduled = true;
+                true
+            } else {
+                false
+            }
+        };
+        if need_run {
+            recording.clone().run_guarded();
+        }
+    }
     recording.wait(false);
     recording.back()
 }
@@ -1067,30 +1186,83 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
+    let group_max = coalesce_group_size();
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut active_group: Option<(Arc<Recording>, Vec<Arc<Recording>>)> = None;
+    let flush_group = |active_group: &mut Option<(Arc<Recording>, Vec<Arc<Recording>>)>,
+                       out: &mut Vec<This>,
+                       slots: &mut Vec<Option<Arc<Recording>>>,
+                       pending: &mut Vec<Arc<Recording>>| {
+        let Some((head, tail)) = active_group.take() else { return };
+        {
+            let mut inner = held(&head.inner);
+            inner.coalesced_tail = tail;
+            inner.scheduled = true;
+        }
+        head.required.store(true, Release);
+        held(&READY).push_back(head.clone());
+        pending.push(head.clone());
+        out.push(std::ptr::null());
+        slots.push(Some(head));
+    };
     for &l in lists {
         if !is_front(l) {
+            flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
             out.push(l);
             slots.push(None);
             continue;
         }
         let front = front(l);
+        let was_submitted = front.submitted;
         // Workers may take work while this loop closes the rest of the batch.
-        if early_priority() && let Some(r) = &front.recording && !r.done() {
+        if group_max < 2 && early_priority() && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
             r.required.store(true, Release);
         }
         front.close();
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
-                pending.push(recording.clone());
+            let can_coalesce = group_max >= 2
+                && !was_submitted
+                && !recording.done()
+                && recording.back_ptr.load(Acquire) == 0
+                && !held(&recording.inner).scheduled;
+            if can_coalesce {
+                let fits = active_group
+                    .as_ref()
+                    .is_some_and(|(head, tail)| head.kind == recording.kind && 1 + tail.len() < group_max);
+                if fits {
+                    if let Some((_, tail)) = active_group.as_mut() {
+                        tail.push(recording);
+                    }
+                } else {
+                    flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
+                    active_group = Some((recording, Vec::with_capacity(group_max - 1)));
+                }
+            } else {
+                flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
+                if !recording.done() {
+                    if group_max >= 2 {
+                        let need_sched = {
+                            let mut inner = held(&recording.inner);
+                            !std::mem::replace(&mut inner.scheduled, true)
+                        };
+                        if need_sched {
+                            held(&READY).push_back(recording.clone());
+                        }
+                    }
+                    pending.push(recording.clone());
+                }
+                out.push(std::ptr::null());
+                slots.push(Some(recording));
             }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
         }
+    }
+    flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
+    if group_max >= 2 && !pending.is_empty() {
+        WORK.notify_all();
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
@@ -1800,6 +1972,16 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    translate_with_mode(list, stream, abandoned, false, false)
+}
+
+fn translate_with_mode(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+    coalesce_reset: bool,
+    suppress_close: bool,
+) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
     for (op, w) in commands(stream) {
@@ -1827,12 +2009,18 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+                if coalesce_reset {
+                    super::reset_for_coalesce(list, w[0] as This);
+                } else {
+                    // (Only whether there is an allocator is looked at.)
+                    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                    super::reset(list, allocator, w[0] as This);
+                }
             }
             CLOSE => {
-                super::close(list);
+                if !suppress_close {
+                    super::close(list);
+                }
                 closed = true;
             }
             BARRIER => {

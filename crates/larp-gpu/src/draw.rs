@@ -455,10 +455,11 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
-    /// The host list ([`HostList::id`]) and the view heap's table (its GPU
-    /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
-    /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// The host list ([`HostList::id`]), bound title heaps, and the view heap's
+    /// table GPU address that [`State::heap_buffers`] and [`State::view_shifts`]
+    /// last resolved: a repeat bind on the same list and heaps returns without
+    /// looking up the descriptor heap or taking the list lock.
+    heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -3407,6 +3408,56 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Resets D3D12 command-list state between two coalesced title lists
+    /// (`LARP_COALESCE_THIN_LISTS`) sharing one open host `ID3D12GraphicsCommandList`.
+    /// Preserves submission-lifetime resources (`dynamic` slots, `held`, `live`,
+    /// `upload_blocks`, `list_views`, `input_copies`, `scratch`, `memo`, `part`)
+    /// while clearing all per-list pipeline/root/RT/viewport/scissor/heap state
+    /// so the next title list sees a fresh D3D12 command list.
+    pub(crate) fn reset_for_coalesce(&mut self, pipeline: This) {
+        use crate::host::Reuse;
+        self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        self.graphics.reuse();
+        self.compute.reuse();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.reuse();
+        self.depth = 0;
+        self.targets_key = 0;
+        self.depth_state = 0;
+        self.targets_noted = None;
+        self.topology = 0;
+        self.topology_set = false;
+        self.host_topology = None;
+        self.pending_replay = true;
+        self.dirty_targets = false;
+        self.target_handles.reuse();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.target_views.reuse();
+        self.depth_view = None;
+        self.viewports.reuse();
+        self.scissors.reuse();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.quad_mask = None;
+        self.quad_classed = None;
+        self.quad_bits = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.quad_unused = false;
+        }
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.heap_tables = [(0, [0; 2], 0); 2];
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        self.input_vertex = None;
+        self.input_index = None;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -3529,7 +3580,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -5081,6 +5132,14 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if crate::perf_flags::fast_heap_tables()
+            && self.heap_tables[1].0 == id
+            && self.heap_tables[1].1 == self.heaps
+            && self.heap_tables[1].2 != 0
+        {
+            return Some(self.heap_tables[1].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -5089,7 +5148,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
         }
@@ -5116,6 +5175,14 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let id = list.id();
+        if crate::perf_flags::fast_heap_tables()
+            && self.heap_tables[0].0 == id
+            && self.heap_tables[0].1 == self.heaps
+            && self.heap_tables[0].2 != 0
+        {
+            return Some(self.heap_tables[0].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -5124,7 +5191,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
@@ -5587,6 +5654,9 @@ impl State {
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
+            return;
+        }
+        if p.stages.first().is_some_and(|s| crate::rt::should_skip_dispatch(&s.shader.hash)) {
             return;
         }
         if !self.bind(list, p, true) {
@@ -8795,6 +8865,11 @@ impl State {
                 return false;
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
+        }
+        if exec_kind == DISPATCH
+            && p.stages.first().is_some_and(|s| crate::rt::should_skip_dispatch(&s.shader.hash))
+        {
+            return true;
         }
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(

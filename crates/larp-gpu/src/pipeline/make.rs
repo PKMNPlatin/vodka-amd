@@ -2684,7 +2684,7 @@ impl GlassPolicy {
             return false;
         }
         let device = self.device.load(Ordering::Relaxed);
-        let safe = glass_safe_device(device);
+        let safe = glass_safe_device(device) || crate::host::on_wine();
         // Report what this process actually received on the first glass decision (#1142).
         let asked = self.asked.get_or_init(|| {
             let (asked, setting) = glass_override(read());

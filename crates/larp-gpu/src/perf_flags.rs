@@ -23,6 +23,14 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Early `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and
+/// `draw::State::view_shifts` (`LARP_FAST_HEAP_TABLES`, default on).
+#[inline]
+pub(crate) fn fast_heap_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
+}
+
 /// Texture events' upload arenas (`crate::texevents`): one thread makes the
 /// next arena while the others wait for it, arenas made and not needed are
 /// kept as spares, and the next is made in the background while the current

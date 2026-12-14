@@ -178,6 +178,16 @@ fn parse_panel_scale_env(text: &str) -> Option<f64> {
     parse_scale_env(text, 0.75, 2.0)
 }
 
+fn parse_panel_opacity_env(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if let Ok(percent) = text.parse::<f64>()
+        && (20.0..=100.0).contains(&percent)
+    {
+        return Some(percent / 100.0);
+    }
+    parse_scale_env(text, 0.20, 1.00)
+}
+
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     let t = text.trim();
     let v = if let Some(pct) = t.strip_suffix('%') {
@@ -237,6 +247,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // auto, or the major version: 4, 3 or 3.1, with or without `fsr`.
+        Target::FsrVersion => match text.trim().to_ascii_lowercase().replace(' ', "").as_str() {
+            "auto" | "0" => Some(0.0),
+            "4" | "fsr4" => Some(4.0),
+            "3" | "3.1" | "fsr3" | "fsr3.1" => Some(3.0),
+            _ => None,
+        },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
@@ -265,6 +282,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
+        Target::PanelCorner => match text.trim().to_ascii_lowercase().as_str() {
+            "top left" | "top-left" | "top_left" | "topleft" | "tl" | "0" => Some(0.0),
+            "top right" | "top-right" | "top_right" | "topright" | "tr" | "1" => Some(1.0),
+            "bottom left" | "bottom-left" | "bottom_left" | "bottomleft" | "bl" | "2" => Some(2.0),
+            "bottom right" | "bottom-right" | "bottom_right" | "bottomright" | "br" | "3" => Some(3.0),
+            _ => None,
+        },
+        Target::PanelOpacity => parse_panel_opacity_env(&text),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -297,6 +322,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FsrVersion => larp_gpu::ffx::ask_version(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
@@ -318,6 +344,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+        Target::PanelCorner => larp_gpu::overlay::ask_panel_corner(value.unwrap_or(0.0).round() as u32),
+        Target::PanelOpacity => larp_gpu::overlay::ask_panel_opacity((value.unwrap_or(0.80) * 100.0).round() as u32),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -333,6 +361,7 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::FsrVersion => larp_gpu::ffx::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr => larp_gpu::hdr::status(),
@@ -343,6 +372,8 @@ fn ours_status(target: Target) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::PanelCorner
+        | Target::PanelOpacity
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -745,6 +776,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrVersion
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -754,7 +786,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => None,
+            | Target::PanelScale
+            | Target::PanelCorner
+            | Target::PanelOpacity => None,
         }
     }
 }
@@ -783,6 +817,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrVersion
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -792,7 +827,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => {}
+            | Target::PanelScale
+            | Target::PanelCorner
+            | Target::PanelOpacity => {}
         }
     }
 }
@@ -876,13 +913,26 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let alpha_trans_low = matches!(
+        std::env::var("LARP_ALPHA_TRANS_LOW").as_deref(),
+        Ok("1" | "on" | "true" | "yes")
+    );
+    let vol_raymarch_low = matches!(
+        std::env::var("LARP_VOL_RAYMARCH_LOW").as_deref(),
+        Ok("1" | "on" | "true" | "yes")
+    );
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        let eff_written = if alpha_trans_low && o.def.key == "alpha_transmission" {
+            Some(0.0)
+        } else {
+            o.written()
+        };
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match eff_written {
             None => {
                 if first
                     || o.title.is_none()
@@ -905,6 +955,9 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(was)
                     ));
                 }
+                if o.def.key == "frame_rate" && first && v > 60.0 {
+                    larp_gpu::frame::apply_live_fps(Some(v.round() as u32));
+                }
                 if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
                     println!(
                         "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
@@ -918,6 +971,25 @@ pub unsafe fn applying(block: *mut u8) {
         unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
         if first {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
+        }
+    }
+    if vol_raymarch_low {
+        // SAFETY: `block` is `BLOCK_SIZE` (`0x6F8`) bytes valid and writable.
+        let v_5e4_orig = unsafe { block.add(0x5E4).cast::<u32>().read_unaligned() };
+        if (1..=3).contains(&v_5e4_orig) {
+            // Opt-in `LARP_VOL_RAYMARCH_LOW=1` (default OFF): lower unexposed `+0x5E4`
+            // volumetric raymarch tier to 0 (2x coarser raymarch step while keeping all
+            // volumetric fog/cloud enable flags intact).
+            // SAFETY: as above.
+            unsafe { block.add(0x5E4).cast::<u32>().write_unaligned(0u32) };
+            if first {
+                ours.push(format!("vol_raymarch_5e4 0 (the title's {v_5e4_orig})"));
+                tracing::info!(
+                    was = v_5e4_orig,
+                    now = 0u32,
+                    "settings: vol_raymarch_5e4 lowered to 0 (LARP_VOL_RAYMARCH_LOW=1)"
+                );
+            }
         }
     }
     // SAFETY: the caller's block, writable.

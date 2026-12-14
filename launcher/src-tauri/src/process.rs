@@ -218,15 +218,49 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
         .to_owned())
 }
 
-fn resolve_runtime_dir(
-    root: &Path,
-    game_dir: &Path,
-    subdir: &str,
-    marker: &str,
-) -> Option<PathBuf> {
-    [root.join(subdir), game_dir.join("bin").join(subdir)]
-        .into_iter()
-        .find(|dir| dir.join(marker).is_file())
+fn env_runtime_dir(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        PathBuf::from(format!(r"Z:\{}", rest.replace('/', "\\")))
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
+    let mut candidates = vec![root.join(subdir), game_dir.join("bin").join(subdir)];
+    let (env_var, linux_env_var) = match subdir {
+        "dlss" => (Some("LARP_DLSS_PATH"), Some("LARP_LINUX_DLSS_DIR")),
+        "fsr" => (Some("LARP_FSR_PATH"), Some("LARP_LINUX_FSR_DIR")),
+        "xess" => (Some("LARP_XESS_PATH"), Some("LARP_LINUX_XESS_DIR")),
+        "streamline" => (Some("LARP_STREAMLINE_DIR"), None),
+        _ => (None, None),
+    };
+    for key in [env_var, linux_env_var].into_iter().flatten() {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            candidates.push(env_runtime_dir(&val));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        candidates.push(env_runtime_dir(&format!("{}/larp/{subdir}", xdg.trim().trim_end_matches(['\\', '/']))));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        candidates.push(env_runtime_dir(&format!("{}/.local/share/larp/{subdir}", home.trim().trim_end_matches(['\\', '/']))));
+    }
+    for ancestor in root.ancestors() {
+        if ancestor.file_name().is_some_and(|n| n.eq_ignore_ascii_case("share"))
+            && ancestor.parent().and_then(|p| p.file_name()).is_some_and(|n| n.eq_ignore_ascii_case(".local"))
+        {
+            candidates.push(ancestor.join("larp").join(subdir));
+        }
+    }
+    candidates.into_iter().find(|dir| dir.join(marker).is_file())
 }
 
 fn resolve_mfg_unlocker(
@@ -357,7 +391,6 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MODS_DIR",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
-    "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -1375,11 +1408,10 @@ impl Runner {
                 first.arg("nvprofile");
             }
         };
-        let report = self.execute(
-            first,
-            output,
-            kind == Kind::Play && config.launch.auto_minimize,
-        )?;
+        if kind == Kind::Play && config.launch.close_on_launch {
+            return self.execute_detached(first, output);
+        }
+        let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize)?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
             && !self.active.lock().unwrap().cancelled
@@ -1416,12 +1448,39 @@ impl Runner {
         Ok(report)
     }
 
-    fn execute(
-        &self,
-        mut command: Command,
-        output: &mut Output,
-        minimize_window: bool,
-    ) -> Result<RunReport> {
+    fn execute_detached(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
+        let active = self.active.lock().unwrap();
+        ensure!(!active.cancelled, "Operation canceled");
+        drop(active);
+
+        let stdout_io = output
+            .log
+            .try_clone()
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+        let stderr_io = output
+            .log
+            .try_clone()
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+        command.stdin(Stdio::null()).stdout(stdout_io).stderr(stderr_io);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        }
+
+        let _child = command.spawn().context("Starting vodka.exe")?;
+        output.note("Closing launcher after starting vodka.exe (Close on launch enabled)");
+        let _ = output.log.flush();
+        output.app.exit(0);
+        // Keep this worker parked while Tauri exits so it does not emit a spurious post-run notice.
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    fn execute(&self, mut command: Command, output: &mut Output, minimize_window: bool) -> Result<RunReport> {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let started = SystemTime::now()

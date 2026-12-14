@@ -244,6 +244,11 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
         // RDNA 2 needs per-lane descriptor indices in one additional program,
         // even if a kill-policy override makes both generations look identical.
         hash.update(&[larp_shader::emit::host_is_rdna2() as u8]);
+        let rdna_float = larp_shader::emit::host_rdna_float();
+        if rdna_float != 0 {
+            hash.update(b"rdna_float=");
+            hash.update(&rdna_float.to_le_bytes());
+        }
         if let Some(value) = larp_shader::emit::kills_go_on_key() {
             hash.update(b"LARP_KILLS_GO_ON=");
             hash.update(value.as_bytes());
@@ -293,6 +298,27 @@ fn build() -> &'static [u8; 32] {
             if let Some(value) = std::env::var_os(name) {
                 hash.update(value.as_encoded_bytes());
             }
+            hash.update(&[0]);
+        }
+        // host-dependent defaults: nothing when off, so other hosts keep their keys
+        if larp_shader::emit::coherent_views_enabled() {
+            hash.update(b"coherent views\0");
+        }
+        if larp_shader::emit::heap_first_lane_enabled() {
+            hash.update(b"heap first lane\0");
+        }
+        if larp_shader::emit::loop_exit() {
+            hash.update(b"loop exit\0");
+        }
+        if larp_shader::emit::join_edges() {
+            hash.update(b"join edges\0");
+        }
+        if larp_shader::emit::no_live_quads() {
+            hash.update(b"no live quads\0");
+        }
+        if let Some(value) = larp_shader::emit::kills_go_on_key() {
+            hash.update(b"LARP_KILLS_GO_ON=");
+            hash.update(value.as_bytes());
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.

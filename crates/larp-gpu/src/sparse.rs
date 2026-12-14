@@ -77,6 +77,18 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Faster unmap window when VRAM is near or past its target (`cardmem`):
+/// a quarter of a second still spares chunks reused a frame later while
+/// returning freed Geometry/RT chunks promptly before VRAM spills to GTT.
+const IDLE_TIGHT_US: u64 = 250_000;
+/// Margin below `cardmem::Figures::target()` within which idle chunks unmap at [`IDLE_TIGHT_US`].
+const TIGHT_MARGIN: u64 = 128 << 20;
+
+fn current_idle_us() -> u64 {
+    let tight = crate::cardmem::figures()
+        .is_some_and(|f| f.used.saturating_add(TIGHT_MARGIN) > f.target());
+    if tight { IDLE_TIGHT_US } else { IDLE_US }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -261,13 +273,48 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Dedicated VRAM threshold for committing streamed geometry buffers whole:
+/// 14 GiB.
+///
+/// Using 14 GiB instead of an exact `16 << 30` includes 16 GB GPUs whose
+/// driver/OS reserves a few dozen MiB (for example, cards reporting ~16,064 to
+/// 16,338 MiB instead of 16,384 MiB), while keeping 8–12 GB GPUs on sparse
+/// tile-mapped buffers.
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+
+/// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
+/// commit streamed geometry buffers whole instead of tile-mapping them.
+#[inline]
+fn geometry_whole_fits(dedicated_vram: u64) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
-    /// whole.
+    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM, or
+    /// where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        // Streamed geometry on a card with >= 14 GiB dedicated VRAM: commit
+        // whole in VRAM instead of tile-mapping. Each `UpdateTileMappings` on
+        // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
+        // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
+        // whole when `None` is returned (zero system RAM commit).
+        if class == Class::Geometry {
+            let vram = host.adapter_memory();
+            if geometry_whole_fits(vram) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
+                         (dedicated VRAM >= 14 GiB)"
+                    );
+                });
+                return None;
+            }
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -426,7 +473,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_TIGHT_US), Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -493,8 +540,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let idle_limit = current_idle_us();
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_limit > now {
                 break;
             }
             idle.pop_front();
@@ -528,7 +576,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_TIGHT_US)),
             Ordering::Release,
         );
     }

@@ -52,6 +52,9 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The FSR version upscaling and frame generation are made at
+    /// (`larp_gpu::ffx`): 0 AMD's runtime's pick, 3 FSR 3.1, 4 FSR 4.
+    FsrVersion,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -80,6 +83,10 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// F9 performance overlay screen corner (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right).
+    PanelCorner,
+    /// F9 performance overlay opacity (20%..=100%, default 80%).
+    PanelOpacity,
 }
 
 impl Target {
@@ -98,6 +105,7 @@ impl Target {
             Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FsrVersion => Some("auto"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
@@ -105,6 +113,8 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::PanelCorner => Some("top left"),
+            Target::PanelOpacity => Some("80%"),
         }
     }
 
@@ -122,6 +132,7 @@ impl Target {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrVersion
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -130,7 +141,9 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::PanelCorner
+            | Target::PanelOpacity => false,
         }
     }
 }
@@ -337,6 +350,19 @@ const PANEL_SCALES: &[Choice] = &[
     c("150%", 1.50),
     c("200%", 2.0),
 ];
+const PANEL_CORNERS: &[Choice] = &[
+    c("top left", 0.0),
+    c("top right", 1.0),
+    c("bottom left", 2.0),
+    c("bottom right", 3.0),
+];
+const PANEL_OPACITIES: &[Choice] = &[
+    c("20%", 0.20),
+    c("40%", 0.40),
+    c("60%", 0.60),
+    c("80%", 0.80),
+    c("100%", 1.00),
+];
 
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
@@ -436,7 +462,17 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("20", 20.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("240", 240.0),
+            c("280", 280.0),
+            c("unlimited", 300.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -530,10 +566,20 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FRAME_GENERATOR"),
     },
     Setting {
+        key: "fsr_version",
+        page: Page::Picture,
+        label: "FSR version",
+        about: "The FSR version AMD's runtime makes for upscaling and frame generation: auto (the newest the card has), FSR 4 (machine learning; upscaling on Radeon RX 6000 and later and Ryzen AI processors, frame generation on RX 9000) or FSR 3.1 (lighter on the card). A version the card lacks falls back to auto.",
+        target: Target::FsrVersion,
+        choices: &[c("auto", 0.0), c("fsr 4", 4.0), c("fsr 3.1", 3.0)],
+        when: When::Start("AMD's runtime takes the version when FSR's contexts are made"),
+        env: Some("LARP_FSR_VERSION"),
+    },
+    Setting {
         key: "reflex",
         page: Page::Picture,
-        label: "NVIDIA Reflex",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
+        label: "Reflex / Anti-Lag 2",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. NVIDIA Reflex on NVIDIA cards, AMD Anti-Lag 2 on Radeon cards. Boost also holds the card at its highest clock (NVIDIA only).",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
@@ -771,6 +817,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: PANEL_SCALES,
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
+    },
+    Setting {
+        key: "panel_corner",
+        page: Page::Picture,
+        label: "Performance overlay position",
+        about: "Corner of the screen where the F9 performance overlay is shown.",
+        target: Target::PanelCorner,
+        choices: PANEL_CORNERS,
+        when: When::Now,
+        env: Some("LARP_PANEL_CORNER"),
+    },
+    Setting {
+        key: "panel_opacity",
+        page: Page::Picture,
+        label: "Performance overlay opacity",
+        about: "Opacity of the F9 performance overlay (default 80%).",
+        target: Target::PanelOpacity,
+        choices: PANEL_OPACITIES,
+        when: When::Now,
+        env: Some("LARP_PANEL_OPACITY"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

@@ -106,6 +106,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Resource placement and which thread records the same command lists.
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS",
+    "LARP_BARRIER_NO_COPY_SYNC",
+    "LARP_SCOPED_COPY_BARRIER",
+    "LARP_COALESCE_THIN_LISTS",
+    "LARP_FAST_HEAP_TABLES",
+    "LARP_JOBPOOL_SCALE",
+    "LARP_JOBPOOL_LOG",
+    "LARP_DSTORAGE_MERGE",
+    "LARP_DSTORAGE_HIT_DIRECT",
+    "LARP_VOL_RAYMARCH_LOW",
+    "LARP_ALPHA_TRANS_LOW",
+    "LARP_RT_STATIC_COMPACT",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
@@ -145,6 +156,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_OPACITY",
     "LARP_OVERLAY_THEME",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
@@ -702,6 +715,25 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
+    if larp_shader::emit::coherent_views_enabled() {
+        hash.update(b"coherent views\0");
+    }
+    if larp_shader::emit::heap_first_lane_enabled() {
+        hash.update(b"heap first lane\0");
+    }
+    if larp_shader::emit::loop_exit() {
+        hash.update(b"loop exit\0");
+    }
+    if larp_shader::emit::join_edges() {
+        hash.update(b"join edges\0");
+    }
+    if larp_shader::emit::no_live_quads() {
+        hash.update(b"no live quads\0");
+    }
+    if let Some(value) = larp_shader::emit::kills_go_on_key() {
+        hash.update(b"LARP_KILLS_GO_ON=");
+        hash.update(value.as_bytes());
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -863,7 +895,7 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
-            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
+            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_PANEL_CORNER", "LARP_PANEL_OPACITY", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
@@ -875,6 +907,9 @@ mod tests {
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
             "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS",
             "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
+            "LARP_BARRIER_NO_COPY_SYNC", "LARP_SCOPED_COPY_BARRIER", "LARP_COALESCE_THIN_LISTS", "LARP_FAST_HEAP_TABLES",
+            "LARP_JOBPOOL_SCALE", "LARP_JOBPOOL_LOG", "LARP_DSTORAGE_MERGE", "LARP_DSTORAGE_HIT_DIRECT",
+            "LARP_VOL_RAYMARCH_LOW", "LARP_ALPHA_TRANS_LOW", "LARP_RT_STATIC_COMPACT",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",

@@ -120,17 +120,24 @@ impl FrameClock {
         let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
         self.timer = Some(Clock { start: Instant::now(), interval, first });
     }
-
     fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
         if let Some((interval, until)) = self.live && frame <= until {
             return interval;
         }
         // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
         // configured 40 FPS at boot and on later display commits (#1023).
-        match asked_us {
+        let asked = match asked_us {
             16_667 if self.configured_fps == Some(40) => Duration::from_micros(25_000),
             0 => SIXTIETH,
             us => Duration::from_micros(u64::from(us)),
+        };
+        // The Xbox title clamps its own SetFrameIntervalX request to 16.667 ms
+        // (60 FPS), so configured caps above 60 FPS keep overriding the clock.
+        if let Some(fps) = self.configured_fps.filter(|&f| f > 60) {
+            let high_us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+            asked.min(Duration::from_micros(high_us))
+        } else {
+            asked
         }
     }
 }

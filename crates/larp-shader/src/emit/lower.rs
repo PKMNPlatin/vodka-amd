@@ -1245,6 +1245,9 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// `LARP_LOOP_EXIT`: latches whose one predecessor counted the iteration and folded the
+    /// limit into its own exit branch ([`Self::folded_latch`]), with the count they carry back.
+    latch_next: HashMap<usize, V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -2874,6 +2877,22 @@ pub fn host_is_amd() -> bool {
 }
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD RDNA (32/64-lane waves),
+/// enabling RDNA-native float lowering (`LARP_RDNA_FLOAT`).
+pub fn set_host_rdna(on: bool) {
+    HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Active RDNA float lowering bits (`0` on non-RDNA hosts).
+pub(super) fn host_rdna() -> u32 {
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        0
+    }
+}
 
 /// Tells the translator whether the host GPU is an RX 6000 card (RDNA 2,
 /// [`super::rdna2_device`]): the AMD-only forms not yet run there are off by default then
@@ -2920,9 +2939,13 @@ pub fn bvh_fences_enabled() -> bool {
 /// `LARP_HEAP_FIRST_LANE`: a pixel shader's uniform descriptor index that is not a constant is
 /// read from the first lane before its clamp. On Windows `amdxc64.dll` (RDNA 2 to 4, larp
 /// #151, #636) can otherwise make an address outside the view heap of it and lose the device
-/// (`0x887A0006`). From iceboerg00/larp-amd `5d7f95f`.
+/// (`0x887A0006`). Default Windows AMD only (not Wine/RADV). From iceboerg00/larp-amd `5d7f95f`.
 pub fn heap_first_lane_enabled() -> bool {
-    amd_switch("LARP_HEAP_FIRST_LANE")
+    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd() && !super::on_wine(),
+    }
 }
 
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
@@ -3154,6 +3177,10 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&LANE_PAIRS, true, f)
 }
 
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 /// Whether an instruction of this name samples with implicit derivatives, which the console
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
 fn implicit_derivatives(name: &str) -> bool {
@@ -3195,6 +3222,9 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
+    if FORCED_WAVE32.get() {
+        return true;
+    }
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
@@ -3223,11 +3253,6 @@ pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(FORCED_WAVE32.replace(true));
     f()
-}
-
-/// Whether this thread translates for lane pairs ([`LANE_PAIRS`]).
-pub(super) fn in_lane_pairs() -> bool {
-    LANE_PAIRS.get()
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -3495,6 +3520,18 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        // Threads handing data through views across group barriers: the console runs a group on
+        // one CU, AMD on a WGP of two CUs whose caches miss each other's writes (torn mouths in
+        // 0aa7934094794dbf, LarpCity #1119), so its UAVs are globally coherent
+        let hands_data_across_barriers = matches!(x.native.stage, HwStage::Cs)
+            && writes_uavs
+            && insts().any(|i| i.name() == "s_barrier")
+            && insts().any(|i| {
+                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. }) && i.name().contains("load")
+            });
+        if hands_data_across_barriers && coherent_views_enabled() {
+            s.coherent_views = true;
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -3682,7 +3719,9 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // forced forms assume 32-lane host waves, as on NVIDIA
+            let is_forced_wave32 = FORCED_WAVE32.get() && wave == 32;
+            if console_lanes || one_wave && s.lds_dwords > 0 || is_forced_wave32 {
                 s.wave_size = Some(wave);
             }
         }
@@ -3893,6 +3932,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            latch_next: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -4415,6 +4455,21 @@ impl<'a> Lower<'a> {
             r_hi = self.s.m.extract(c, split, 1);
         }
         Ok(if high { r_hi } else { r_lo })
+    }
+
+    /// A store through the typed UAV handle `h` that writes nothing (past every view, which the
+    /// host drops), so the handle counts as written: dxil-spirv marks a heap UAV handle only read
+    /// NonWritable, and RADV then caches its loads across a group barrier
+    /// (`Shader::coherent_views`).
+    fn written_too(&mut self, c: usize, h: V, float: bool) {
+        let iu = self.s.m.undef(self.s.t.i32);
+        let past = self.s.m.i32(u32::MAX);
+        let zero = self.s.m.i32(0);
+        let zero = if float { self.as_float(zero) } else { zero };
+        let mask = self.s.m.i8(0xF);
+        let void = self.s.t.void;
+        let name = if float { "bufferStore.f32" } else { "bufferStore.i32" };
+        self.s.op(c, name, Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
     }
 
     /// The sum of two 16-bit floats (the low halves of `a` and `b`) as the console's
@@ -5895,7 +5950,7 @@ impl<'a> Lower<'a> {
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if self.fast_fp() || host_float_bits() & 1 != 0 {
+        if self.fast_fp() || host_float_bits() & 1 != 0 || host_rdna() & super::rdna::MAX_MIN != 0 {
             return r;
         }
         let c = self.cur;
@@ -6223,8 +6278,8 @@ impl<'a> Lower<'a> {
             let t = self.binary(36, hi, third);
             return self.binary(35, lo, t);
         }
-        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
-        if host_float_bits() & 4 != 0 {
+        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner / wizardslop).
+        if host_float_bits() & 4 != 0 || host_rdna() & super::rdna::MED3 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -6365,6 +6420,10 @@ impl<'a> Lower<'a> {
     /// `r > k ? k : r` into `minNum` (`FMNMX`) and swallowing NaN.
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let r = self.unary(22, a);
+        // RDNA's native v_fract_f32 never reaches 1.0 (16-bit stays spelled out).
+        if host_rdna() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
+            return r;
+        }
         let c = self.cur;
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
@@ -6444,6 +6503,25 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        if host_rdna() & super::rdna::LEGACY != 0 {
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if a == b || (fa && fb) || not_zero(self, a) || not_zero(self, b) {
+                return m;
+            }
+            let zero = self.s.m.f32(0);
+            let asked = match (fa, fb) {
+                (true, _) => a,
+                (_, true) => b,
+                _ => {
+                    let (a, b) = (self.unary(6, a), self.unary(6, b));
+                    self.binary(36, a, b)
+                }
+            };
+            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+            return self.s.m.select(c, z, zero, m);
         }
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
             && !self.has_class_check
@@ -13440,6 +13518,51 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
+                let wave64 = self.x.native.wave64;
+                if name == "v_mbcnt_hi_u32_b32" && !wave64 {
+                    return Ok(b);
+                }
+                if self.s.m.int_k(a) == Some((32, 0)) {
+                    return Ok(b);
+                }
+                if self.s.m.int_k(a) == Some((32, u32::MAX as u64)) {
+                    let k32 = k(self, 32);
+                    let i32t = self.s.t.i32;
+                    if name == "v_mbcnt_lo_u32_b32" {
+                        let n = if !wave64 {
+                            lane
+                        } else {
+                            self.s
+                                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[lane, k32])
+                        };
+                        return Ok(if self.s.m.int_k(b) == Some((32, 0)) {
+                            n
+                        } else {
+                            self.s.m.bin(c, Bin::Add, n, b)
+                        });
+                    } else {
+                        // `v_mbcnt_hi(-1, b)` for wave64 (`lane < 64`): adds
+                        // `lane - min(lane, 32)`. When `b` already holds
+                        // `min(lane, 32)` from `v_mbcnt_lo(-1, 0)` (or
+                        // `min(lane, 32) + base`), the pair collapses directly
+                        // to `lane` (or `lane + base`).
+                        if self.s.m.is_umin_k(b, lane, 32) {
+                            return Ok(lane);
+                        }
+                        if let Some(other) = self.s.m.add_with_umin_k(b, lane, 32) {
+                            return Ok(self.s.m.bin(c, Bin::Add, lane, other));
+                        }
+                        let lo = self
+                            .s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[lane, k32]);
+                        let n = self.s.m.bin(c, Bin::Sub, lane, lo);
+                        return Ok(if self.s.m.int_k(b) == Some((32, 0)) {
+                            n
+                        } else {
+                            self.s.m.bin(c, Bin::Add, n, b)
+                        });
+                    }
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -15433,17 +15556,25 @@ impl<'a> Lower<'a> {
                 let h = self.handle(site, src, false, (10 | u, kind))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
+                let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
+                if uav && self.s.coherent_views {
+                    self.written_too(c, h, false);
+                }
+                r
             } else {
                 let h = self.handle(site, src, false, (10 | u, 0x409))?;
-                self.s.op(
+                let r = self.s.op(
                     c,
                     "bufferLoad.f32",
                     Attr::ReadOnly,
                     self.s.t.res_ret,
                     68,
                     &[h, index, iu],
-                )
+                );
+                if uav && self.s.coherent_views {
+                    self.written_too(c, h, true);
+                }
+                r
             }
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
@@ -15816,26 +15947,56 @@ impl<'a> Lower<'a> {
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
+        let corner_mask = super::corner_index_mask();
         let written = self.s.mesh.map(|m| {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
-        let mut indices = [z; 3];
-        for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
-                let n = self.s.m.i32(n);
-                let past = self.s.m.cmp(c, pred::IUGE, i, n);
-                culled = self.s.m.bin(c, Bin::Or, culled, past);
-            }
-            *slot = i;
-        }
+        let (culled, indices) =
+            if let Some(n) = written.filter(|&n| n.is_power_of_two() && n <= corner_mask + 1) {
+                let hi_bits = corner_mask & !(n - 1);
+                let bad_mask =
+                    self.s
+                        .m
+                        .i32(0x8000_0000 | hi_bits | (hi_bits << 10) | (hi_bits << 20));
+                let bad = self.s.m.bin(c, Bin::And, x, bad_mask);
+                let culled = self.s.m.cmp(c, pred::NE, bad, z);
+                let mask = self.s.m.i32(n - 1);
+                let mut indices = [z; 3];
+                for (k, slot) in indices.iter_mut().enumerate() {
+                    let i = if k == 0 {
+                        x
+                    } else {
+                        let shift = self.s.m.i32(10 * k as u32);
+                        self.s.m.bin(c, Bin::LShr, x, shift)
+                    };
+                    *slot = self.s.m.bin(c, Bin::And, i, mask);
+                }
+                (culled, indices)
+            } else {
+                let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+                let mask = self.s.m.i32(corner_mask);
+                let mut indices = [z; 3];
+                for (k, slot) in indices.iter_mut().enumerate() {
+                    let i = if k == 0 {
+                        x
+                    } else {
+                        let shift = self.s.m.i32(10 * k as u32);
+                        self.s.m.bin(c, Bin::LShr, x, shift)
+                    };
+                    let i = self.s.m.bin(c, Bin::And, i, mask);
+                    if let Some(n) = written {
+                        let n = self.s.m.i32(n);
+                        let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                        culled = self.s.m.bin(c, Bin::Or, culled, past);
+                    }
+                    *slot = i;
+                }
+                (culled, indices)
+            };
         // `LARP_MESH_EXACT`: a primitive naming a vertex at or past the program's own vertex
         // count is culled (live), or counted (verify).
         let culled = self.mesh_check_primitive(flat, culled, indices);
@@ -15883,6 +16044,13 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.latch_next.contains_key(&b) => {
+                // counted and limited by the branch that led here
+                let next = self.latch_next[&b];
+                let c = self.cur;
+                self.counters.get_mut(&t).expect("header").1.push((next, c));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -15983,7 +16151,28 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                // (`LARP_LOOP_EXIT`: a latch of its own behind this branch is counted here,
+                // and the limit leaves through the branch's other side, the loop's exit)
+                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                    let (ok, next) = self.count_ahead(h, pred::IULT);
+                    if super::loop_report() {
+                        let over = self.over_limit(next);
+                        let no = self.s.m.bool(false);
+                        let stop = self.s.m.select(self.cur, cond, over, no);
+                        self.report_limit(h, stop);
+                    }
+                    self.latch_next.insert(taken, next);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
+                    let (stop, next) = self.count_ahead(h, pred::IUGE);
+                    if super::loop_report() {
+                        let no = self.s.m.bool(false);
+                        let stopped = self.s.m.select(self.cur, cond, no, stop);
+                        self.report_limit(h, stopped);
+                    }
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -16041,10 +16230,80 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (over, next) = self.count_ahead(to, p);
+        if super::loop_report() {
+            let stop = if p == pred::IUGE { over } else { self.over_limit(next) };
+            self.report_limit(to, stop);
+        }
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, self.cur));
+        over
+    }
+
+    /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): the header `latch` jumps back to, when `latch`
+    /// is a latch whose only predecessor is `from` (branching to it or to `other`) and `other`
+    /// lies outside the loop. `from` then counts the iteration and leaves through `other` at
+    /// the limit, so the loop keeps one exit instead of also returning from the program at the
+    /// latch ([`Self::abort_block`]), which made AMD's compiler keep every value live through
+    /// the loop (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without).
+    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+        // not where the other side is an outer loop's back edge, which keeps its own count
+        if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
+            return None;
+        }
+        let LaneExit::Jump(h) = self.x.st.exits[latch] else { return None };
+        if !self.counters.contains_key(&h) || self.rpo[h] > self.rpo[latch] || h == latch {
+            return None;
+        }
+        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        if preds(latch).any(|q| q != from) {
+            return None;
+        }
+        // the natural loop of latch -> h; h starts inside, so the walk stops there
+        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut work = vec![latch];
+        while let Some(n) = work.pop() {
+            for q in preds(n) {
+                if inside.insert(q) {
+                    work.push(q);
+                }
+            }
+        }
+        (!inside.contains(&other)).then_some(h)
+    }
+
+    /// The loop report ([`super::loop_report`]): the lanes where `stop` holds say which program
+    /// and loop, in a block only they run; the code after goes on from `self.cur`.
+    fn report_limit(&mut self, to: usize, stop: V) {
+        let at = self.begin_guarded(Some(stop));
+        let offset = self.x.p.blocks[to].offset as u32;
+        self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
+        self.end_guarded(at, &[]);
+    }
+
+    /// Whether count `next` is at or above the iteration limit, in the current block.
+    fn over_limit(&mut self, next: V) -> V {
+        let limit = self.iteration_limit();
+        self.s.m.cmp(self.cur, pred::IUGE, next, limit)
+    }
+
+    /// Loop `to`'s next count and its comparison with the limit by `p`, in the current block;
+    /// the caller hands the count to the header's phi.
+    fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
+        let limit = self.iteration_limit();
+        let over = self.s.m.cmp(c, p, next, limit);
+        (over, next)
+    }
+
+    /// The iteration limit of this program's loops, as a constant.
+    fn iteration_limit(&mut self) -> V {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -16062,24 +16321,7 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
-        let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
-        if super::loop_report() {
-            // The loop report: the lanes the limit stops here say which
-            // program and loop, in a block only they run. The back edge
-            // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
-            let at = self.begin_guarded(Some(stop));
-            let offset = self.x.p.blocks[to].offset as u32;
-            self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
-            self.end_guarded(at, &[]);
-        }
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, self.cur));
-        over
+        self.s.m.i32(limit)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -16122,7 +16364,9 @@ impl<'a> Lower<'a> {
     /// a lane can take on its way there: each step back adds the branch a lane took on that
     /// edge, and a contradiction (a lane that skipped an arm is not one that ran it) leaves
     /// the edge dead. A back edge forgets the branches (the loop redefines their
-    /// conditions); so does a loop's exit, taken at the iteration limit too. A branch the
+    /// conditions); so does a loop's exit, taken at the iteration limit too (also a forward
+    /// branch into a latch `LARP_LOOP_EXIT` counts, [`Self::folded_latch`]: its other side
+    /// takes the lanes the limit stops). A branch the
     /// whole wave takes together (`wide`), and the way out a wave with no lane left takes
     /// behind a branch a stripped form left out ([`Self::exit`]), say nothing of the lane's
     /// own condition. Fewer conditions are weaker, so keeping only the last few stays sound.
@@ -16177,6 +16421,9 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
+                    // a branch that counts its loop's latch also leaves the loop at the limit
+                    && !self.latch_next.contains_key(&taken)
+                    && !self.latch_next.contains_key(&not_taken)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));

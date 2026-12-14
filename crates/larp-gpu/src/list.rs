@@ -992,6 +992,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
+/// Resets per-list draw state between coalesced title recordings sharing one
+/// open host command list (`LARP_COALESCE_THIN_LISTS`).
+fn reset_for_coalesce(this: This, pipeline: This) {
+    with_state(this, |_, state| {
+        state.reset_for_coalesce(pipeline);
+    });
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.

@@ -601,7 +601,36 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
+/// The most file bytes one merged read covers ([`Lanes::start_merged`]).
+const MERGE_MAX: u64 = 4 << 20;
+/// A gap between two reads of a file that one read still spans.
+const MERGE_GAP: u64 = 64 << 10;
+
+/// Whether `next` continues `last`: both read the same file, `next` starting at most
+/// [`MERGE_GAP`] past where `last` ends.
+fn continues(last: &Request, next: &Request) -> bool {
+    let from_file = |r: &Request| r.options & MEMORY_SOURCE == 0 && r.options & PAGE_DESTINATION == 0;
+    let end = last.offset + u64::from(last.source_size);
+    from_file(last) && from_file(next) && last.source == next.source && (end..=end + MERGE_GAP).contains(&next.offset)
+}
+
+/// `LARP_DSTORAGE_MERGE=0`: every request reads the disk on its own.
+fn merges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DSTORAGE_MERGE").is_none_or(|v| v != "0");
+        tracing::info!(on, "dstorage: contiguous reads of a file merged into one disk read (LARP_DSTORAGE_MERGE)");
+        on
+    })
+}
+
+thread_local! {
+    /// The bytes of the merged read this worker is serving: the file object, where they start
+    /// in it, and the bytes ([`run_merged`], [`read_from`]).
+    static SPAN: std::cell::RefCell<Option<(usize, u64, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A worker: runs the next read (or merged contiguous run) of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
@@ -616,18 +645,48 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut jobs) = lanes.start_merged() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        run_merged(scheduler, &mut jobs);
+        lanes = scheduler.lock();
+    }
+}
+
+fn finish_job(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT>) {
+    let mut lanes = scheduler.lock();
+    lanes.finish(job, result);
+    scheduler.wake_staging(&mut lanes);
+    drop(lanes);
+    scheduler.finished.notify_all();
+}
+
+/// Runs `jobs` (one, or reads that continue each other in one file, [`Lanes::start_merged`]):
+/// the span they read comes off the disk in one read, which their own reads are then served from
+/// ([`read_from`]). A span that does not read leaves each to read on its own.
+fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
+    if jobs.len() > 1 {
+        let (first, last) = (&jobs[0].request, &jobs[jobs.len() - 1].request);
+        let start = first.offset;
+        let len = (last.offset + u64::from(last.source_size)).saturating_sub(start) as usize;
+        if len > 0 {
+            let mut span = vec![0u8; len];
+            let probe = Request { offset: start, source_size: len as u32, ..**first };
+            if read_from(&probe, &mut span).is_ok() {
+                SPAN.set(Some((first.source as usize, start, span)));
+            }
+        }
+    }
+    for job in jobs.iter_mut() {
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
             let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
+            lanes.release_staging(job);
             scheduler.wake_staging(&mut lanes);
         }
         // A read into a mip handle's transient buffer: its bytes are in
@@ -643,11 +702,9 @@ fn work(scheduler: &'static Scheduler) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
-        lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        scheduler.wake_staging(&mut lanes);
-        scheduler.finished.notify_all();
+        finish_job(scheduler, job, result.map(drop));
     }
+    SPAN.set(None);
 }
 
 impl Lanes {
@@ -715,6 +772,39 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
+        self.take_front(id, class)
+    }
+
+    /// [`Self::start`], and behind it the reads of the same lane that continue it in the same
+    /// file ([`continues`]), up to [`MERGE_MAX`] bytes in all and while the staging buffer has
+    /// room: one read of the disk serves them all ([`run_merged`]). Each is still a job of its own.
+    fn start_merged(&mut self) -> Option<Vec<Job>> {
+        let first = self.start()?;
+        let (id, class) = (first.lane, self.lanes.get(&first.lane)?.class);
+        let mut jobs = vec![first];
+        if !merges() {
+            return Some(jobs);
+        }
+        loop {
+            let last = &jobs[jobs.len() - 1].request;
+            let Some((_, next, _, _)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
+                break;
+            };
+            let span = next.offset + u64::from(next.source_size) - jobs[0].request.offset;
+            if !continues(last, next) || span > MERGE_MAX || self.staged + staging_bytes(next) > self.staging {
+                break;
+            }
+            let Some(job) = self.take_front(id, class) else {
+                break;
+            };
+            jobs.push(job);
+        }
+        Some(jobs)
+    }
+
+    /// The first read of lane `id` (of class `class`), as a running job.
+    fn take_front(&mut self, id: u64, class: usize) -> Option<Job> {
+        let lane = self.lanes.get_mut(&id)?;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         if lane.bypasses >= MAX_HOL_BYPASS {
             stats::capped_start();
@@ -1275,24 +1365,39 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
-        let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+    let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
+    if let (Some(wanted), Some(loc)) = (&wanted, found) {
+        // (`LARP_DSTORAGE_HIT_DIRECT`) Only transient `Destination::Buffer(_)`
+        // targets read straight in without an intermediate staging copy.
+        if store::direct()
+            && !store::check()
+            && loc.decoded_len() <= size
+            && matches!(into, Some(Destination::Buffer(_)))
+        {
+            let read = stats::timed(Phase::Store, || {
+                into_destination(request, into, size, |out| wanted.fetch_into(loc, out).ok_or(INVALID_DATA))
+            });
+            if read.is_ok() {
+                return Ok(Served::Stored);
+            }
+        } else if let Some(stored) = stats::timed(Phase::Store, || wanted.fetch(loc)) {
+            let bytes = stored.bytes();
+            if store::check() {
+                let mut decoded = vec![0; size];
+                let n = unpacked_source(request, bc)
+                    .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+                    .ok();
+                wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+            }
+            let n = bytes.len().min(size);
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                })
+            })?;
+            return Ok(Served::Stored);
         }
-        let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
-        })?;
-        return Ok(Served::Stored);
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
@@ -1557,6 +1662,16 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        return Ok(());
+    }
+    // A merged read's span holding these bytes ([`run_merged`]).
+    let from_span = SPAN.with_borrow(|span| {
+        let (file, start, bytes) = span.as_ref()?;
+        let at = request.offset.checked_sub(*start)? as usize;
+        let piece = bytes.get(at..at + out.len())?;
+        (*file == request.source as usize).then(|| out.copy_from_slice(piece))
+    });
+    if from_span.is_some() {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
