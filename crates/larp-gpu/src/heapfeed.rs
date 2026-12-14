@@ -757,6 +757,9 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// Opt-in (`LARP_RE_HEAPFEED_DEDUP=1`) per-frame content hashes for small
+    /// (`<= 4096` B) graphics-heap uploads, keyed by `(rel_from, len)`.
+    dedup: Option<crate::host::FastMap<(u64, u32), u64>>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -783,6 +786,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    dedup: None,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -799,6 +803,40 @@ static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub fn transient_pool(range: (usize, usize)) {
     TRANSIENT[0].store(range.0 as u64, Ordering::Relaxed);
     TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
+}
+
+/// Opt-in (`LARP_RE_HEAPFEED_DEDUP=1`): hash small (`<= 4 KiB`) graphics-heap
+/// uploads and skip ones whose bytes are unchanged since earlier in the frame.
+fn dedup_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RE_HEAPFEED_DEDUP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("heapfeed: small-upload dedup enabled (LARP_RE_HEAPFEED_DEDUP=1)");
+        }
+        on
+    })
+}
+
+#[inline]
+fn dedup_hash(src: *const u8, len: usize) -> u64 {
+    // SAFETY: caller guarantees `src..src+len` is readable title memory.
+    let bytes = unsafe { std::slice::from_raw_parts(src, len) };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        h ^= word;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 8;
+    }
+    while i < len {
+        h ^= u64::from(bytes[i]);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h
 }
 
 /// `LARP_HEAP_CHECK=1` (diagnostics builds): the check of what went up
@@ -1118,6 +1156,14 @@ impl Feed {
         }
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        if dedup_on() && byte_len <= 4096 {
+            let key = ((from - start) as u64, byte_len as u32);
+            let h = dedup_hash(from as *const u8, byte_len);
+            let map = self.dedup.get_or_insert_with(Default::default);
+            if map.insert(key, h) == Some(h) {
+                return Ok(());
+            }
+        }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
@@ -2495,6 +2541,11 @@ pub fn regions(named: &[Region]) {
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
+    if dedup_on() {
+        if let Some(map) = feed().dedup.as_mut() {
+            map.clear();
+        }
+    }
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
