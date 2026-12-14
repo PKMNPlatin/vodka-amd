@@ -36,6 +36,7 @@ use larp_gpu::mips::Destination;
 mod inflate_cache;
 mod scratch;
 mod stats;
+mod prefetch;
 mod store;
 
 use scratch::Scratch;
@@ -284,6 +285,7 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    mapping: prefetch::Mapping,
 }
 
 impl File {
@@ -296,6 +298,7 @@ impl File {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id,
+            mapping: prefetch::Mapping::default(),
         }
     }
 
@@ -709,6 +712,8 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
             tracing::warn!(priority, burst, %error, "dstorage: setting worker priority failed");
         }
     }
+    let prefetch = !std::env::var("LARP_DSTORAGE_PREFETCH")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut jobs) = (if burst {
@@ -719,10 +724,45 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let next = if prefetch {
+            jobs.last()
+                .and_then(|j| lanes.lanes.get(&j.lane))
+                .and_then(|l| l.reads.front())
+                .map(|r| r.1.request)
+        } else {
+            None
+        };
         drop(lanes);
+        if let (Some(last), Some(next)) = (jobs.last(), next.as_ref()) {
+            prefetch_next(&last.request, next);
+        }
         run_merged(scheduler, &mut jobs);
         lanes = scheduler.lock();
     }
+}
+
+fn prefetch_next(running: &QueuedRequest, next: &Request) {
+    let Some(file) = running.file_source() else {
+        return;
+    };
+    // The next request can already have completed. Only our own file is pinned.
+    if next.file_source() != Some(file)
+        || next.destination.is_null()
+        || (next.options == 0 && next.source_size > next.destination_size)
+    {
+        return;
+    }
+    // SAFETY: this queued request holds the file reference until release_file.
+    let entry = &unsafe { &*file }.state;
+    let Some(size) = entry.length else {
+        return;
+    };
+    if store::wanted(next, entry.id.as_ref()).is_some() {
+        return;
+    }
+    entry
+        .mapping
+        .hint(&entry.file, size, next.offset, next.source_size);
 }
 
 fn finish_job(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT>) {
