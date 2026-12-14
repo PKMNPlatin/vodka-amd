@@ -117,6 +117,7 @@ VODKA carries upstream v0.7.0 Radeon support (`vodka-rdna` v1.2.3 reflection/RT/
 | `LARP_COPY_ON_GRAPHICS` | `1` on Wine + ReBAR | Coalesces remaining small `copy_send` uploads onto the graphics queue to eliminate SDMA-to-GFX semaphore stalls. |
 | `LARP_COPYBACK_SCOPED_UAV` | `0` (off) | Uses per-resource UAV barriers on graphics-queue readback tails (keeping global `UAV(NULL)` on compute-queue submissions so culling UAVs stay synchronized). |
 | `LARP_BARRIER_NO_COPY_SYNC` | `1` (on) | Preserves `LAYOUT_SHADER_RESOURCE` (DCC/HTILE) on normal shader-resource transitions and omits `SYNC_COPY`, using targeted `bracket_in_list` copy brackets in `dlssfg` and `texture::alias`. |
+| `LARP_SCOPED_COPY_BARRIER` | `1` (on) | Replaces legacy global `UAV(NULL)` barriers before `CopyBufferRegion` with stage-scoped D3D12 Enhanced Barriers (`SYNC_ALL_SHADING \| SYNC_COPY → SYNC_COPY`) to avoid full L2 flushes. |
 | `LARP_FAST_HEAP_TABLES` | `1` (on) | Caches view-heap `SLOT_SHIFTS` and `SLOT_STRIDES` table GPU addresses per `(list, bound heaps)` to skip repeated heap lookups on every draw call. |
 | `LARP_RDNA_FLOAT` | `0xf` on AMD RDNA (`0` elsewhere) | Emits `v_max_f32`/`v_min_f32`, `v_mul_legacy_f32`, `v_med3_f32`, and `v_fract_f32` directly as single RDNA-native float operations (bitmask `0x1`..`0xf`, `0`/`off` disables; NVIDIA unaffected). |
 | `LARP_JOBPOOL_SCALE` | `4` | Scales the title's parallel-for frame task-graph batch-context pool (2–64×, `0`/`1`/`off` disables) to prevent pool starvation under heavy CPU load. |
