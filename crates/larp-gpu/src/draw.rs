@@ -2957,6 +2957,56 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Resets D3D12 command-list state between two coalesced title lists
+    /// (`LARP_COALESCE_THIN_LISTS`) sharing one open host `ID3D12GraphicsCommandList`.
+    /// Preserves submission-lifetime resources (`dynamic` slots, `held`, `live`,
+    /// `upload_blocks`, `list_views`, `input_copies`, `scratch`, `memo`, `part`)
+    /// while clearing all per-list pipeline/root/RT/viewport/scissor/heap state
+    /// so the next title list sees a fresh D3D12 command list.
+    pub(crate) fn reset_for_coalesce(&mut self, pipeline: This) {
+        use crate::host::Reuse;
+        self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        self.graphics.reuse();
+        self.compute.reuse();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.reuse();
+        self.depth = 0;
+        self.targets_key = 0;
+        self.depth_state = 0;
+        self.targets_noted = None;
+        self.topology = 0;
+        self.topology_set = false;
+        self.host_topology = None;
+        self.pending_replay = true;
+        self.dirty_targets = false;
+        self.target_handles.reuse();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.target_views.reuse();
+        self.depth_view = None;
+        self.viewports.reuse();
+        self.scissors.reuse();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.quad_mask = None;
+        self.quad_classed = None;
+        self.quad_bits = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.quad_unused = false;
+        }
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.heap_tables = [(0, [0; 2], 0); 2];
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        self.input_vertex = None;
+        self.input_index = None;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
