@@ -21,7 +21,7 @@ use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, CacheKey};
-use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -331,7 +331,14 @@ fn build() -> &'static [u8; 32] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, false, translate)
+    translation(container, false, false, translate)
+}
+
+/// The translation of a console shader container with every table constant
+/// view read through the lists (`larp_shader::emit::translate_with_lists`).
+pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
+    translation(container, false, true, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -339,20 +346,28 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, true, translate)
+    translation(container, true, false, translate)
 }
 
-fn variant_id(quad: bool) -> &'static str {
-    if quad {
-        "shader-quad-mask.dxil"
-    } else {
-        "shader.dxil"
+/// The quad mask variant with every table constant view read through the lists
+/// (`larp_shader::emit::translate_quad_masked_with_lists`).
+pub(crate) fn host_shader_quad_masked_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked_with_lists(c).map_err(|e| e.to_string());
+    translation(container, true, true, translate)
+}
+
+fn variant_id(quad: bool, lists: bool) -> &'static str {
+    match (quad, lists) {
+        (false, false) => "shader.dxil",
+        (false, true) => "shader-lists.dxil",
+        (true, false) => "shader-quad-mask.dxil",
+        (true, true) => "shader-quad-lists.dxil",
     }
 }
 
-fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
+fn translation_key(container: &[u8], quad: bool, lists: bool, strips: Strips) -> CacheKey {
     cache_key(
-        variant_id(quad),
+        variant_id(quad, lists),
         build(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
@@ -364,12 +379,13 @@ fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
 /// Probe persistence before shedding DXIL. A miss must never translate,
 /// repair an entry or contribute to gameplay hit/miss counts.
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
-    CACHE.cached_dxil(|| translation_key(container, quad, postfx_strips(container)))
+    CACHE.cached_dxil(|| translation_key(container, quad, false, postfx_strips(container)))
 }
 
 fn translation(
     container: &[u8],
     quad: bool,
+    lists: bool,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // Use the same strips for the key and for translation on a miss,
@@ -378,11 +394,11 @@ fn translation(
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = CACHE.cached(
         container,
-        || translation_key(container, quad, strips),
+        || translation_key(container, quad, lists, strips),
         translate,
     );
     if strips.any() {
-        stripped(container, variant_id(quad), strips, &out);
+        stripped(container, variant_id(quad, lists), strips, &out);
     }
     out
 }
@@ -731,6 +747,12 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
+            word(&mut out, value);
+        }
+    }
     let digest = entry_digest(key, &out);
     out.extend_from_slice(digest.as_bytes());
     out
@@ -820,6 +842,18 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_constants.push(DirectConstant {
+            root_slot: u8::try_from(r.word()?)
+                .ok()
+                .filter(|&s| larp_shader::emit::is_direct_constant_slot(s))?,
+            table_param: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -835,6 +869,7 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        direct_constants,
     })
 }
 
@@ -906,6 +941,7 @@ mod tests {
             lds_meetings: [3, 1],
             constant_reads: vec![(1, 2, 3, 4)],
             slot_views: vec![(2, 1)],
+            direct_constants: Vec::new(),
         }
     }
 

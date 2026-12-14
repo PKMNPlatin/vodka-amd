@@ -97,6 +97,63 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// `t<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]: a root SRV the host
+/// binds at the constants of a table's constant view the shader reads only
+/// at offsets fixed in its code (`emit::DirectConstant`), in place of
+/// that view's dword in the lists ([`SLOT_TABLES`]).
+pub const SLOT_DIRECT_BASE: u8 = 128;
+/// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
+pub const MAX_DIRECT_SLOTS: u8 = 16;
+
+/// Whether root SRV `slot` is a table constant view's ([`SLOT_DIRECT_BASE`]).
+pub const fn is_direct_constant_slot(slot: u8) -> bool {
+    slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
+}
+
+/// Where the bytes a root SRV of a table's constant view reads lie
+/// (`larp-gpu`'s `draw::Constants`), for [`direct_plan`].
+/// Adapted from `RiceDee/larp` (`f5fc1751`, resolving `larpcity/larp#3458`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectSource {
+    /// In the heap view of the card buffer: a list reads on to the buffer's end there.
+    Heap,
+    /// A host copy's bytes on the card, or a point-in-list copy of them: title memory
+    /// may not have them yet.
+    Card,
+    /// Bytes the CPU fills from title memory.
+    Cpu,
+}
+
+/// How a root SRV of a table's constant view reads `end` bytes ([`direct_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectPlan {
+    /// At the view's bytes where they lie.
+    InPlace,
+    /// A copy of the view's first `copy` bytes, then zeros up to `end`: made on the
+    /// card for bytes on the card (`on_card`), filled from title memory otherwise.
+    Padded { copy: u64, on_card: bool },
+}
+
+/// How a root SRV of a table's constant view of `size` bytes reads the `end` bytes its
+/// shader reads, `room` bytes lying in its buffer from the view's first. A root SRV has
+/// no bounds, so it must read what the view's raw view in a list reads (`larp-gpu`'s
+/// `raw_at`): the view's bytes on to its size rounded up to 256, and zeros past that; in
+/// the heap view, on to the buffer's end. In place where every byte read is one of
+/// those; else a copy of the view's bytes with zeros after them.
+pub fn direct_plan(source: DirectSource, room: u64, size: u32, end: u32) -> DirectPlan {
+    let (size, end) = (u64::from(size), u64::from(end));
+    let readable = match source {
+        DirectSource::Heap => room,
+        DirectSource::Card | DirectSource::Cpu => room.min(size.next_multiple_of(256)),
+    };
+    if end <= readable {
+        return DirectPlan::InPlace;
+    }
+    // (Past the heap view's end only: all the buffer has left, as the list read it.)
+    let copy = if source == DirectSource::Heap { room } else { size.min(end) };
+    DirectPlan::Padded { copy, on_card: source != DirectSource::Cpu }
+}
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;

@@ -80,6 +80,11 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Translation with every table constant view read through `SLOT_TABLES`
+    /// (`Shader::lists_translated`), used when direct constant root SRVs exceed 64 dwords.
+    lists: OnceLock<Option<Translated>>,
+    /// Quad-masked variant with every table constant view read through `SLOT_TABLES`.
+    quad_lists: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -187,6 +192,8 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                lists: OnceLock::new(),
+                quad_lists: OnceLock::new(),
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -251,7 +258,22 @@ impl Shader {
     }
 
     /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
-    pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
+    pub(crate) fn dxil_bytes(&self, quad: bool, lists: bool, fallback: bool) -> Option<Arc<[u8]>> {
+        if lists {
+            let t = if quad { self.quad_lists_translated()? } else { self.lists_translated()? };
+            if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                return Some(Arc::clone(bytes));
+            }
+            if t.replaced || self.container.is_empty() {
+                return None;
+            }
+            let reloaded = if quad {
+                crate::shader_cache::host_shader_quad_masked_with_lists(&self.container)
+            } else {
+                crate::shader_cache::host_shader_with_lists(&self.container)
+            };
+            return reloaded.ok().map(|h| Arc::from(h.dxil));
+        }
         self.dxil_bytes_with(quad, fallback, &reload_dxil)
     }
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
@@ -311,7 +333,7 @@ impl Shader {
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, spill_cell);
+                let mut done = translate(&self.container, false, false, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -439,7 +461,7 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, spill_cell);
+            let done = translate(&self.container, false, false, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -454,6 +476,37 @@ impl Shader {
                 }
             }
         })
+    }
+
+    /// Translation with every table constant view read through the lists
+    /// (`SLOT_TABLES`), used when a pipeline's direct constant root SRVs
+    /// would exceed D3D12's 64-dword root signature limit.
+    pub(crate) fn lists_translated(&self) -> Option<&Translated> {
+        self.lists
+            .get_or_init(|| {
+                if self.translated()?.host.direct_constants.is_empty() {
+                    return None;
+                }
+                let mut t = translate(&self.container, false, true, None).ok()?;
+                t.store_dxil();
+                Some(t)
+            })
+            .as_ref()
+            .or_else(|| self.translated())
+    }
+
+    /// Quad-masked variant with every table constant view read through the lists.
+    pub(crate) fn quad_lists_translated(&self) -> Option<&Translated> {
+        self.quad_lists
+            .get_or_init(|| {
+                if self.stage != "pixel" || self.translated()?.replaced {
+                    return None;
+                }
+                let mut t = translate(&self.container, true, true, None).ok()?;
+                t.store_dxil();
+                Some(t)
+            })
+            .as_ref()
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -488,7 +541,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
+                let done = translate(&self.container, true, false, None);
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -588,7 +641,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let first_dxil = first.dxil_bytes(false, false)?;
+    let first_dxil = first.dxil_bytes(false, false, false)?;
     let mut host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
@@ -620,6 +673,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        lists: OnceLock::new(),
+        quad_lists: OnceLock::new(),
     }))
 }
 
@@ -718,6 +773,7 @@ fn untranslated(
 fn translate(
     container: &[u8],
     quad_masked: bool,
+    with_lists: bool,
     builder_spilled: Option<&OnceLock<bool>>,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
@@ -731,10 +787,11 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match (quad_masked, with_lists) {
+        (false, false) => crate::shader_cache::host_shader(container)?,
+        (false, true) => crate::shader_cache::host_shader_with_lists(container)?,
+        (true, false) => crate::shader_cache::host_shader_quad_masked(container)?,
+        (true, true) => crate::shader_cache::host_shader_quad_masked_with_lists(container)?,
     };
     Ok(native_half(host, programs))
 }

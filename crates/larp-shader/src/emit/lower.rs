@@ -33,6 +33,9 @@ mod halves;
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
+/// Table constant views promoted to dedicated root SRVs (`larpcity/larp#3458`).
+#[path = "lower/direct.rs"]
+mod direct;
 use super::meshexact::MeshExact;
 
 type Why = &'static str;
@@ -352,6 +355,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::direct_constants`].
+    pub direct_constants: Vec<super::DirectConstant>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -843,15 +848,35 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let shared = Shared::of(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut candidates = if LISTS.get() {
+        Vec::new()
+    } else {
+        let scalar: HashMap<Site, Address> = parts.res.scalar.iter().copied().collect();
+        direct::direct_candidates(parts, &scalar)
+    };
+    let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &shared, &bad, &ask, &together, &wavewise).run() {
-            Ok(l) if l.mesh_class.is_some() && !super::meshexact::forced() => {
-                meshcounts::settled(parts, &l);
+        let direct = direct::Direct::of(&candidates[..keep]);
+        let result = Lower::new(parts, &shared, &bad, &ask, &together, &wavewise, &direct).run();
+        if let Some(place) = direct.clash.take() {
+            candidates.retain(|c| c.0 != place);
+            keep = keep.min(candidates.len());
+            continue;
+        }
+        match result {
+            Ok(l) => {
+                let over = direct::root_dwords(&l).saturating_sub(direct::direct_budget(parts.native.stage));
+                if over > 0 && !l.direct_constants.is_empty() {
+                    keep = keep.saturating_sub((over as usize).div_ceil(2));
+                    continue;
+                }
+                if l.mesh_class.is_some() && !super::meshexact::forced() {
+                    meshcounts::settled(parts, &l);
+                }
                 return Ok(l);
             }
-            Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -1100,6 +1125,8 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// Constant views read through dedicated root SRVs ([`direct::Direct`]).
+    direct: &'a direct::Direct,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -3144,6 +3171,8 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_lists`].
+    static LISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3164,8 +3193,12 @@ pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
 /// `SV_Position` for it (declared if the program does not), and is not
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
+pub(super) fn with_lists<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&LISTS, true, f)
+}
+
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
-    crate::with_translation_setting(&QUAD_MASK, true, f)
+    crate::with_translation_setting(&QUAD_MASK, true, || with_lists(f))
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -3480,6 +3513,7 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        direct: &'a direct::Direct,
     ) -> Self {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
@@ -3845,6 +3879,7 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            direct,
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: x
@@ -4782,7 +4817,15 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let mut direct_constants: Vec<super::DirectConstant> = self
+            .direct
+            .places
+            .values()
+            .filter(|d| root_srvs.contains(&d.root_slot))
+            .copied()
+            .collect();
+        direct_constants.sort_by_key(|d| d.root_slot);
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -4803,6 +4846,7 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            direct_constants,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -9609,8 +9653,9 @@ impl<'a> Lower<'a> {
         };
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
-        if let Some((h, at)) = self.table_constants(src)? {
-            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+        let end = constant.map(|base| base.saturating_add(4 * count));
+        if let Some((h, at)) = self.table_constants(src, end)? {
+            self.note_constants(src, end);
             let mut rows: HashMap<u32, V> = HashMap::new();
             for k in 0..count {
                 let x = match constant {
@@ -10651,7 +10696,7 @@ impl<'a> Lower<'a> {
     /// bytes, in the raw view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
-    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+    fn table_constants(&mut self, src: &Source, end: Option<u32>) -> Result<Option<(V, V)>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
@@ -10660,6 +10705,13 @@ impl<'a> Lower<'a> {
         }
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
+                if let Some((place, d)) = self.direct_at(*load, *first) {
+                    if !end.is_some_and(|end| end <= d.end) {
+                        return Err(self.clash(place));
+                    }
+                    let h = self.s.root_srv_handle(d.root_slot);
+                    return Ok(Some((h, self.s.m.i32(0))));
+                }
                 let key = (self.cur, *load, *first);
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
@@ -11128,9 +11180,28 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, at, sampler))
     }
 
+    fn direct_at(&self, load: Site, first: u8) -> Option<((u8, u32), super::DirectConstant)> {
+        if self.direct.places.is_empty() {
+            return None;
+        }
+        let (slot, dword) = self.table_place(&Source::Loaded { load, first })?;
+        let place = (slot, dword / 8);
+        self.direct.places.get(&place).map(|&d| (place, d))
+    }
+
+    fn clash(&self, place: (u8, u32)) -> Why {
+        if self.direct.clash.get().is_none() {
+            self.direct.clash.set(Some(place));
+        }
+        "a table's constant view read through a root view of its own and otherwise"
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        if let Some((place, _)) = self.direct_at(load, first) {
+            return Err(self.clash(place));
+        }
         let a = *self
             .scalar
             .get(&load)
@@ -15220,7 +15291,7 @@ impl<'a> Lower<'a> {
             };
             // A table's constant view: its bytes where they lie
             // ([`Self::table_constants`]).
-            let placed = self.table_constants(src)?;
+            let placed = self.table_constants(src, None)?;
             if placed.is_some() {
                 self.note_constants(src, None);
             }
