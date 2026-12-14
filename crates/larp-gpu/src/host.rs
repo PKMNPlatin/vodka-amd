@@ -12817,8 +12817,12 @@ impl HostList {
     /// command (barrier, dispatch, copy, clear, or foreign pass) may alter
     /// indirect argument buffers.
     #[inline(always)]
+    #[inline(always)]
     pub(crate) fn bump_indirect_epoch(&self) {
-        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+        // Single-threaded writer per open `HostList`: plain load+add+store
+        // avoids a ~18-cycle `lock xadd` RMW on every barrier/dispatch/UAV draw.
+        let next = self.indirect_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.indirect_epoch.store(next, Ordering::Relaxed);
     }
 
     /// Current indirect-argument invalidation epoch for this recording.
