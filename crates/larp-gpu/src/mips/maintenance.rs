@@ -174,10 +174,32 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
+fn sparse_heap_rank(sparse: &[u64], indexed: bool) -> impl Fn(u64) -> Option<usize> + '_ {
+    let index = (indexed && (16..=COMPACT_HEAPS).contains(&sparse.len())).then(|| {
+        let mut entries = [(0, 0); COMPACT_HEAPS];
+        for (rank, &heap) in sparse.iter().enumerate() {
+            entries[rank] = (heap, rank);
+        }
+        entries[..sparse.len()].sort_unstable();
+        entries
+    });
+    move |heap| {
+        let Some(entries) = &index else {
+            return sparse.iter().position(|&h| h == heap);
+        };
+        let entries = &entries[..sparse.len()];
+        let at = entries.partition_point(|&(h, _)| h < heap);
+        let &(h, rank) = entries.get(at)?;
+        (h == heap).then_some(rank)
+    }
+}
+
 fn candidates(lock: &Mutex<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
     let mut guard = caller.acquire(lock)?;
     let m = guard.as_mut()?;
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let indexed = *INDEXED.get_or_init(|| crate::enabled_by_default("LARP_MIP_HEAP_INDEX"));
+    let rank = sparse_heap_rank(sparse, indexed);
     let dropped = m
         .store
         .drop_where(crate::frame::current(), |s| rank(s.hosted.heap()).is_some());
