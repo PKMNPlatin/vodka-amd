@@ -240,6 +240,26 @@ enum Mode {
     Free,
 }
 
+/// Whether we run under Wine (`ntdll.dll` exports `wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: null-terminated ASCII module/export names.
+            unsafe {
+                let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+                !ntdll.is_null() && GetProcAddress(ntdll, b"wine_get_version\0".as_ptr()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
 /// The mode, read when first asked ([`start`]).
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
@@ -248,7 +268,9 @@ fn mode() -> Mode {
             Ok("title") => Mode::Title,
             Ok("spread") => Mode::Spread,
             Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
+            Ok("fast") => Mode::Fast,
+            Err(_) if on_wine() => Mode::Free,
+            Err(_) => Mode::Fast,
             Ok(other) => {
                 tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title, spread and free; fast is used");
                 Mode::Fast
