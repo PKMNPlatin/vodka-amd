@@ -1132,24 +1132,24 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
     if merge_enabled && kept.len() > 1 {
         if kept.contains(&FULL) {
             // `FULL` covers every non-split entry; split halves keep
-            // their pairing beside it.
-            let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
-            kept.clear();
-            kept.push(FULL);
-            kept.extend(splits);
+            // their pairing beside it. Compact 100% in-place (zero allocs).
+            kept.retain(|&g| has_split(g));
+            kept.insert(0, FULL);
             return;
         }
-        // 1. Merge entries with identical sync masks when neither uses
-        //    `NO_ACCESS` and the combined access pair still satisfies
+        // 1. In-place merge of entries with identical sync masks when neither
+        //    uses `NO_ACCESS` and the combined access pair still satisfies
         //    `Global::global_takes()`.
-        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
-        for &g in kept.iter() {
+        let mut merged_len = 0usize;
+        for read in 0..kept.len() {
+            let g = kept[read];
             if has_split(g) {
-                merged.push(g);
+                kept[merged_len] = g;
+                merged_len += 1;
                 continue;
             }
             let mut combined = false;
-            for prev in &mut merged {
+            for prev in &mut kept[..merged_len] {
                 if has_split(*prev) {
                     continue;
                 }
@@ -1166,27 +1166,68 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
                 }
             }
             if !combined {
-                merged.push(g);
+                kept[merged_len] = g;
+                merged_len += 1;
             }
         }
-        // 2. Drop entries covered on both sync and both access slots by
-        //    another entry in the same call (exact duplicates keep the
-        //    first). Split entries are neither dropped nor coverers.
-        kept.clear();
-        for (i, &g) in merged.iter().enumerate() {
-            let covered = !has_split(g)
-                && merged.iter().enumerate().any(|(j, &other)| {
-                    i != j
-                        && !(g == other && i < j)
+        kept.truncate(merged_len);
+        // 2. In-place subsumption pruning: drop entries covered on both sync
+        //    and both access slots by another entry in the same call (exact
+        //    duplicates keep the first). Split entries are neither dropped nor
+        //    coverers. Bitmask fast-path covers n <= 64 with zero allocation.
+        let n = kept.len();
+        if n <= 64 {
+            let mut drop_mask = 0u64;
+            for i in 0..n {
+                let g = kept[i];
+                if has_split(g) {
+                    continue;
+                }
+                for j in 0..n {
+                    if i == j {
+                        continue;
+                    }
+                    let other = kept[j];
+                    if !(g == other && i < j)
                         && !has_split(other)
                         && sync_covers(other.sync[0], g.sync[0])
                         && sync_covers(other.sync[1], g.sync[1])
                         && access_covers(other.access[0], g.access[0])
                         && access_covers(other.access[1], g.access[1])
-                });
-            if !covered {
-                kept.push(g);
+                    {
+                        drop_mask |= 1u64 << i;
+                        break;
+                    }
+                }
             }
+            if drop_mask != 0 {
+                let mut write = 0usize;
+                for i in 0..n {
+                    if (drop_mask & (1u64 << i)) == 0 {
+                        kept[write] = kept[i];
+                        write += 1;
+                    }
+                }
+                kept.truncate(write);
+            }
+        } else {
+            let mut out = Vec::with_capacity(n);
+            for (i, &g) in kept.iter().enumerate() {
+                let covered = !has_split(g)
+                    && kept.iter().enumerate().any(|(j, &other)| {
+                        i != j
+                            && !(g == other && i < j)
+                            && !has_split(other)
+                            && sync_covers(other.sync[0], g.sync[0])
+                            && sync_covers(other.sync[1], g.sync[1])
+                            && access_covers(other.access[0], g.access[0])
+                            && access_covers(other.access[1], g.access[1])
+                    });
+                if !covered {
+                    out.push(g);
+                }
+            }
+            *kept = out;
         }
         return;
     }
@@ -1524,7 +1565,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     crate::passes::by(wait.site());
     list.note_gpu_barrier_work();
     list.bump_indirect_epoch();
-    record(&list.list7, &[wait.global()], &[]);
+    record_for_queue(&list.list7, list.compute, &[wait.global()], &[]);
 }
 
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
@@ -1692,14 +1733,55 @@ fn record_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: 
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
+/// Callers that already hold a `HostList` call [`record_for_queue`] with
+/// `list.compute` to avoid a COM `GetType()` vtable call into vkd3d-proton.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let on_compute = crate::queues::async_compute()
         && unsafe { list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    if on_compute {
-        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
-        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
-        record_raw(list7, &g, &t);
+    record_for_queue(list7, on_compute, globals, textures);
+}
+
+#[inline]
+fn record_for_queue(
+    list7: &ID3D12GraphicsCommandList7,
+    is_compute: bool,
+    globals: &[Global],
+    textures: &[Texture],
+) {
+    if is_compute && crate::queues::async_compute() {
+        const ZERO_GLOBAL: Global = Global { sync: [0, 0], access: [0, 0] };
+        const ZERO_TEXTURE: Texture = Texture {
+            sync: [0, 0],
+            access: [0, 0],
+            layout: [0, 0],
+            resource: std::ptr::null_mut(),
+            sub: [0; 6],
+            flags: 0,
+        };
+        if globals.len() <= 8 && textures.len() <= 16 {
+            let mut g_stack = [ZERO_GLOBAL; 8];
+            let mut t_stack = [ZERO_TEXTURE; 16];
+            for (dst, src) in g_stack.iter_mut().zip(globals) {
+                *dst = sanitize_compute_global(src);
+            }
+            for (dst, src) in t_stack.iter_mut().zip(textures) {
+                *dst = sanitize_compute_texture(src);
+            }
+            record_raw(list7, &g_stack[..globals.len()], &t_stack[..textures.len()]);
+            return;
+        }
+        thread_local! {
+            static COMPUTE_SCRATCH: std::cell::RefCell<(Vec<Global>, Vec<Texture>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        COMPUTE_SCRATCH.with_borrow_mut(|(g, t)| {
+            g.clear();
+            g.extend(globals.iter().map(sanitize_compute_global));
+            t.clear();
+            t.extend(textures.iter().map(sanitize_compute_texture));
+            record_raw(list7, g, t);
+        });
         return;
     }
     if pfp_sync() {
@@ -1814,7 +1896,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            record(&list.list7, &read.kept, &read.textures);
+            record_for_queue(&list.list7, list.compute, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1859,7 +1941,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[]);
     list.bump_indirect_epoch();
-    record(&list.list7, &[FULL], &[]);
+    record_for_queue(&list.list7, list.compute, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
