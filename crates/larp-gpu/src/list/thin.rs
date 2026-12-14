@@ -72,7 +72,8 @@ const MOST_THREADS: usize = 32;
 
 /// `LARP_COALESCE_THIN_LISTS`: coalesce up to `N` consecutive title command
 /// lists of the same kind within a single submission onto one shared host
-/// `ID3D12GraphicsCommandList` (opt-in; `1` = 10 lists/host-list, or `2..=32`).
+/// `ID3D12GraphicsCommandList` (default `10` under Wine/Linux, `0` on Windows;
+/// `1` = 10 lists/host-list, `2..=32` sets group size, `0`/`off` disables).
 /// Reduces RADV per-command-buffer overhead while keeping parallel translation
 /// across groups.
 fn coalesce_group_size() -> usize {
@@ -80,7 +81,8 @@ fn coalesce_group_size() -> usize {
     *GROUP.get_or_init(|| {
         let val = std::env::var("LARP_COALESCE_THIN_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let n = match val.as_deref() {
-            None | Some("" | "0" | "off" | "false" | "no") => 0,
+            None | Some("") => if crate::host::on_wine() { 10 } else { 0 },
+            Some("0" | "off" | "false" | "no") => 0,
             Some("1" | "on" | "true" | "yes") => 10,
             Some(s) => s.parse::<usize>().ok().filter(|&n| n >= 2).map_or(0, |n| n.min(32)),
         };
