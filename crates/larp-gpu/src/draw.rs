@@ -2198,7 +2198,9 @@ impl Bits {
 }
 
 /// Single dynamic slots a list takes at a time (`State::single`).
-const SINGLES_AT_ONCE: u32 = 16;
+/// 64 matches one full bitmap word in `HostHeap::dynamic_batch`, cutting
+/// heap-lock acquisitions 4x across the 6 recording threads.
+const SINGLES_AT_ONCE: u32 = 64;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
