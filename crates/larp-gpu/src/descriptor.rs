@@ -57,6 +57,15 @@ struct Placement {
     size: u64,
 }
 
+#[repr(align(64))]
+struct HostFastPtr(std::sync::atomic::AtomicPtr<host::HostHeap>);
+
+impl Default for HostFastPtr {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+    }
+}
+
 #[repr(C)]
 pub(crate) struct Heap {
     object: Object,
@@ -64,6 +73,10 @@ pub(crate) struct Heap {
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
     memory: Option<Memory>,
+    /// Cache-line isolated pointer to the published [`host::HostHeap`] inside
+    /// `self.host`, allowing [`Heap::host`] to return in a single Acquire load
+    /// without touching `OnceLock`, `Arc`, or sharing a cache line with `pending`.
+    host_fast: HostFastPtr,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
@@ -85,7 +98,21 @@ impl Heap {
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
+    #[inline(always)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
+        let ptr = self.host_fast.0.load(std::sync::atomic::Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `host_fast` is published with `Release` only after
+            // `self.host` owns the `Arc<host::HostHeap>`, which stays alive
+            // and immutable for the entire lifetime of `self`.
+            return Some(unsafe { &*ptr });
+        }
+        self.host_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn host_slow(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
             return h.as_deref();
         }
@@ -96,7 +123,8 @@ impl Heap {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
+        let out = self
+            .host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
@@ -111,7 +139,13 @@ impl Heap {
                 }
                 Some(h)
             })
-            .as_deref()
+            .as_deref();
+        if let Some(h) = out {
+            self.host_fast
+                .0
+                .store(std::ptr::from_ref(h).cast_mut(), std::sync::atomic::Ordering::Release);
+        }
+        out
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -147,7 +181,7 @@ const SHADER_VISIBLE: u32 = 1;
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host_fast: Default::default(), host: Default::default(), pending: Default::default() })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -2142,6 +2176,7 @@ pub(crate) extern "system" fn create_heap(
         desc,
         start,
         memory,
+        host_fast: Default::default(),
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
     });
