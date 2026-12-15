@@ -3100,6 +3100,7 @@ fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
+    sub: [u32; 6],
 ) {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
@@ -3123,6 +3124,25 @@ fn record_plane_pass(
     if slice_count == 0 || mip_count == 0 {
         return;
     }
+    let (slices, mips) = if sub == crate::barriers::WHOLE {
+        (0..slice_count, 0..mip_count)
+    } else if sub[1] == 0 {
+        let slice = sub[0] / mip_count;
+        let mip = sub[0] % mip_count;
+        if slice >= slice_count {
+            return;
+        }
+        (slice..slice + 1, mip..mip + 1)
+    } else {
+        let s0 = sub[2].min(slice_count);
+        let s1 = sub[2].saturating_add(sub[3]).min(slice_count);
+        let m0 = sub[0].min(mip_count);
+        let m1 = sub[0].saturating_add(sub[1]).min(mip_count);
+        if s0 >= s1 || m0 >= m1 {
+            return;
+        }
+        (s0..s1, m0..m1)
+    };
     // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
     // SAFETY: an open list and live pass objects (alive for the process).
     unsafe {
@@ -3134,8 +3154,8 @@ fn record_plane_pass(
         );
     }
     let mut last_dims: (u32, u32) = (0, 0);
-    for slice in 0..slice_count {
-        for mip in 0..mip_count {
+    for slice in slices {
+        for mip in mips.clone() {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -13171,6 +13191,9 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        if !twin.colour_asked() {
+            return;
+        }
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
@@ -13193,17 +13216,33 @@ impl HostList {
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
+        let run_colour = twin.colour_asked();
+        let run_plane = twin.plane.is_some() && twin.plane_asked();
+        if !run_colour && !run_plane {
             return;
+        }
+        if run_colour {
+            if !self.twin_copy(depth, twin, sub, false) {
+                return;
+            }
+        } else {
+            self.note_gpu_work();
+            self.holds_twin(twin);
+            self.mark_dirty(DIRTY_NAMED);
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            crate::cardzones::own(self, "layer: depth textures and their twins");
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = twin.plane.as_ref().filter(|_| run_plane) else {
+            return;
+        };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(&self.list, &depth.texture, &plane.texture, sub);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });

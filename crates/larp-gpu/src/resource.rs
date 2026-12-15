@@ -380,13 +380,38 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
-    /// Diagnostics: `colour` and `plane` were handed out for an unordered
-    /// access view or an unordered access barrier ([`twin_resource`],
-    /// [`twin_plane_resource`]) since they were made: what shaders write a
-    /// twin through. For the memory line ([`census`]): twins made with
-    /// their depth texture that nothing ever asked for.
-    #[cfg(feature = "diagnostics")]
+    /// Whether `colour` (`[0]`) and `plane` (`[1]`) have had a host UAV
+    /// created for them (`descriptor/host.rs`). Used both to skip dead
+    /// `twin_in`/`twin_out` copies and plane passes when a plane has no UAV,
+    /// and for diagnostics memory census reporting.
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    #[inline]
+    pub(crate) fn colour_asked(&self) -> bool {
+        self.asked[0].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn plane_asked(&self) -> bool {
+        self.asked[1].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn any_asked(&self) -> bool {
+        self.colour_asked() || self.plane_asked()
+    }
+
+    #[inline]
+    pub(crate) fn mark_colour_asked(&self) {
+        self.asked[0].store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn mark_plane_asked(&self) {
+        self.asked[1].store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl Drop for Twin {
@@ -447,38 +472,34 @@ pub(crate) fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
     }
 }
 
-/// The twin's texture, for the unordered access views of `this`.
+/// The already-created colour twin of `this`, if any UAV has asked for it
+/// (for legacy UAV barriers, without speculatively creating or marking a twin).
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
-    let twin = ensure_twin(this)?;
-    #[cfg(feature = "diagnostics")]
-    twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    let twin = resource(this).host.twin.get()?;
+    if !twin.colour_asked() {
+        return None;
+    }
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
     Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
 }
 
-/// The texture of the twin of the depth plane of `this`, a depth texture
-/// with a stencil plane, for the unordered access views of that plane.
-pub(crate) fn twin_plane_resource<'a>(
+/// The colour twin of `this` (created lazily if needed) for UAV view creation,
+/// together with its `Twin` handle so the caller marks `colour_asked` /
+/// `plane_asked` only for the plane whose UAV format actually fits.
+pub(crate) fn twin_for_uav<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a std::sync::Arc<Twin>> {
     if this.is_null() {
         return None;
     }
-    let twin = ensure_twin(this)?;
-    #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    let _ = ensure_twin(this)?;
+    resource(this).host.twin.get()
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -616,7 +637,6 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
-        #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
 }
