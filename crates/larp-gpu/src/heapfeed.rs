@@ -899,7 +899,16 @@ const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+#[inline(always)]
 fn count(at: usize, n: u64) {
+    // `COUNTS` is read only by `line()` for `tracing::debug!`. Skipping the
+    // global `lock xadd` when debug logging is off avoids cross-core cache-line
+    // bouncing and serializing PCIe write-combining drains right after ReBAR
+    // writes into `FED_MAPPED`.
+    #[cfg(not(test))]
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
@@ -1719,19 +1728,20 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     if !outside_lock() {
         return false;
     }
-    let shards = shards();
-    if shards.is_empty() {
-        return false;
-    }
     #[cfg(feature = "diagnostics")]
     if check_on() {
         return false;
     }
-    // `LARP_HEAP_DIRECT`: the feed's lock orders every mark; a fill that landed
-    // after the caller's check must not leave a shard-queued copy unmarked.
-    if direct::in_use() {
-        return false;
-    }
+    let mapped = FED_MAPPED.load(Ordering::Acquire);
+    let shards = if mapped == 0 {
+        let s = shards();
+        if s.is_empty() {
+            return false;
+        }
+        s
+    } else {
+        &[]
+    };
     let (from, to) = (address.max(start), end.min(stop));
     if from >= to {
         return true;
@@ -1753,7 +1763,6 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         count(REFUSED, 1);
         count(REFUSED + 1, (to - from - kept) as u64);
     }
-    let mapped = FED_MAPPED.load(Ordering::Acquire);
     if mapped != 0 {
         for &(a, b) in pieces {
             // SAFETY: `mapped` is persistently mapped `D3D12_HEAP_TYPE_GPU_UPLOAD`

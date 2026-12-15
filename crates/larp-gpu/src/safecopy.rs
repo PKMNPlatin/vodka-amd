@@ -121,6 +121,8 @@ std::arch::global_asm!(
     "5:",
     "vzeroupper",
     "2:",
+    "test r8, 31",
+    "jz 6f",
     "mov rcx, r8",
     "and rcx, 31",
     "shr rcx, 3",
@@ -128,6 +130,7 @@ std::arch::global_asm!(
     "mov rcx, r8",
     "and rcx, 7",
     "rep movsb",
+    "6:",
     ".globl larp_read_in_place_avx2_end",
     "larp_read_in_place_avx2_end:",
     "xor eax, eax",
@@ -160,20 +163,25 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(always)]
 unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-    static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let avx2 = match HAS_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => {
-            let has = std::arch::is_x86_feature_detected!("avx2");
-            HAS_AVX2.store(if has { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            has
+    #[cfg(target_feature = "avx2")]
+    let avx2 = true;
+    #[cfg(not(target_feature = "avx2"))]
+    let avx2 = {
+        static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        match HAS_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let has = std::arch::is_x86_feature_detected!("avx2");
+                HAS_AVX2.store(if has { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                has
+            }
         }
     };
     // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
-    if avx2 && len >= 64 {
+    if avx2 && len >= 32 {
         unsafe { larp_read_in_place_avx2(dst, src, len) }
     } else {
         unsafe { larp_read_in_place(dst, src, len) }
@@ -181,7 +189,19 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
 fn install() {
+    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if INSTALLED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    install_cold(&INSTALLED);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn install_cold(installed: &std::sync::atomic::AtomicBool) {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -217,6 +237,7 @@ fn install() {
     // faulted on our copy instruction to that routine's failure return.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_fault));
+        installed.store(true, std::sync::atomic::Ordering::Release);
     });
 }
 
