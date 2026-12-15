@@ -531,15 +531,19 @@ fn burst_workers_for(base: usize, primary: usize, ecores: usize) -> usize {
     }
 }
 
-/// Opt in to matching the list translators on busy CPUs (@marquezinii, #1276).
-/// Unset and unknown values keep normal priority without reading translator settings.
+/// Primary DirectStorage workers default to below-normal priority (`-1`) so
+/// background decompression does not preempt title simulation or subrender
+/// threads during crowds (matching `texevents` and `mips`). Explicit
+/// `LARP_DSTORAGE_PRIORITY=normal|0` restores normal priority, and
+/// `match|above|1|on` opts in to matching the list translators (@marquezinii, #1276).
 #[cfg(any(windows, test))]
 fn worker_priority(asked: Option<&str>, translators: impl FnOnce() -> i32) -> i32 {
     let opt_in = ["match", "above", "1", "on"];
-    if asked.map(str::trim).is_some_and(|v| opt_in.iter().any(|s| v.eq_ignore_ascii_case(s))) {
-        translators().max(0)
-    } else {
-        0
+    let normal = ["normal", "0", "off"];
+    match asked.map(str::trim) {
+        Some(v) if opt_in.iter().any(|s| v.eq_ignore_ascii_case(s)) => translators().max(0),
+        Some(v) if normal.iter().any(|s| v.eq_ignore_ascii_case(s)) => 0,
+        _ => -1,
     }
 }
 
@@ -1953,8 +1957,11 @@ mod queue_tests {
     use super::*;
 
     #[test]
-    fn worker_priority_defaults_to_normal() {
-        for asked in [None, Some("normal"), Some("0"), Some("off"), Some(""), Some("unknown")] {
+    fn worker_priority_defaults_to_below_normal_and_accepts_normal() {
+        for asked in [None, Some("below"), Some("-1"), Some(""), Some("unknown")] {
+            assert_eq!(worker_priority(asked, || panic!("no opt-in")), -1);
+        }
+        for asked in [Some("normal"), Some("0"), Some("off"), Some(" NORMAL ")] {
             assert_eq!(worker_priority(asked, || panic!("no opt-in")), 0);
         }
     }

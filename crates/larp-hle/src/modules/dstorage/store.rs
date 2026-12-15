@@ -217,14 +217,24 @@ pub(crate) fn open(dir: PathBuf) {
     let Some(store) = STORE.get() else { return };
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
-        .spawn(move || match load(store, &dir) {
-            Ok(files) => {
-                store.state.store(READY, Release);
-                write(store, files);
+        .spawn(move || {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: pseudo-handle refers to this background cache thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             }
-            Err(error) => {
-                store.fail_startup();
-                tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
+            match load(store, &dir) {
+                Ok(files) => {
+                    store.state.store(READY, Release);
+                    write(store, files);
+                }
+                Err(error) => {
+                    store.fail_startup();
+                    tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
+                }
             }
         });
     if started.is_err() {
