@@ -797,9 +797,10 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Sets of a thread's 4-way [`SHAPE_NUMBERS`] tag cache (512 sets × 4 ways =
-/// 2048 entries = 32 KiB, fitting inside Zen 3 L1D instead of 1 MiB).
-const SHAPE_NUMBERS_SETS: usize = 1 << 9;
+/// Sets of a thread's 4-way [`SHAPE_NUMBERS`] tag cache (128 sets × 4 ways =
+/// 512 entries = 8 KiB, staying within Zen 3's 32 KiB L1D alongside hot stack
+/// and descriptor state instead of thrashing the whole L1D).
+const SHAPE_NUMBERS_SETS: usize = 1 << 7;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -877,17 +878,22 @@ fn shape_cached(shape: &Shape, h: u64) -> Option<u32> {
     let known = SHAPE_NUMBERS.with(|kept| {
         let table = kept.get_table()?;
         let s = &mut table[set];
-        for w in 0..4 {
+        let n0 = s.numbers[0];
+        if n0 != 0 && s.hashes[0] == h {
+            let n = n0 - 1;
+            if shape_at(n as usize).is_some_and(|stored| stored == shape) {
+                return Some(n);
+            }
+        }
+        for w in 1..4 {
             let num_plus_one = s.numbers[w];
             if num_plus_one != 0 && s.hashes[w] == h {
                 let n = num_plus_one - 1;
                 if shape_at(n as usize).is_some_and(|stored| stored == shape) {
-                    if w > 0 {
-                        s.hashes.copy_within(0..w, 1);
-                        s.numbers.copy_within(0..w, 1);
-                        s.hashes[0] = h;
-                        s.numbers[0] = num_plus_one;
-                    }
+                    s.hashes.copy_within(0..w, 1);
+                    s.numbers.copy_within(0..w, 1);
+                    s.hashes[0] = h;
+                    s.numbers[0] = num_plus_one;
                     return Some(n);
                 }
             }
@@ -985,13 +991,10 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// Zeroes struct padding and unused union tail words in a placed view
-/// description so uninitialized stack bytes from the title do not create
-/// distinct [`Shape`] entries for identical views.
-fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
-    let mut out = [0u32; 16];
-    let used = if unordered {
-        match desc[1] {
+#[inline(always)]
+fn placed_desc_used_words(unordered: bool, dim: u32) -> usize {
+    if unordered {
+        match dim {
             1 => 9,  // Buffer (words 0..9; word 9 is tail padding)
             2 => 3,  // Texture1D
             3 => 5,  // Texture1DArray
@@ -1001,7 +1004,7 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
             _ => 10, // Unknown dimension: keep all 10 view words
         }
     } else {
-        match desc[1] {
+        match dim {
             1 => 9,  // Buffer (word 3 padding, words 4..9 fields, word 9 tail padding)
             2 => 7,  // Texture1D
             3 => 9,  // Texture1DArray
@@ -1015,7 +1018,15 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
             11 => 6, // RaytracingAccelerationStructure
             _ => 10, // Unknown dimension: keep all 10 view words
         }
-    };
+    }
+}
+
+/// Zeroes struct padding and unused union tail words in a placed view
+/// description so uninitialized stack bytes from the title do not create
+/// distinct [`Shape`] entries for identical views.
+fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
+    let mut out = [0u32; 16];
+    let used = placed_desc_used_words(unordered, desc[1]);
     out[..used].copy_from_slice(&desc[..used]);
     if !unordered {
         // Alignment padding between Shader4ComponentMapping (offset 8) and the 8-byte-aligned union (offset 16).
@@ -1035,8 +1046,11 @@ fn shape_of_placed(unordered: bool, resource: [u32; 14], desc: &[u32; 16], norma
     if normalized {
         rest[..10].copy_from_slice(&desc[..10]);
     } else {
-        let norm = normalize_placed_desc(unordered, desc);
-        rest[..10].copy_from_slice(&norm[..10]);
+        let used = placed_desc_used_words(unordered, desc[1]);
+        rest[..used].copy_from_slice(&desc[..used]);
+        if !unordered {
+            rest[3] = 0;
+        }
     }
     (
         (unordered, resource, rest),
