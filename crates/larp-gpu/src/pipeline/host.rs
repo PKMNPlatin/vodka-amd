@@ -603,6 +603,14 @@ pub(crate) struct Stage {
     /// It runs the translation that reads every table constant view through the
     /// lists (`Shader::lists_translated`): its pipeline's root SRVs of them passed 64 dwords.
     pub(crate) lists: bool,
+    /// Cached hot flags from `plan` and `translated` so `State::bind` avoids
+    /// chasing `Arc<Plan>` or `Translated` just to test per-stage guards.
+    pub(crate) plan_lists: bool,
+    pub(crate) plan_memory: bool,
+    pub(crate) plan_structures: bool,
+    pub(crate) has_table_used: bool,
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
     /// Cached pointer to the resolved [`Translated`] living inside `self.shader`'s
     /// immutable `OnceLock<Translated>`, avoiding per-draw branch + `Arc` + `OnceLock`
     /// lookups in [`Stage::translated`].
@@ -641,29 +649,32 @@ pub(crate) struct Plan {
     pub(crate) direct: Vec<larp_shader::emit::DirectConstant>,
 }
 
-/// One table of a [`Plan`].
+/// One table of a [`Plan`]. Hot fields checked at the start of
+/// `State::stage_lists` (`slot`, `every_slot`, `indexed`, `halves`) are packed
+/// into Cache Line 0 (`0x00..0x3F`).
+#[repr(C)]
 pub(crate) struct TablePlan {
     pub(crate) slot: u8,
-    /// Its used-resource entries.
-    pub(crate) used: Vec<larp_shader::UsedResource>,
+    /// Every entry's dword is taken as a view's slot alone (`slot_views`).
+    pub(crate) every_slot: bool,
+    /// The views it picks by a root constant (`root_indexed_views`).
+    pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
+    /// The entries the shader moves halves through (`half_views`), in order,
+    /// each once; and their dwords as the shader gives them.
+    pub(crate) halves: Vec<u32>,
     /// The kind the stage names entry k as (its first used-resource entry
     /// there), for k up to the highest entry it names.
     pub(crate) named: Vec<Option<larp_shader::ResourceType>>,
     /// The entries it names, a bit each (entry k: bit k % 64 of word
     /// k / 64): what a bind tests a list's owed entries against.
     pub(crate) named_bits: Vec<u64>,
-    /// The views it picks by a root constant (`root_indexed_views`).
-    pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
-    /// The entries the shader moves halves through (`half_views`), in order,
-    /// each once; and their dwords as the shader gives them.
-    pub(crate) halves: Vec<u32>,
-    pub(crate) half_dwords: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
-    /// `every_slot`: every entry of the table. At the others a buffer
-    /// view's bytes may be named by their place.
+    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64).
+    /// At the others a buffer view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
-    pub(crate) every_slot: bool,
+    pub(crate) half_dwords: Vec<u32>,
+    /// Its used-resource entries.
+    pub(crate) used: Vec<larp_shader::UsedResource>,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -1041,6 +1052,7 @@ impl HostPipeline {
                 let translated = translation(shader, quad, lists, fallback)?;
                 let t = &translated.host;
                 let stage_fallback = fallback && !quad && !lists && shader.translated().is_some_and(|t| t.replaced);
+                let plan = translated.plan();
                 let mut stage = Stage {
                     shader: shader.clone(),
                     user_data: hoisted_user_data[k],
@@ -1052,8 +1064,14 @@ impl HostPipeline {
                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                     heap_structures: !stage_fallback && !lists && crate::shader_replace::heap_structures(&shader.hash),
                     lists,
+                    plan_lists: plan.lists,
+                    plan_memory: plan.memory,
+                    plan_structures: plan.structures,
+                    has_table_used: !plan.table_used.is_empty(),
+                    stores: translated.stores,
+                    stores_by_address: translated.stores_by_address,
                     translated: std::ptr::from_ref(translated),
-                    plan: translated.plan(),
+                    plan,
                 };
                 let dwords = t.user_data_dwords();
                 if dwords > 0 && stage.user_data.is_none() {

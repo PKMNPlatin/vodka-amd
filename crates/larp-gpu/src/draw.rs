@@ -5124,14 +5124,12 @@ impl State {
             None
         };
         for stage in &p.stages {
-            let t = stage.translated();
-            let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
             let _fed = crate::heapfeed::Binding::stage(stage.shader.stage, &stage.shader.hash);
             #[cfg(feature = "diagnostics")]
-            if plan.memory || plan.structures {
+            if stage.plan_memory || stage.plan_structures {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
             if stage.walks_listed {
@@ -5145,30 +5143,32 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
             // (`LARP_DROP_UNBUILT_RT=0` runs it).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            if stage.plan_memory && !stage.plan_structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
-            self.stage_no_stores = !t.stores;
+            let t = stage.translated();
+            let plan = &stage.plan;
+            self.stage_no_stores = !stage.stores;
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
-            let list_view = if plan.lists {
+            let list_view = if stage.plan_lists {
                 self.table_lists(list, t, plan, compute, list_ctx, &mut made)
             } else {
-                #[cfg(feature = "diagnostics")]
-                if !plan.table_used.is_empty() {
+                if stage.has_table_used {
+                    #[cfg(feature = "diagnostics")]
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
+                    self.sampler_tables(list, &plan.table_used, compute);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             self.stage_no_stores = false;
-            if plan.lists && list_view.is_none() {
+            if stage.plan_lists && list_view.is_none() {
                 self.scratch.made = made;
                 once!(
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory, \
@@ -5178,13 +5178,13 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
-            let writes = t.stores;
+            let writes = stage.stores;
             // Title memory by address: what the shader finds it by.
-            let memory = if plan.memory {
+            let memory = if stage.plan_memory {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
-                let writes = writes && t.stores_by_address;
+                let writes = writes && stage.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     self.scratch.made = made;
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
