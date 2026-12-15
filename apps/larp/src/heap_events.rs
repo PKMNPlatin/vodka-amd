@@ -180,11 +180,15 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. On coherent x86-64 desktop CPUs, the title's console `clwb` flush
+/// loop has no CPU-to-CPU visibility effect and only burns cycles plus DRAM
+/// write bandwidth right before `larp-gpu` reads the same cache lines, so
+/// skip calling the original `clwb` loop when its entry matches the verified
+/// `lea rax, [rdx+rcx-1]` writeback stub.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
+        // SAFETY: the function as it was.
+        let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
         return original(address, len);
     }
     if let Some((t, image)) = TABLE.get() {
@@ -199,7 +203,12 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
                 MARKS.job_wrote(i, base, address + len);
             }
         }
+        if t.writeback.entry == [0x48, 0x8D, 0x44, 0x0A, 0xFF] {
+            return address.wrapping_add(len).wrapping_sub(1) as u64;
+        }
     }
+    // SAFETY: fallback for any non-clwb build.
+    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     original(address, len)
 }
 
