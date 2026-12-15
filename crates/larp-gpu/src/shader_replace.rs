@@ -294,15 +294,6 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
-        if nvidia_user_zero_retired(key)
-            && !non_nvidia_graphics_replace_allowed(
-                key.1,
-                larp_shader::emit::host_nvidia(),
-                larp_shader::emit::heap_first_lane_enabled(),
-            )
-        {
-            return None;
-        }
         if key == FACE_RIG && !face_rig_supported(
             larp_shader::emit::host_is_amd(),
             crate::host::on_wine(),
@@ -414,36 +405,9 @@ fn folder() -> Result<PathBuf, String> {
 
 include!("retired_shaders.rs");
 
-/// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a universally retired replacement.
+/// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
-}
-
-/// Whether `key` is a graphics-stage replacement that lacks the #2811 NVIDIA
-/// `USER_ZERO` workaround and must stay disabled on NVIDIA (and on Windows AMD
-/// pixel stages where `heap_first_lane` is required).
-fn nvidia_user_zero_retired(key: ReplacementKey) -> bool {
-    RETIRED_NVIDIA_USER_ZERO.iter().any(|entry| {
-        entry
-            .split_once('.')
-            .is_some_and(|(h, s)| s == key.1 && ReplacementHash::parse(h) == Some(key.0))
-    })
-}
-
-/// `LARP_AMD_GRAPHICS_REPLACE`: default on (`1`); set `0`/`off` to force the
-/// 11 NVIDIA-`USER_ZERO`-retired graphics replacements back off on AMD/non-NVIDIA.
-fn non_nvidia_graphics_replace_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_AMD_GRAPHICS_REPLACE").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE")
-        )
-    })
-}
-
-fn non_nvidia_graphics_replace_allowed(stage: &str, nvidia: bool, heap_first_lane: bool) -> bool {
-    non_nvidia_graphics_replace_enabled() && !nvidia && !(stage == "pixel" && heap_first_lane)
 }
 
 fn read(dir: &Path) -> Result<Replacements, String> {
@@ -1272,18 +1236,6 @@ mod tests {
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
-        // NVIDIA-only USER_ZERO graphics replacements are not universally retired.
-        assert!(!retired("456f02b52910aabc.pixel.dxil"));
-        assert!(!retired("e732a8b4bea4c0dd.vertex.dxil"));
-        let dof_ps = (ReplacementHash::parse("456f02b52910aabc").unwrap(), "pixel");
-        let dof_vs = (ReplacementHash::parse("e732a8b4bea4c0dd").unwrap(), "vertex");
-        assert!(nvidia_user_zero_retired(dof_ps));
-        assert!(nvidia_user_zero_retired(dof_vs));
-        assert!(!non_nvidia_graphics_replace_allowed("pixel", true, false));
-        assert!(!non_nvidia_graphics_replace_allowed("vertex", true, false));
-        assert!(!non_nvidia_graphics_replace_allowed("pixel", false, true));
-        assert!(non_nvidia_graphics_replace_allowed("vertex", false, true));
-        assert!(non_nvidia_graphics_replace_allowed("pixel", false, false));
     }
 
     #[test]

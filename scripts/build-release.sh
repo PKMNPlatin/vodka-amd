@@ -154,8 +154,8 @@ $viLauncherOnly || assertBuildId vodka-launcher.exe "$(buildIds "$launcherExecut
 # build.rs writes shader output below the checkout, whatever the target directory
 shaderSource="$repository/shaders/replace"
 shaderOutput="$repository/target/shader-replace"
-# RETIRED replacements (crates/larp-gpu/src/retired_shaders.rs) stay out of clean installs (#227)
-retired="$(sed -n '/^const RETIRED: &\[&str\] = &\[/,/\];/p' "$repository/crates/larp-gpu/src/retired_shaders.rs" |
+# RETIRED replacements (crates/larp-gpu/src/shader_replace.rs) stay out of clean installs (#227)
+retired="$(sed -n '/const RETIRED: &\[&str\] = &\[/,/\];/p' "$repository/crates/larp-gpu/src/shader_replace.rs" |
     grep -oE '"[0-9a-f]{16}\.(compute|pixel|vertex|mesh)"' | tr -d '"' || true)"
 latestInclude="$(find "$repository/shaders" -type f \( -name '*.hlsli' -o -name '*.h' \) -printf '%T@ %p\n' |
     sort -n | tail -1 | cut -d' ' -f2-)"
