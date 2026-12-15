@@ -149,11 +149,10 @@ impl Config {
             for part in spec.split([',', ';', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
                 match part.to_ascii_lowercase().as_str() {
                     "1" | "on" | "all" | "true" => {
-                        // Pure-CPU subsystems only: `tables`, `ring`, `render`, and `readback`
-                        // interact with `larp`'s own `subrender` array moves, `descriptor_tables`,
-                        // and `constant_uploads` hooks and stay off unless explicitly opted in.
+                        // Pure-CPU subsystems + audited constant-ring allocator (`ring`):
+                        // `tables`, `render`, and `readback` stay off unless opted in.
                         cfg.tables = false;
-                        cfg.ring = false;
+                        cfg.ring = true;
                         cfg.readback = 0;
                         cfg.sync = true;
                         cfg.render = false;
@@ -883,7 +882,7 @@ mod tests {
             Config::parse(Some("1"), None, None, None, None, None, None, None, None, None, None, None, None, None),
             Config {
                 tables: false,
-                ring: false,
+                ring: true,
                 readback: 0,
                 sync: true,
                 render: false,
