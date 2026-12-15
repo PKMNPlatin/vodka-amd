@@ -120,7 +120,6 @@ else
     else
         targetCpu="$(detectHostCpu)"
     fi
-    printf 'Building vodka.exe with target-cpu=%s\n' "$targetCpu"
 
     # clang-cl wants the target feature for intrinsics MSVC allows anywhere; x86-64-v3 is required anyway
     # (CL, not _CL_: clang-cl appends _CL_ after cc-rs's "--")
@@ -134,7 +133,76 @@ else
         ltoMode="fat"
         codegenUnits="1"
     fi
-    (cd "$repository" && env -u CARGO_ENCODED_RUSTFLAGS DXC="$dxc" RUSTFLAGS="-C target-cpu=$targetCpu" \
+
+    # Optional LLVM PGO (set PGO_GEN=1 for a training build, or drop/merge profiles under pgo/).
+    # Normal zero-flag builds auto-merge pgo/raw/*.profraw into pgo/vodka.profdata and auto-enable
+    # -C profile-use whenever profile data is present (set PGO_USE=0 to disable).
+    pgoDir="$repository/pgo"
+    pgoRawDir="${PGO_RAW_DIR:-$pgoDir/raw}"
+    pgoData="${PGO_USE:-$pgoDir/vodka.profdata}"
+    rustFlags="-C target-cpu=$targetCpu"
+    pgoMode="off"
+    pgoEnv=()
+
+    findLlvmProfdata() {
+        local sysroot tool
+        sysroot="$(cd "$repository" && rustc --print sysroot)"
+        tool="$(find "$sysroot/lib/rustlib" -maxdepth 3 -name llvm-profdata -type f -executable 2>/dev/null | head -n 1 || true)"
+        if [ -n "$tool" ]; then
+            printf '%s\n' "$tool"
+        elif command -v llvm-profdata >/dev/null 2>&1; then
+            command -v llvm-profdata
+        fi
+    }
+
+    if [ "${PGO_GEN:-0}" = "1" ]; then
+        mkdir -p "$pgoRawDir"
+        if [ "${PGO_KEEP_RAW:-0}" != "1" ]; then
+            rm -f -- "$pgoRawDir"/*.profraw
+        fi
+        pgoRawWin="Z:${pgoRawDir//\//\\}"
+        rustFlags="$rustFlags -C profile-generate=$pgoRawWin --cfg vodka_pgo_gen"
+        pgoEnv=(VODKA_PGO_RAW_WIN_DIR="$pgoRawWin")
+        pgoMode="generate ($pgoRawDir)"
+    elif [ "$pgoData" != "0" ] && [ "$pgoData" != "off" ] && [ "$pgoData" != "none" ]; then
+        shopt -s nullglob
+        rawProfiles=("$pgoRawDir"/*.profraw)
+        shopt -u nullglob
+        if [ ${#rawProfiles[@]} -gt 0 ] && [ "$pgoData" = "$pgoDir/vodka.profdata" ]; then
+            needsMerge=false
+            if [ ! -f "$pgoData" ]; then
+                needsMerge=true
+            else
+                for raw in "${rawProfiles[@]}"; do
+                    if [ "$raw" -nt "$pgoData" ]; then
+                        needsMerge=true
+                        break
+                    fi
+                done
+            fi
+            if $needsMerge; then
+                llvmProfdata="$(findLlvmProfdata)"
+                [ -n "$llvmProfdata" ] || fail "found ${#rawProfiles[@]} PGO .profraw file(s) in '$pgoRawDir' but llvm-profdata was not found (run: rustup component add llvm-tools)"
+                mkdir -p "$pgoDir"
+                printf 'Merging %d PGO profile(s) into %s...\n' "${#rawProfiles[@]}" "$pgoData"
+                "$llvmProfdata" merge -o "$pgoData" "${rawProfiles[@]}"
+            fi
+        fi
+        if [ -f "$pgoData" ]; then
+            rustFlags="$rustFlags -C profile-use=$pgoData -C llvm-args=-pgo-warn-missing-function"
+            pgoMode="use ($pgoData)"
+        elif [ -n "${PGO_USE:-}" ]; then
+            fail "PGO_USE profile not found at '$pgoData'"
+        fi
+    fi
+
+    printf 'Building vodka.exe with target-cpu=%s, lto=%s, cgu=%s, pgo=%s\n' \
+        "$targetCpu" "$ltoMode" "$codegenUnits" "$pgoMode"
+    if [ "${PGO_GEN:-0}" = "1" ]; then
+        printf 'NOTE: Instrumented PGO training build. Play in-game (~30-60s), exit cleanly, then re-run %s without PGO_GEN to auto-merge and build the final PGO+Fat-LTO release.\n' "$0"
+    fi
+
+    (cd "$repository" && env -u CARGO_ENCODED_RUSTFLAGS "${pgoEnv[@]}" DXC="$dxc" RUSTFLAGS="$rustFlags" \
         CARGO_TARGET_DIR="$targetDir" CARGO_PROFILE_RELEASE_LTO="$ltoMode" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$codegenUnits" \
         VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked -p larp --target "$triple")
 

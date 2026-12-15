@@ -71,6 +71,22 @@ fn tune_allocator() {
     }
 }
 
+/// In `PGO_GEN=1` training builds, periodically snapshots LLVM PGO counters to
+/// disk every 30 s so a sudden crash or external kill still leaves a usable
+/// `.profraw` file alongside the final flush before `TerminateProcess`.
+#[allow(unexpected_cfgs)]
+fn start_pgo_periodic_flush() {
+    #[cfg(vodka_pgo_gen)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("larp-pgo-flush".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                larp_hle::modules::lifecycle::flush_pgo();
+            });
+    }
+}
+
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
 /// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
 #[used]
@@ -356,6 +372,7 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                start_pgo_periodic_flush();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

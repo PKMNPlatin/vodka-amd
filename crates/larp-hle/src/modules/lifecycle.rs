@@ -317,11 +317,33 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Flushes LLVM PGO counters before `TerminateProcess` bypasses CRT `atexit`
+/// (and from the 30 s periodic snapshot thread). Serialized so concurrent
+/// flushes never hit Windows file-sharing conflicts on the `.profraw` file.
+/// Compiled to a no-op outside `PGO_GEN=1` training builds.
+#[allow(unexpected_cfgs)]
+pub fn flush_pgo() {
+    #[cfg(vodka_pgo_gen)]
+    {
+        static FLUSH_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = option_env!("VODKA_PGO_RAW_WIN_DIR") {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: flushed LLVM profile counters");
+    }
+}
+
 fn end() {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    flush_pgo();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
