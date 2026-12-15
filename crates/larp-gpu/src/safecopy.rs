@@ -135,26 +135,61 @@ std::arch::global_asm!(
     ".seh_proc larp_read_in_place_avx2",
     "larp_read_in_place_avx2:",
     ".seh_endprologue",
+    ".globl larp_read_in_place_avx2_at",
+    "larp_read_in_place_avx2_at:",
+    "cmp r8, 128",
+    "jb 3f",
+    // Align `dst` (`rcx`) to 32 bytes so every 32 B store stays within a single
+    // cache line / WC write-combining buffer (overlapping head copy is safe for len >= 128).
+    "test rcx, 31",
+    "jz 1f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "mov rax, rcx",
+    "and rax, 31",
+    "mov r10, 32",
+    "sub r10, rax",
+    "add rcx, r10",
+    "add rdx, r10",
+    "sub r8, r10",
+    "1:",
     "mov r9, r8",
     "shr r9, 7",
     "jz 3f",
-    ".globl larp_read_in_place_avx2_at",
-    "larp_read_in_place_avx2_at:",
+    // For >= 64 KiB transfers (large streaming / upload refreshes), non-temporal
+    // stores avoid Read-For-Ownership DRAM traffic and preserve L3 cache capacity.
+    "cmp r8, 65536",
+    "jae 2f",
+    ".p2align 4",
     "4:",
-    "prefetcht0 [rdx + 256]",
-    "prefetcht0 [rdx + 320]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
     "vmovdqu ymm3, ymmword ptr [rdx + 96]",
-    "vmovdqu ymmword ptr [rcx], ymm0",
-    "vmovdqu ymmword ptr [rcx + 32], ymm1",
-    "vmovdqu ymmword ptr [rcx + 64], ymm2",
-    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
     "add rdx, 128",
     "add rcx, 128",
     "dec r9",
     "jnz 4b",
+    "jmp 3f",
+    ".p2align 4",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "dec r9",
+    "jnz 2b",
+    "sfence",
     "3:",
     "test r8, 64",
     "jz 5f",
@@ -214,6 +249,7 @@ std::arch::global_asm!(
     "ret",
     ".globl larp_read_in_place_avx2_fault",
     "larp_read_in_place_avx2_fault:",
+    "sfence",
     "vzeroupper",
     "mov eax, 1",
     "ret",
@@ -577,5 +613,51 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_known_avx2_matches_across_alignments_and_nt_threshold() {
+        let max_len = 131_079usize;
+        let mut src_buf = vec![0u8; max_len + 64];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 3) ^ 0xa5) & 0xff) as u8;
+        }
+        let mut dst_buf = vec![0x5cu8; max_len + 128];
+
+        let lens = [
+            0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 95, 127, 128, 129, 159, 160, 255, 257, 4097,
+            65_535, 65_536, 65_537, 65_600, 131_079,
+        ];
+        for dst_off in [0usize, 1, 3, 15, 16, 31, 32] {
+            for src_off in [0usize, 5, 16, 31] {
+                for &len in &lens {
+                    let guard_before = dst_off + 32;
+                    dst_buf[guard_before - 1] = 0xee;
+                    dst_buf[guard_before + len] = 0xdd;
+                    dst_buf[guard_before..guard_before + len].fill(0x5c);
+
+                    let ok = unsafe {
+                        copy_known(
+                            src_buf.as_ptr().add(src_off),
+                            dst_buf.as_mut_ptr().add(guard_before),
+                            len,
+                        )
+                    };
+                    assert!(ok, "copy_known failed dst_off={dst_off} src_off={src_off} len={len}");
+                    assert_eq!(dst_buf[guard_before - 1], 0xee, "underflow dst_off={dst_off} len={len}");
+                    assert_eq!(dst_buf[guard_before + len], 0xdd, "overflow dst_off={dst_off} len={len}");
+                    assert_eq!(
+                        &dst_buf[guard_before..guard_before + len],
+                        &src_buf[src_off..src_off + len],
+                        "data mismatch dst_off={dst_off} src_off={src_off} len={len}"
+                    );
+                }
+            }
+        }
     }
 }
