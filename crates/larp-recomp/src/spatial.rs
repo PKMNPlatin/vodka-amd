@@ -2220,7 +2220,8 @@ impl Qts {
     };
 }
 
-/// Hamilton quaternion product `a * b` (`[x, y, z, w]`).
+/// Hamilton quaternion product `a * b` (`[x, y, z, w]`) — scalar reference / non-x86 fallback.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 #[inline(always)]
 fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [
@@ -2231,8 +2232,8 @@ fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Rotates 3D vector `v` by unit quaternion `q` (`v + 2*qw*(q.xyz x v) + q.xyz x (2*(q.xyz x v))`).
-/// Preserves lane 3 (`v[3]`) identically to the game's `vshufps` cross-product path.
+/// Rotates 3D vector `v` by unit quaternion `q` — scalar reference / non-x86 fallback.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 #[inline(always)]
 fn quat_rotate_vec(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
     let cx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
@@ -2246,8 +2247,8 @@ fn quat_rotate_vec(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Composes `parent * local` in QTS representation, matching `+0x4da5879`,
-/// `+0x4da5eb4`, and `+0x4da4ef5`.
+/// Composes `parent * local` in QTS representation — scalar reference / non-x86 fallback.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 #[inline(always)]
 fn compose_qts(parent: Qts, local: Qts) -> Qts {
     let scaled_t = [
@@ -2273,7 +2274,117 @@ fn compose_qts(parent: Qts, local: Qts) -> Qts {
     Qts { q: out_q, t: out_t, s: out_s }
 }
 
-/// Loads a 48-byte aligned QTS transform directly into registers.
+/// Native `__m128` QTS transform keeping all 3 vectors in XMM registers so
+/// LLVM emits packed AVX+FMA `compose_qts` with zero scalarization or stack spills.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct QtsSimd {
+    q: std::arch::x86_64::__m128,
+    t: std::arch::x86_64::__m128,
+    s: std::arch::x86_64::__m128,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn qts_identity_simd() -> QtsSimd {
+    use std::arch::x86_64::{_mm_set_ps, _mm_set1_ps, _mm_setzero_ps};
+    QtsSimd {
+        q: _mm_set_ps(1.0, 0.0, 0.0, 0.0),
+        t: _mm_setzero_ps(),
+        s: _mm_set1_ps(1.0),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn load_qts_simd(ptr: *const u8) -> QtsSimd {
+    use std::arch::x86_64::_mm_loadu_ps;
+    unsafe {
+        let p = ptr as *const f32;
+        QtsSimd { q: _mm_loadu_ps(p), t: _mm_loadu_ps(p.add(4)), s: _mm_loadu_ps(p.add(8)) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn store_qts_simd(ptr: *mut u8, v: QtsSimd) {
+    use std::arch::x86_64::_mm_storeu_ps;
+    unsafe {
+        let p = ptr as *mut f32;
+        _mm_storeu_ps(p, v.q);
+        _mm_storeu_ps(p.add(4), v.t);
+        _mm_storeu_ps(p.add(8), v.s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn stream_store_qts_simd(ptr: *mut u8, v: QtsSimd) {
+    use std::arch::x86_64::_mm_stream_ps;
+    unsafe {
+        let p = ptr as *mut f32;
+        _mm_stream_ps(p, v.q);
+        _mm_stream_ps(p.add(4), v.t);
+        _mm_stream_ps(p.add(8), v.s);
+    }
+}
+
+/// Packed AVX+FMA `compose_qts(parent, local)` matching `+0x4da5879`,
+/// `+0x4da5eb4`, and `+0x4da4ef5` with zero scalar FP ops or stack spills.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn compose_qts_simd(parent: QtsSimd, local: QtsSimd) -> QtsSimd {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_blend_ps, _mm_castpd_ps, _mm_castps_pd, _mm_fmadd_ps, _mm_fnmadd_ps,
+        _mm_mul_ps, _mm_set1_ps, _mm_shuffle_pd, _mm_shuffle_ps, _mm_xor_ps,
+    };
+    let pq = parent.q;
+    let ps = parent.s;
+    let lq = local.q;
+
+    let v = _mm_mul_ps(ps, local.t);
+    let out_s = _mm_mul_ps(ps, local.s);
+
+    // Quaternion vector rotation: `v + parent.t + 2*pq.w*(pq.xyz x v) + pq.xyz x (2*(pq.xyz x v))`
+    let q_yzx = _mm_shuffle_ps::<0xc9>(pq, pq);
+    let q_zxy = _mm_shuffle_ps::<0xd2>(pq, pq);
+    let v_zxy = _mm_shuffle_ps::<0xd2>(v, v);
+    let v_yzx = _mm_shuffle_ps::<0xc9>(v, v);
+    let c = _mm_fnmadd_ps(q_zxy, v_yzx, _mm_mul_ps(q_yzx, v_zxy));
+    let c2 = _mm_add_ps(c, c);
+    let c2_zxy = _mm_shuffle_ps::<0xd2>(c2, c2);
+    let c2_yzx = _mm_shuffle_ps::<0xc9>(c2, c2);
+    let qxc2 = _mm_fnmadd_ps(q_zxy, c2_yzx, _mm_mul_ps(q_yzx, c2_zxy));
+    let pw = _mm_shuffle_ps::<0xff>(pq, pq);
+    let out_t = _mm_add_ps(_mm_fmadd_ps(pw, c2, _mm_add_ps(v, parent.t)), qxc2);
+
+    // Hamilton product `pq * lq`
+    let neg_lq = _mm_xor_ps(lq, _mm_set1_ps(-0.0f32));
+    let px = _mm_shuffle_ps::<0x00>(pq, pq);
+    let py = _mm_shuffle_ps::<0x55>(pq, pq);
+    let pz = _mm_shuffle_ps::<0xaa>(pq, pq);
+
+    let bx_tmp = _mm_blend_ps::<0x0a>(neg_lq, lq); // [-x, y, -z, w]
+    let bx = _mm_shuffle_ps::<0x1b>(bx_tmp, bx_tmp); // [w, -z, y, -x]
+    let by = _mm_castpd_ps(_mm_shuffle_pd::<0x01>(_mm_castps_pd(lq), _mm_castps_pd(neg_lq))); // [z, w, -x, -y]
+    let bz_tmp = _mm_blend_ps::<0x09>(neg_lq, lq); // [x, -y, -z, w]
+    let bz = _mm_shuffle_ps::<0xb1>(bz_tmp, bz_tmp); // [-y, x, w, -z]
+
+    let mut out_q = _mm_mul_ps(pw, lq);
+    out_q = _mm_fmadd_ps(px, bx, out_q);
+    out_q = _mm_fmadd_ps(py, by, out_q);
+    out_q = _mm_fmadd_ps(pz, bz, out_q);
+
+    QtsSimd { q: out_q, t: out_t, s: out_s }
+}
+
+/// Loads a 48-byte aligned QTS transform directly into registers (scalar/tests).
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 #[inline(always)]
 unsafe fn load_qts(ptr: *const u8) -> Qts {
     unsafe {
@@ -2282,7 +2393,8 @@ unsafe fn load_qts(ptr: *const u8) -> Qts {
     }
 }
 
-/// Stores a 48-byte aligned QTS transform.
+/// Stores a 48-byte aligned QTS transform (scalar/tests).
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 #[inline(always)]
 unsafe fn store_qts(ptr: *mut u8, v: Qts) {
     unsafe {
@@ -2323,34 +2435,144 @@ unsafe fn skel_direct_parent(skel: *const u8, split: i32, bone_idx: i32) -> i32 
     }
 }
 
-/// Converts relative rigid+scale matrix `M_a_inv * M_b` into QTS (`+0x4da5b7d..+0x4da5e61`
-/// and `+0x4da51ef..+0x4da54c9`).
-///
-/// Improvements over the original binary:
-/// 1. Replaces 4× `vhaddps`, 3× `vrsqrtps+NR`, and a redundant `vrcpps+NR`
-///    (which literally computed `1 / (1 / sqrt(sq))` to recover `scale`!) with
-///    direct `sqrt` + single scalar branch-selected Shepperd quaternion extraction
-///    (zero speculative NaNs, one normalization instead of two).
-/// 2. Avoids spilling all 10 callee-saved XMM registers (`160 B`).
+/// Packed AVX+FMA `M_a_inv * M_b -> QtsSimd` (zero `vhaddps`, zero `vrcpps+NR`,
+/// single branch-selected Shepperd quaternion normalization).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn mat4_relative_to_qts_simd(m_a: *const [f32; 4], m_b: *const [f32; 4]) -> QtsSimd {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_broadcast_ss, _mm_cvtss_f32, _mm_div_ps, _mm_fmadd_ps, _mm_fnmsub_ps,
+        _mm_loadu_ps, _mm_mul_ps, _mm_set_ps, _mm_set1_ps, _mm_setzero_ps, _mm_shuffle_ps,
+        _mm_sqrt_ps, _mm_storeu_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
+    };
+    unsafe {
+        let pa = m_a as *const f32;
+        let pb = m_b as *const f32;
+        let a0 = _mm_loadu_ps(pa);
+        let a1 = _mm_loadu_ps(pa.add(4));
+        let a2 = _mm_loadu_ps(pa.add(8));
+        let zero = _mm_setzero_ps();
+
+        // Transpose 3×3 `A` into columns `c0, c1, c2`
+        let t0 = _mm_unpacklo_ps(a0, a2);
+        let t1 = _mm_unpacklo_ps(a1, zero);
+        let t2 = _mm_unpackhi_ps(a0, a2);
+        let t3 = _mm_unpackhi_ps(a1, zero);
+        let c0 = _mm_unpacklo_ps(t0, t1);
+        let c1 = _mm_unpackhi_ps(t0, t1);
+        let c2 = _mm_unpacklo_ps(t2, t3);
+
+        // neg_t_a = -(c0 * a3.x + c1 * a3.y + c2 * a3.z)
+        let ax3 = _mm_broadcast_ss(&*pa.add(12));
+        let ay3 = _mm_broadcast_ss(&*pa.add(13));
+        let az3 = _mm_broadcast_ss(&*pa.add(14));
+        let neg_t = _mm_fnmsub_ps(c2, az3, _mm_fmadd_ps(c1, ay3, _mm_mul_ps(c0, ax3)));
+
+        let b0 = _mm_loadu_ps(pb);
+        let b1 = _mm_loadu_ps(pb.add(4));
+        let b2 = _mm_loadu_ps(pb.add(8));
+        let b3 = _mm_loadu_ps(pb.add(12));
+
+        let m0 = _mm_fmadd_ps(
+            b2,
+            _mm_shuffle_ps::<0x00>(a2, a2),
+            _mm_fmadd_ps(b1, _mm_shuffle_ps::<0x00>(a1, a1), _mm_mul_ps(b0, _mm_shuffle_ps::<0x00>(a0, a0))),
+        );
+        let m1 = _mm_fmadd_ps(
+            b2,
+            _mm_shuffle_ps::<0x55>(a2, a2),
+            _mm_fmadd_ps(b1, _mm_shuffle_ps::<0x55>(a1, a1), _mm_mul_ps(b0, _mm_shuffle_ps::<0x55>(a0, a0))),
+        );
+        let m2 = _mm_fmadd_ps(
+            b2,
+            _mm_shuffle_ps::<0xaa>(a2, a2),
+            _mm_fmadd_ps(b1, _mm_shuffle_ps::<0xaa>(a1, a1), _mm_mul_ps(b0, _mm_shuffle_ps::<0xaa>(a0, a0))),
+        );
+        let t_rel = _mm_fmadd_ps(
+            b2,
+            _mm_shuffle_ps::<0xaa>(neg_t, neg_t),
+            _mm_fmadd_ps(b1, _mm_shuffle_ps::<0x55>(neg_t, neg_t), _mm_fmadd_ps(b0, _mm_shuffle_ps::<0x00>(neg_t, neg_t), b3)),
+        );
+
+        // Transpose `(m0, m1, m2)` to compute `[|m0|^2, |m1|^2, |m2|^2, 0]`
+        let u0 = _mm_unpacklo_ps(m0, m2);
+        let u1 = _mm_unpacklo_ps(m1, zero);
+        let u2 = _mm_unpackhi_ps(m0, m2);
+        let u3 = _mm_unpackhi_ps(m1, zero);
+        let mc0 = _mm_unpacklo_ps(u0, u1);
+        let mc1 = _mm_unpackhi_ps(u0, u1);
+        let mc2 = _mm_unpacklo_ps(u2, u3);
+        let sq = _mm_fmadd_ps(mc2, mc2, _mm_fmadd_ps(mc1, mc1, _mm_mul_ps(mc0, mc0)));
+
+        let mut sq_arr = [0.0f32; 4];
+        _mm_storeu_ps(sq_arr.as_mut_ptr(), sq);
+        if sq_arr[0] * sq_arr[0] + sq_arr[1] * sq_arr[1] + sq_arr[2] * sq_arr[2] == 0.0 {
+            return QtsSimd { q: _mm_set_ps(1.0, 0.0, 0.0, 0.0), t: t_rel, s: zero };
+        }
+
+        let scale = _mm_sqrt_ps(sq);
+        let inv_scale = _mm_div_ps(_mm_set1_ps(1.0), scale);
+        let r0 = _mm_mul_ps(m0, _mm_shuffle_ps::<0x00>(inv_scale, inv_scale));
+        let r1 = _mm_mul_ps(m1, _mm_shuffle_ps::<0x55>(inv_scale, inv_scale));
+        let r2 = _mm_mul_ps(m2, _mm_shuffle_ps::<0xaa>(inv_scale, inv_scale));
+
+        let mut a_r0 = [0.0f32; 4];
+        let mut a_r1 = [0.0f32; 4];
+        let mut a_r2 = [0.0f32; 4];
+        _mm_storeu_ps(a_r0.as_mut_ptr(), r0);
+        _mm_storeu_ps(a_r1.as_mut_ptr(), r1);
+        _mm_storeu_ps(a_r2.as_mut_ptr(), r2);
+
+        let trace = a_r0[0] + a_r1[1] + a_r2[2];
+        let raw_q = if trace > 0.0 {
+            _mm_set_ps(1.0 + trace, a_r0[1] - a_r1[0], a_r2[0] - a_r0[2], a_r1[2] - a_r2[1])
+        } else if a_r0[0] < a_r2[2] && a_r1[1] < a_r2[2] {
+            _mm_set_ps(a_r0[1] - a_r1[0], 1.0 - a_r0[0] - a_r1[1] + a_r2[2], a_r1[2] + a_r2[1], a_r2[0] + a_r0[2])
+        } else if a_r0[0] < a_r1[1] {
+            _mm_set_ps(a_r2[0] - a_r0[2], a_r1[2] + a_r2[1], 1.0 - a_r0[0] + a_r1[1] - a_r2[2], a_r0[1] + a_r1[0])
+        } else {
+            _mm_set_ps(a_r1[2] - a_r2[1], a_r2[0] + a_r0[2], a_r0[1] + a_r1[0], 1.0 + a_r0[0] - a_r1[1] - a_r2[2])
+        };
+
+        let q2 = _mm_mul_ps(raw_q, raw_q);
+        let q2_s1 = _mm_add_ps(q2, _mm_shuffle_ps::<0x4e>(q2, q2));
+        let q2_sum = _mm_add_ps(q2_s1, _mm_shuffle_ps::<0xb1>(q2_s1, q2_s1));
+        let inv_q = 1.0f32 / _mm_cvtss_f32(q2_sum).sqrt();
+        let q = _mm_mul_ps(raw_q, _mm_set1_ps(inv_q));
+        let s = _mm_set_ps(0.0, sq_arr[2].sqrt(), sq_arr[1].sqrt(), sq_arr[0].sqrt());
+
+        QtsSimd { q, t: t_rel, s }
+    }
+}
+
+/// Scalar fallback / unit-test entry for `mat4_relative_to_qts`.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 #[inline(always)]
 unsafe fn mat4_relative_to_qts(m_a: *const [f32; 4], m_b: *const [f32; 4]) -> Qts {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma") {
+            let mut out = Qts::IDENTITY;
+            unsafe {
+                let s = mat4_relative_to_qts_simd(m_a, m_b);
+                store_qts_simd(&mut out as *mut Qts as *mut u8, s);
+            }
+            return out;
+        }
+    }
     unsafe {
         let a0 = *m_a;
         let a1 = *m_a.add(1);
         let a2 = *m_a.add(2);
         let a3 = *m_a.add(3);
-
         let b0 = *m_b;
         let b1 = *m_b.add(1);
         let b2 = *m_b.add(2);
         let b3 = *m_b.add(3);
-
-        // neg_t_a = -A^T * a3
         let ntx = -(a0[0] * a3[0] + a0[1] * a3[1] + a0[2] * a3[2]);
         let nty = -(a1[0] * a3[0] + a1[1] * a3[1] + a1[2] * a3[2]);
         let ntz = -(a2[0] * a3[0] + a2[1] * a3[1] + a2[2] * a3[2]);
-
-        // M_rel rows = A^T * B
         let m0 = [
             a0[0] * b0[0] + a1[0] * b1[0] + a2[0] * b2[0],
             a0[0] * b0[1] + a1[0] * b1[1] + a2[0] * b2[1],
@@ -2375,35 +2597,17 @@ unsafe fn mat4_relative_to_qts(m_a: *const [f32; 4], m_b: *const [f32; 4]) -> Qt
             b3[2] + ntx * b0[2] + nty * b1[2] + ntz * b2[2],
             b3[3] + ntx * b0[3] + nty * b1[3] + ntz * b2[3],
         ];
-
         let sq0 = m0[0] * m0[0] + m0[1] * m0[1] + m0[2] * m0[2];
         let sq1 = m1[0] * m1[0] + m1[1] * m1[1] + m1[2] * m1[2];
         let sq2 = m2[0] * m2[0] + m2[1] * m2[1] + m2[2] * m2[2];
-
         if sq0 * sq0 + sq1 * sq1 + sq2 * sq2 == 0.0 {
             return Qts { q: [0.0, 0.0, 0.0, 1.0], t: t_rel, s: [0.0, 0.0, 0.0, 0.0] };
         }
-
-        let s0 = sq0.sqrt();
-        let s1 = sq1.sqrt();
-        let s2 = sq2.sqrt();
-        let inv0 = 1.0 / s0;
-        let inv1 = 1.0 / s1;
-        let inv2 = 1.0 / s2;
-
-        let r0x = m0[0] * inv0;
-        let r0y = m0[1] * inv0;
-        let r0z = m0[2] * inv0;
-        let r1x = m1[0] * inv1;
-        let r1y = m1[1] * inv1;
-        let r1z = m1[2] * inv1;
-        let r2x = m2[0] * inv2;
-        let r2y = m2[1] * inv2;
-        let r2z = m2[2] * inv2;
-
-        // Branch-selected Shepperd quaternion extraction matching `+0x4da5d0c..+0x4da5e55`.
-        // Since the positive scale `0.5 / sqrt(t)` cancels under final unit normalization,
-        // normalizing the chosen candidate directly achieves identical direction with one sqrt.
+        let (s0, s1, s2) = (sq0.sqrt(), sq1.sqrt(), sq2.sqrt());
+        let (inv0, inv1, inv2) = (1.0 / s0, 1.0 / s1, 1.0 / s2);
+        let (r0x, r0y, r0z) = (m0[0] * inv0, m0[1] * inv0, m0[2] * inv0);
+        let (r1x, r1y, r1z) = (m1[0] * inv1, m1[1] * inv1, m1[2] * inv1);
+        let (r2x, r2y, r2z) = (m2[0] * inv2, m2[1] * inv2, m2[2] * inv2);
         let trace = r0x + r1y + r2z;
         let raw_q = if trace > 0.0 {
             [r1z - r2y, r2x - r0z, r0y - r1x, 1.0 + trace]
@@ -2415,17 +2619,25 @@ unsafe fn mat4_relative_to_qts(m_a: *const [f32; 4], m_b: *const [f32; 4]) -> Qt
             [1.0 + r0x - r1y - r2z, r0y + r1x, r2x + r0z, r1z - r2y]
         };
         let inv_q = 1.0 / (raw_q[0] * raw_q[0] + raw_q[1] * raw_q[1] + raw_q[2] * raw_q[2] + raw_q[3] * raw_q[3]).sqrt();
-        let q = [raw_q[0] * inv_q, raw_q[1] * inv_q, raw_q[2] * inv_q, raw_q[3] * inv_q];
-
-        Qts { q, t: t_rel, s: [s0, s1, s2, 0.0] }
+        Qts {
+            q: [raw_q[0] * inv_q, raw_q[1] * inv_q, raw_q[2] * inv_q, raw_q[3] * inv_q],
+            t: t_rel,
+            s: [s0, s1, s2, 0.0],
+        }
     }
 }
 
-/// Core of `ANIM_ComposeRelativeBoneQuatTransform` (`+0x4da5ae0`), shared with
-/// `ANIM_UpdateBoneChainTransforms` (`+0x4da5740`) to eliminate the 160 B XMM
-/// save/restore and 48 B stack round-trip on every missing-parent bone.
-#[inline(always)]
-unsafe fn compose_relative_bone_qts_inner(
+/// Out-of-line cold missing-parent helper for `ANIM_UpdateBoneChainTransforms`
+/// so the hot bone loop stays compact with low XMM register pressure.
+/// Writes directly to `out` (48 B) so the hot loop never allocates a shared
+/// sret slot across its fast branches and `+0x4da5ae0` writes straight to its
+/// caller's output pointer.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn compose_relative_bone_qts_cold(
     skel: *const u8,
     buf_base: *const u8,
     total_bones: isize,
@@ -2433,20 +2645,22 @@ unsafe fn compose_relative_bone_qts_inner(
     parent_table: *const i16,
     split: i32,
     bone_idx: i32,
-) -> Qts {
+    out: *mut u8,
+) {
     unsafe {
         let parent_bone = *parent_table.offset(bone_idx as isize) as i32;
-        if parent_bone == -1 {
-            // Compose identity with root world transform (`parent_slot = -1` -> `buf_base + total_bones * 48`).
-            let root = load_qts(buf_base.offset(total_bones * 48));
-            return compose_qts(root, Qts::IDENTITY);
-        }
-        let m_a = skel_bone_mat4(skel, split, bone_idx);
-        let m_b = skel_bone_mat4(skel, split, parent_bone);
-        let parent_slot = *remap_base.offset(parent_bone as isize) as isize;
-        let rel = mat4_relative_to_qts(m_a, m_b);
-        let parent_world = load_qts(buf_base.offset(total_bones * 48 + parent_slot * 48 + 0x30));
-        compose_qts(parent_world, rel)
+        let res = if parent_bone == -1 {
+            let root = load_qts_simd(buf_base.offset(total_bones * 48));
+            compose_qts_simd(root, qts_identity_simd())
+        } else {
+            let m_a = skel_bone_mat4(skel, split, bone_idx);
+            let m_b = skel_bone_mat4(skel, split, parent_bone);
+            let parent_slot = *remap_base.offset(parent_bone as isize) as isize;
+            let rel = mat4_relative_to_qts_simd(m_a, m_b);
+            let parent_world = load_qts_simd(buf_base.offset(total_bones * 48 + parent_slot * 48 + 0x30));
+            compose_qts_simd(parent_world, rel)
+        };
+        store_qts_simd(out, res);
     }
 }
 
@@ -2457,6 +2671,7 @@ extern "win64" fn recomp_anim_compose_relative_bone_qts(
     out: *mut u8,
     bone_idx: i32,
 ) {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
         let buf_base = *(skel as *const *const u8);
@@ -2464,7 +2679,7 @@ extern "win64" fn recomp_anim_compose_relative_bone_qts(
         let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
         let parent_table = remap_base.add(remap_stride);
         let split = *(skel.add(0x1d0) as *const i32);
-        let res = compose_relative_bone_qts_inner(
+        compose_relative_bone_qts_cold(
             skel,
             buf_base,
             total_bones,
@@ -2472,21 +2687,43 @@ extern "win64" fn recomp_anim_compose_relative_bone_qts(
             parent_table,
             split,
             bone_idx,
+            out,
         );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
+        let buf_base = *(skel as *const *const u8);
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let parent_table = remap_base.add(remap_stride);
+        let split = *(skel.add(0x1d0) as *const i32);
+        let parent_bone = *parent_table.offset(bone_idx as isize) as i32;
+        let res = if parent_bone == -1 {
+            compose_qts(load_qts(buf_base.offset(total_bones * 48)), Qts::IDENTITY)
+        } else {
+            let rel = mat4_relative_to_qts(
+                skel_bone_mat4(skel, split, bone_idx),
+                skel_bone_mat4(skel, split, parent_bone),
+            );
+            let parent_slot = *remap_base.offset(parent_bone as isize) as isize;
+            compose_qts(load_qts(buf_base.offset(total_bones * 48 + parent_slot * 48 + 0x30)), rel)
+        };
         store_qts(out, res);
     }
 }
 
-/// Core of `ANIM_ComputeBoneDeltaQuatTransform` (`+0x4da50b0`), returning `None`
-/// when the delta is exact identity (`remapped_parent == -1 || direct_parent == remapped_parent`).
-#[inline(always)]
-unsafe fn compute_bone_delta_qts_inner(
+/// Core of `ANIM_ComputeBoneDeltaQuatTransform` (`+0x4da50b0`) using native AVX+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn compute_bone_delta_qts_simd(
     skel: *const u8,
     remap_base: *const i16,
     remap_stride: usize,
     split: i32,
     bone_idx: i32,
-) -> Option<Qts> {
+) -> Option<QtsSimd> {
     unsafe {
         let remapped_parent = *remap_base.add(remap_stride).offset(bone_idx as isize) as i32;
         if remapped_parent == -1 {
@@ -2498,7 +2735,7 @@ unsafe fn compute_bone_delta_qts_inner(
         }
         let m_a = skel_bone_mat4(skel, split, direct_parent);
         let m_b = skel_bone_mat4(skel, split, remapped_parent);
-        Some(mat4_relative_to_qts(m_a, m_b))
+        Some(mat4_relative_to_qts_simd(m_a, m_b))
     }
 }
 
@@ -2509,24 +2746,47 @@ extern "win64" fn recomp_anim_compute_bone_delta_qts(
     out: *mut u8,
     bone_idx: i32,
 ) {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
         let buf_base = *(skel as *const *const u8);
         let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
         let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
         let split = *(skel.add(0x1d0) as *const i32);
-        let qts = compute_bone_delta_qts_inner(skel, remap_base, remap_stride, split, bone_idx)
-            .unwrap_or(Qts::IDENTITY);
+        let qts = compute_bone_delta_qts_simd(skel, remap_base, remap_stride, split, bone_idx)
+            .unwrap_or_else(|| qts_identity_simd());
+        store_qts_simd(out, qts);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
+        let buf_base = *(skel as *const *const u8);
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let split = *(skel.add(0x1d0) as *const i32);
+        let remapped_parent = *remap_base.add(remap_stride).offset(bone_idx as isize) as i32;
+        let qts = if remapped_parent == -1 {
+            Qts::IDENTITY
+        } else {
+            let direct_parent = skel_direct_parent(skel, split, bone_idx);
+            if direct_parent == remapped_parent {
+                Qts::IDENTITY
+            } else {
+                mat4_relative_to_qts(
+                    skel_bone_mat4(skel, split, direct_parent),
+                    skel_bone_mat4(skel, split, remapped_parent),
+                )
+            }
+        };
         store_qts(out, qts);
     }
 }
 
 /// Replacement for `ANIM_UpdateSingleBoneWorldTransform` (`+0x4da4e20`, 655 B).
-/// Inlines `+0x4da50b0` in registers (eliminating the 12.2% `[rsp+0x20]` STLF
-/// stall and 160 B XMM spills) and skips the first `compose_qts` completely
-/// when the delta transform is identity.
-#[cfg_attr(not(windows), allow(dead_code))]
-extern "win64" fn recomp_anim_update_single_bone_world(skel: *mut u8, bone_idx: i32) {
+/// Native AVX+FMA `compose_qts_simd` in registers + identity delta skip.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn anim_update_single_bone_world_simd(skel: *mut u8, bone_idx: i32) {
     unsafe {
         let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
         let buf_base = *(skel as *const *mut u8);
@@ -2535,10 +2795,10 @@ extern "win64" fn recomp_anim_update_single_bone_world(skel: *mut u8, bone_idx: 
         let split = *(skel.add(0x1d0) as *const i32);
 
         let local_slot = *remap_base.offset(bone_idx as isize) as isize;
-        let local = load_qts(buf_base.offset(local_slot * 48));
+        let local = load_qts_simd(buf_base.offset(local_slot * 48));
 
-        let mid = match compute_bone_delta_qts_inner(skel, remap_base, remap_stride, split, bone_idx) {
-            Some(delta) => compose_qts(delta, local),
+        let mid = match compute_bone_delta_qts_simd(skel, remap_base, remap_stride, split, bone_idx) {
+            Some(delta) => compose_qts_simd(delta, local),
             None => local,
         };
 
@@ -2549,113 +2809,107 @@ extern "win64" fn recomp_anim_update_single_bone_world(skel: *mut u8, bone_idx: 
             *remap_base.offset(parent_bone) as isize
         };
         let world_base = buf_base.offset(total_bones * 48 + 0x30);
-        let parent_world = load_qts(world_base.offset(parent_slot * 48));
-        let out = compose_qts(parent_world, mid);
-        store_qts(world_base.offset(local_slot * 48), out);
+        let parent_world = load_qts_simd(world_base.offset(parent_slot * 48));
+        let out = compose_qts_simd(parent_world, mid);
+        store_qts_simd(world_base.offset(local_slot * 48), out);
     }
 }
 
-/// Inlined `sub_144DA5A80` (`0.220%` total CPU): gathers local Q/T/S vectors
-/// from `src_buf` indexed by `(idx[1], idx[0], idx[2]) & 0x7fff`, substituting
-/// `defaults` for any lane equal to `0xffffffff`.
-#[inline(always)]
-unsafe fn gather_bone_qts_with_defaults(
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_update_single_bone_world(skel: *mut u8, bone_idx: i32) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        anim_update_single_bone_world_simd(skel, bone_idx);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
+        let buf_base = *(skel as *const *mut u8);
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let split = *(skel.add(0x1d0) as *const i32);
+        let local_slot = *remap_base.offset(bone_idx as isize) as isize;
+        let local = load_qts(buf_base.offset(local_slot * 48));
+        let parent_bone = *remap_base.add(remap_stride).offset(bone_idx as isize) as i32;
+        let mid = if parent_bone == -1 {
+            local
+        } else {
+            let direct_parent = skel_direct_parent(skel, split, bone_idx);
+            if direct_parent == parent_bone {
+                local
+            } else {
+                let d = mat4_relative_to_qts(
+                    skel_bone_mat4(skel, split, direct_parent),
+                    skel_bone_mat4(skel, split, parent_bone),
+                );
+                compose_qts(d, local)
+            }
+        };
+        let parent_slot = if parent_bone == -1 {
+            -1isize
+        } else {
+            *remap_base.offset(parent_bone as isize) as isize
+        };
+        let world_base = buf_base.offset(total_bones * 48 + 0x30);
+        let parent_world = load_qts(world_base.offset(parent_slot * 48));
+        store_qts(world_base.offset(local_slot * 48), compose_qts(parent_world, mid));
+    }
+}
+
+/// Inlined `sub_144DA5A80` (`0.220%` total CPU) returning `QtsSimd` directly in
+/// 3 XMM registers (zero 48-byte stack round-trip).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn gather_bone_qts_with_defaults_simd(
     src_buf: *const u8,
     idx_ptr: *const u16,
     defaults: *const u8,
-) -> Qts {
+) -> QtsSimd {
+    use std::arch::x86_64::{
+        _mm_blendv_ps, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_ps, _mm_loadu_si128,
+        _mm_set1_epi32,
+    };
     unsafe {
         let i_q = (*idx_ptr.add(1) & 0x7fff) as usize;
         let i_t = (*idx_ptr & 0x7fff) as usize;
         let i_s = (*idx_ptr.add(2) & 0x7fff) as usize;
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{
-                _mm_blendv_ps, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_ps, _mm_loadu_si128,
-                _mm_set1_epi32, _mm_storeu_ps,
-            };
-            let ones = _mm_set1_epi32(-1);
-            let vq = _mm_loadu_si128(src_buf.add(i_q * 4) as *const _);
-            let vt = _mm_loadu_si128(src_buf.add(i_t * 4) as *const _);
-            let vs = _mm_loadu_si128(src_buf.add(i_s * 4) as *const _);
-            let dq = _mm_loadu_ps(defaults as *const f32);
-            let dt = _mm_loadu_ps(defaults.add(0x10) as *const f32);
-            let ds = _mm_loadu_ps(defaults.add(0x20) as *const f32);
-            let mq = _mm_castsi128_ps(_mm_cmpeq_epi32(vq, ones));
-            let mt = _mm_castsi128_ps(_mm_cmpeq_epi32(vt, ones));
-            let ms = _mm_castsi128_ps(_mm_cmpeq_epi32(vs, ones));
-            let rq = _mm_blendv_ps(_mm_castsi128_ps(vq), dq, mq);
-            let rt = _mm_blendv_ps(_mm_castsi128_ps(vt), dt, mt);
-            let rs = _mm_blendv_ps(_mm_castsi128_ps(vs), ds, ms);
-            let mut out = Qts::IDENTITY;
-            _mm_storeu_ps(out.q.as_mut_ptr(), rq);
-            _mm_storeu_ps(out.t.as_mut_ptr(), rt);
-            _mm_storeu_ps(out.s.as_mut_ptr(), rs);
-            out
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let pick = |src_off: usize, def_off: usize| -> [f32; 4] {
-                let s = *(src_buf.add(src_off) as *const [u32; 4]);
-                let d = *(defaults.add(def_off) as *const [f32; 4]);
-                [
-                    if s[0] == u32::MAX { d[0] } else { f32::from_bits(s[0]) },
-                    if s[1] == u32::MAX { d[1] } else { f32::from_bits(s[1]) },
-                    if s[2] == u32::MAX { d[2] } else { f32::from_bits(s[2]) },
-                    if s[3] == u32::MAX { d[3] } else { f32::from_bits(s[3]) },
-                ]
-            };
-            Qts {
-                q: pick(i_q * 4, 0x00),
-                t: pick(i_t * 4, 0x10),
-                s: pick(i_s * 4, 0x20),
-            }
+        let ones = _mm_set1_epi32(-1);
+        let vq = _mm_loadu_si128(src_buf.add(i_q * 4) as *const _);
+        let vt = _mm_loadu_si128(src_buf.add(i_t * 4) as *const _);
+        let vs = _mm_loadu_si128(src_buf.add(i_s * 4) as *const _);
+        let dq = _mm_loadu_ps(defaults as *const f32);
+        let dt = _mm_loadu_ps(defaults.add(0x10) as *const f32);
+        let ds = _mm_loadu_ps(defaults.add(0x20) as *const f32);
+        let mq = _mm_castsi128_ps(_mm_cmpeq_epi32(vq, ones));
+        let mt = _mm_castsi128_ps(_mm_cmpeq_epi32(vt, ones));
+        let ms = _mm_castsi128_ps(_mm_cmpeq_epi32(vs, ones));
+        QtsSimd {
+            q: _mm_blendv_ps(_mm_castsi128_ps(vq), dq, mq),
+            t: _mm_blendv_ps(_mm_castsi128_ps(vt), dt, mt),
+            s: _mm_blendv_ps(_mm_castsi128_ps(vs), ds, ms),
         }
     }
 }
 
-/// Non-temporal streaming store of a 48-byte QTS transform (`vmovntps`).
-#[inline(always)]
-unsafe fn stream_store_qts(ptr: *mut u8, v: Qts) {
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_mm_loadu_ps, _mm_stream_ps};
-            _mm_stream_ps(ptr as *mut f32, _mm_loadu_ps(v.q.as_ptr()));
-            _mm_stream_ps(ptr.add(0x10) as *mut f32, _mm_loadu_ps(v.t.as_ptr()));
-            _mm_stream_ps(ptr.add(0x20) as *mut f32, _mm_loadu_ps(v.s.as_ptr()));
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        store_qts(ptr, v);
-    }
-}
-
-/// Replacement for `ANIM_UpdateBoneChainTransforms` (`+0x4da5740`, 782 B;
-/// combined with its inlined callees `+0x4da5a80`, `+0x4da5a50`, `+0x4da5ae0` =
-/// `0.758%` of total CPU in dense crowds!).
-///
-/// Improvements over the original binary:
-/// 1. Inlines `sub_144DA5A80` (gather), `sub_144DA5A50` (parent lookup), and
-///    `sub_144DA5AE0` (missing-parent relative compose) directly in registers,
-///    eliminating 2–3 calls and a `vzeroupper` on every active bone.
-/// 2. Eliminates the overlapping 32-byte `vmovups ymm` -> 16-byte `vmovaps xmm`
-///    store-to-load forwarding stalls on `[rsp + 0x30..0x50]` and the 48-byte
-///    `[rsp + 0x90..0xb0]` stack round-trip on every bone.
-/// 3. Hoists loop-invariant skeleton header pointers (`buf_base`, `world_base`,
-///    `remap_base`, `parent_table`, `split`, `parent_lo`, `parent_hi`) out of
-///    the inner bone loop and prefetches upcoming bone descriptors 4 ahead.
-#[cfg_attr(not(windows), allow(dead_code))]
-extern "win64" fn recomp_anim_update_bone_chain_transforms(
+/// Core AVX+FMA loop for `ANIM_UpdateBoneChainTransforms` (`+0x4da5740`):
+/// keeps all bone QTS values in native `__m128` registers, uses packed AVX+FMA
+/// `compose_qts_simd`, keeps the rare missing-parent fallback out-of-line
+/// (`#[cold] #[inline(never)]`) to avoid spilling callee-saved XMM regs in the
+/// hot loop, and prefetches upcoming bone descriptors 4 ahead.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn anim_update_bone_chain_transforms_simd(
     skel: *mut u8,
     src_buf: *const u8,
     idx_buf: *const u16,
 ) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch, _mm_sfence};
     unsafe {
         let num_groups = *(skel.add(0x14) as *const u32) as usize;
         if num_groups == 0 {
-            #[cfg(target_arch = "x86_64")]
-            std::arch::x86_64::_mm_sfence();
+            _mm_sfence();
             return;
         }
 
@@ -2688,15 +2942,13 @@ extern "win64" fn recomp_anim_update_bone_chain_transforms(
             let mut idx_ptr = idx_buf.offset((bone_idx as isize) * 6);
 
             for rem in (1..=bone_count).rev() {
-                #[cfg(target_arch = "x86_64")]
                 if rem > 4 {
-                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
                     _mm_prefetch(defaults_ptr.add(0x50 * 4) as *const i8, _MM_HINT_T0);
                     _mm_prefetch(idx_ptr.add(24) as *const i8, _MM_HINT_T0);
                 }
 
                 if *remap_base.offset(bone_idx as isize) != -1 {
-                    let local = gather_bone_qts_with_defaults(src_buf, idx_ptr, defaults_ptr);
+                    let local = gather_bone_qts_with_defaults_simd(src_buf, idx_ptr, defaults_ptr);
 
                     let parent_bone = if bone_idx < split {
                         *parent_lo.offset(bone_idx as isize) as i32
@@ -2705,11 +2957,14 @@ extern "win64" fn recomp_anim_update_bone_chain_transforms(
                     };
 
                     let parent_world = if parent_bone == -1 {
-                        load_qts(root_ptr)
+                        load_qts_simd(root_ptr)
                     } else {
                         let parent_slot = *remap_base.offset(parent_bone as isize) as isize;
                         if parent_slot == -1 {
-                            compose_relative_bone_qts_inner(
+                            #[repr(C, align(16))]
+                            struct AlignedQts([u8; 48]);
+                            let mut tmp = std::mem::MaybeUninit::<AlignedQts>::uninit();
+                            compose_relative_bone_qts_cold(
                                 skel,
                                 buf_base,
                                 total_bones,
@@ -2717,16 +2972,18 @@ extern "win64" fn recomp_anim_update_bone_chain_transforms(
                                 parent_table,
                                 split,
                                 parent_bone,
-                            )
+                                tmp.as_mut_ptr() as *mut u8,
+                            );
+                            load_qts_simd(tmp.as_ptr() as *const u8)
                         } else {
-                            load_qts(world_base.offset(parent_slot * 48))
+                            load_qts_simd(world_base.offset(parent_slot * 48))
                         }
                     };
 
-                    let world = compose_qts(parent_world, local);
+                    let world = compose_qts_simd(parent_world, local);
                     let byte_off = out_idx * 48;
-                    store_qts(world_base.offset(byte_off), world);
-                    stream_store_qts(buf_base.offset(byte_off), local);
+                    store_qts_simd(world_base.offset(byte_off), world);
+                    stream_store_qts_simd(buf_base.offset(byte_off), local);
                     out_idx += 1;
                 }
 
@@ -2736,8 +2993,102 @@ extern "win64" fn recomp_anim_update_bone_chain_transforms(
             }
         }
 
-        #[cfg(target_arch = "x86_64")]
-        std::arch::x86_64::_mm_sfence();
+        _mm_sfence();
+    }
+}
+
+/// Replacement for `ANIM_UpdateBoneChainTransforms` (`+0x4da5740`, 782 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_update_bone_chain_transforms(
+    skel: *mut u8,
+    src_buf: *const u8,
+    idx_buf: *const u16,
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        anim_update_bone_chain_transforms_simd(skel, src_buf, idx_buf);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        let num_groups = *(skel.add(0x14) as *const u32) as usize;
+        if num_groups == 0 {
+            return;
+        }
+        let total_bones = *(skel.add(0x1d8) as *const u32) as isize;
+        let buf_base = *(skel as *const *mut u8);
+        let root_ptr = buf_base.offset(total_bones * 48);
+        let world_base = root_ptr.add(0x30);
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let parent_table = remap_base.add(remap_stride);
+        let split = *(skel.add(0x1d0) as *const i32);
+        let first_group = *(skel.add(0x18) as *const *const u8);
+        let parent_lo = if !first_group.is_null() {
+            *(first_group.add(0x40) as *const *const i16)
+        } else {
+            std::ptr::null()
+        };
+        let parent_hi = *(skel.add(0x198) as *const *const i16);
+        let mut bone_idx: i32 = 0;
+        let mut out_idx: isize = 0;
+        for g in 0..num_groups {
+            let group = *(skel.add(0x18 + g * 8) as *const *const u8);
+            let bone_count = *(group.add(0x6c) as *const u16) as usize;
+            let mut defaults_ptr = *(group.add(0x28) as *const *const u8);
+            let mut idx_ptr = idx_buf.offset((bone_idx as isize) * 6);
+            for _ in 0..bone_count {
+                if *remap_base.offset(bone_idx as isize) != -1 {
+                    let pick = |src_off: usize, def_off: usize| -> [f32; 4] {
+                        let s = *(src_buf.add(src_off) as *const [u32; 4]);
+                        let d = *(defaults_ptr.add(def_off) as *const [f32; 4]);
+                        [
+                            if s[0] == u32::MAX { d[0] } else { f32::from_bits(s[0]) },
+                            if s[1] == u32::MAX { d[1] } else { f32::from_bits(s[1]) },
+                            if s[2] == u32::MAX { d[2] } else { f32::from_bits(s[2]) },
+                            if s[3] == u32::MAX { d[3] } else { f32::from_bits(s[3]) },
+                        ]
+                    };
+                    let local = Qts {
+                        q: pick((*idx_ptr.add(1) & 0x7fff) as usize * 4, 0x00),
+                        t: pick((*idx_ptr & 0x7fff) as usize * 4, 0x10),
+                        s: pick((*idx_ptr.add(2) & 0x7fff) as usize * 4, 0x20),
+                    };
+                    let parent_bone = if bone_idx < split {
+                        *parent_lo.offset(bone_idx as isize) as i32
+                    } else {
+                        *parent_hi.offset((bone_idx - split) as isize) as i32
+                    };
+                    let parent_world = if parent_bone == -1 {
+                        load_qts(root_ptr)
+                    } else {
+                        let parent_slot = *remap_base.offset(parent_bone as isize) as isize;
+                        if parent_slot == -1 {
+                            let gp = *parent_table.offset(parent_bone as isize) as i32;
+                            if gp == -1 {
+                                compose_qts(load_qts(root_ptr), Qts::IDENTITY)
+                            } else {
+                                let rel = mat4_relative_to_qts(
+                                    skel_bone_mat4(skel, split, parent_bone),
+                                    skel_bone_mat4(skel, split, gp),
+                                );
+                                let gp_slot = *remap_base.offset(gp as isize) as isize;
+                                compose_qts(load_qts(world_base.offset(gp_slot * 48)), rel)
+                            }
+                        } else {
+                            load_qts(world_base.offset(parent_slot * 48))
+                        }
+                    };
+                    let world = compose_qts(parent_world, local);
+                    let byte_off = out_idx * 48;
+                    store_qts(world_base.offset(byte_off), world);
+                    store_qts(buf_base.offset(byte_off), local);
+                    out_idx += 1;
+                }
+                bone_idx += 1;
+                idx_ptr = idx_ptr.add(6);
+                defaults_ptr = defaults_ptr.add(0x50);
+            }
+        }
     }
 }
 
@@ -2747,44 +3098,63 @@ extern "win64" fn recomp_anim_update_bone_chain_transforms(
 // ----------------------------------------------------------------------------
 
 /// Cold slow path for triangles surviving backface, small-depth, and subpixel
-/// culls. Marked `#[inline(never)]` so the fast-entry cull wrapper in
-/// `recomp_occl_bin_raster_triangle` uses ONLY Win64 volatile XMM registers
-/// (`xmm0..xmm5`) with ZERO callee-saved XMM spills (`160 B`) on culled tris!
+/// culls. Takes ONLY the original 7 pointer/int arguments (no `[f32; 4]` value
+/// copies on the stack!) so the fast-entry wrapper can run strictly in Win64
+/// volatile registers (`xmm0..xmm5`) with ZERO callee-saved XMM spills (`160 B`).
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn occl_bin_raster_triangle_slow(
     binner: *mut u8,
-    v0: [f32; 4],
-    v1: [f32; 4],
-    v2: [f32; 4],
-    ex: [f32; 3],
-    ey: [f32; 3],
-    area2: f32,
-    min_xy: [f32; 2],
-    max_xy: [f32; 2],
-    extent: f32,
-    flags: u32,
+    v0_ptr: *const [f32; 4],
+    v1_ptr: *const [f32; 4],
+    v2_ptr: *const [f32; 4],
     tri_out_buf: *mut u8,
     local_tri_idx: i32,
     base_tri_idx: i32,
     small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8,
 ) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        return unsafe {
+            occl_bin_raster_triangle_slow_avx(
+                binner,
+                v0_ptr,
+                v1_ptr,
+                v2_ptr,
+                tri_out_buf,
+                local_tri_idx,
+                base_tri_idx,
+                small_tri_cb,
+            )
+        };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     unsafe {
+        let v0 = *v0_ptr;
+        let v1 = *v1_ptr;
+        let v2 = *v2_ptr;
+        let ex = [v0[0] - v1[0], v1[0] - v2[0], v2[0] - v0[0]];
+        let ey = [v0[1] - v1[1], v1[1] - v2[1], v2[1] - v0[1]];
+        let area2 = ex[0] * ey[2] - ey[0] * ex[2];
+        let min_xy = [v0[0].min(v1[0]).min(v2[0]).floor(), v0[1].min(v1[1]).min(v2[1]).floor()];
+        let max_xy = [v0[0].max(v1[0]).max(v2[0]), v0[1].max(v1[1]).max(v2[1])];
+        let dx = max_xy[0] - min_xy[0];
+        let dy = max_xy[1] - min_xy[1];
+        let extent = if dx > dy { dx } else { dy };
+        let flags = *(binner.add(0xf4) as *const u32);
         let inv_z0 = 1.0f32 / v0[2];
         let inv_z1 = 1.0f32 / v1[2];
         let inv_z2 = 1.0f32 / v2[2];
         let dz0 = inv_z0 - inv_z1;
         let dz2 = inv_z2 - inv_z0;
-
         let inv_area = 1.0f32 / area2;
         let dz_dx = inv_area * (dz2 * ey[0] - ey[2] * dz0);
         let dz_dy = inv_area * (dz0 * ex[2] - dz2 * ex[0]);
         let z_const = inv_z0 + dz_dx * v0[0] + dz_dy * v0[1];
-
         let ec0 = ey[0] * v0[0] - ex[0] * v0[1];
         let ec1 = ey[1] * v1[0] - ex[1] * v1[1];
         let ec2 = ey[2] * v2[0] - ex[2] * v2[1];
-
         #[repr(C, align(16))]
         struct TriData([[f32; 4]; 4]);
         let tri_data = TriData([
@@ -2793,103 +3163,45 @@ unsafe fn occl_bin_raster_triangle_slow(
             [ey[0], ey[1], ey[2], dz_dx],
             [min_xy[0], max_xy[0], min_xy[1], max_xy[1]],
         ]);
-
-        // Exact pixel-center coverage gate when `extent <= 2.0 && (flags & 4) != 0`.
         if 2.0f32 >= extent && (flags & 4) != 0 && small_tri_cb(tri_data.0.as_ptr()) == 0 {
             return 0;
         }
-
-        // Compute 4×3 tile coverage bitmask (screen 128×72, tiles 32×24).
-        let tx0 = if ey[0] < 0.0 { 32.0f32 } else { 0.0 };
-        let tx1 = if ey[1] < 0.0 { 32.0f32 } else { 0.0 };
-        let tx2 = if ey[2] < 0.0 { 32.0f32 } else { 0.0 };
-        let ty0 = if ex[0] >= 0.0 { 24.0f32 } else { 0.0 };
-        let ty1 = if ex[1] >= 0.0 { 24.0f32 } else { 0.0 };
-        let ty2 = if ex[2] >= 0.0 { 24.0f32 } else { 0.0 };
-
-        let step_y0 = ex[0] * 24.0;
-        let step_y1 = ex[1] * 24.0;
-        let step_y2 = ex[2] * 24.0;
-
-        let bias0_0 = ey[0] * tx0 - ex[0] * ty0;
-        let bias0_1 = ey[1] * tx1 - ex[1] * ty1;
-        let bias0_2 = ey[2] * tx2 - ex[2] * ty2;
-
         const X_LEFT: [f32; 4] = [0.0, 32.0, 64.0, 96.0];
         const X_RIGHT: [f32; 4] = [32.0, 64.0, 96.0, 128.0];
         const Y_LO: [f32; 3] = [0.0, 24.0, 48.0];
         const Y_HI: [f32; 3] = [24.0, 48.0, 72.0];
-
-        let mut col_x_mask = 0u32;
-        for c in 0..4 {
-            if X_LEFT[c] < max_xy[0] && min_xy[0] < X_RIGHT[c] {
-                col_x_mask |= 1u32 << c;
-            }
-        }
-        if col_x_mask == 0 {
-            return 0;
-        }
-
-        let e0_col = [
-            ec0 - X_LEFT[0] * ey[0],
-            ec0 - X_LEFT[1] * ey[0],
-            ec0 - X_LEFT[2] * ey[0],
-            ec0 - X_LEFT[3] * ey[0],
-        ];
-        let e1_col = [
-            ec1 - X_LEFT[0] * ey[1],
-            ec1 - X_LEFT[1] * ey[1],
-            ec1 - X_LEFT[2] * ey[1],
-            ec1 - X_LEFT[3] * ey[1],
-        ];
-        let e2_col = [
-            ec2 - X_LEFT[0] * ey[2],
-            ec2 - X_LEFT[1] * ey[2],
-            ec2 - X_LEFT[2] * ey[2],
-            ec2 - X_LEFT[3] * ey[2],
-        ];
-
         let mut tile_mask = 0u32;
-        let mut b0 = bias0_0;
-        let mut b1 = bias0_1;
-        let mut b2 = bias0_2;
+        let mut b0 = ey[0] * (if ey[0] < 0.0 { 32.0 } else { 0.0 }) - ex[0] * (if ex[0] >= 0.0 { 24.0 } else { 0.0 });
+        let mut b1 = ey[1] * (if ey[1] < 0.0 { 32.0 } else { 0.0 }) - ex[1] * (if ex[1] >= 0.0 { 24.0 } else { 0.0 });
+        let mut b2 = ey[2] * (if ey[2] < 0.0 { 32.0 } else { 0.0 }) - ex[2] * (if ex[2] >= 0.0 { 24.0 } else { 0.0 });
         for r in 0..3 {
             if min_xy[1] < Y_HI[r] && Y_LO[r] < max_xy[1] {
-                let mut m = col_x_mask;
-                while m != 0 {
-                    let c = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    if b0 < e0_col[c] && b1 < e1_col[c] && b2 < e2_col[c] {
+                for c in 0..4 {
+                    if X_LEFT[c] < max_xy[0]
+                        && min_xy[0] < X_RIGHT[c]
+                        && b0 < ec0 - X_LEFT[c] * ey[0]
+                        && b1 < ec1 - X_LEFT[c] * ey[1]
+                        && b2 < ec2 - X_LEFT[c] * ey[2]
+                    {
                         tile_mask |= 1u32 << (r * 4 + c);
                     }
                 }
             }
-            b0 -= step_y0;
-            b1 -= step_y1;
-            b2 -= step_y2;
+            b0 -= ex[0] * 24.0;
+            b1 -= ex[1] * 24.0;
+            b2 -= ex[2] * 24.0;
         }
-
         if tile_mask == 0 {
             return 0;
         }
-
-        // Write 64-byte triangle record to `tri_out_buf[local_tri_idx]`.
         let out_dst = tri_out_buf.offset((local_tri_idx as isize) << 6) as *mut [f32; 4];
         *out_dst = tri_data.0[0];
         *out_dst.add(1) = tri_data.0[1];
         *out_dst.add(2) = tri_data.0[2];
         *out_dst.add(3) = tri_data.0[3];
-
         let tri_id = local_tri_idx.wrapping_add(base_tri_idx) as u16;
-        // Double-ended tile lists: large tris (`extent > 4.0`) grow up from slot 0
-        // using counters at `+0x00`; small tris (`extent <= 4.0`) grow down using
-        // counters at `+0x30` (`step = -1`).
-        let is_small = 4.0f32 >= extent;
-        let (cnt_off, step): (usize, i32) = if is_small { (0x30, -1) } else { (0x00, 1) };
+        let (cnt_off, step): (usize, i32) = if 4.0f32 >= extent { (0x30, -1) } else { (0x00, 1) };
         let counters = binner.add(cnt_off) as *mut i32;
-
-        // Sparse active-tile writes: touch ONLY the 1–4 tiles actually covered
-        // instead of unconditionally dirtying all 12 tile buffers across 40 KiB.
         let mut active = tile_mask;
         while active != 0 {
             let t = active.trailing_zeros() as usize;
@@ -2898,16 +3210,279 @@ unsafe fn occl_bin_raster_triangle_slow(
             *(binner.add(0xfc + t * 0xe00) as *mut u16).offset(cnt as isize) = tri_id;
             *counters.add(t) = cnt.wrapping_add(step);
         }
-
         1
     }
 }
 
-/// Core entry of `OCCL_BinRasterTriangle` (`+0x4de98b0`, 1611 B, 0.207% CPU):
-/// executes backface, small-triangle depth, and subpixel culls using ONLY
-/// volatile registers (zero 160 B XMM6..XMM15 spill/restore on culled tris).
-#[inline(always)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
 #[allow(clippy::too_many_arguments)]
+unsafe fn occl_bin_raster_triangle_slow_avx(
+    binner: *mut u8,
+    v0_ptr: *const [f32; 4],
+    v1_ptr: *const [f32; 4],
+    v2_ptr: *const [f32; 4],
+    tri_out_buf: *mut u8,
+    local_tri_idx: i32,
+    base_tri_idx: i32,
+    small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8,
+) -> u8 {
+    use std::arch::x86_64::{
+        _mm_and_ps, _mm_cmpge_ps, _mm_cmplt_ps, _mm_cvtss_f32, _mm_div_ps, _mm_floor_ps,
+        _mm_fmadd_ps, _mm_fmsub_ps, _mm_fnmadd_ps, _mm_insert_ps, _mm_loadu_ps, _mm_max_ps,
+        _mm_max_ss, _mm_min_ps, _mm_movehdup_ps, _mm_movemask_ps, _mm_mul_ps, _mm_set_ps,
+        _mm_set1_ps, _mm_setzero_ps, _mm_shuffle_ps, _mm_store_ps, _mm_storeu_ps, _mm_sub_ps,
+        _mm_unpackhi_ps, _mm_unpacklo_ps, _mm_xor_ps,
+    };
+    unsafe {
+        let v0 = _mm_loadu_ps(v0_ptr as *const f32);
+        let v1 = _mm_loadu_ps(v1_ptr as *const f32);
+        let v2 = _mm_loadu_ps(v2_ptr as *const f32);
+        let zero = _mm_setzero_ps();
+
+        // Transpose `(v0, v1, v2)` -> `vx`, `vy`, `vz`
+        let xy02 = _mm_unpacklo_ps(v0, v2);
+        let xy1z = _mm_unpacklo_ps(v1, zero);
+        let vx = _mm_unpacklo_ps(xy02, xy1z);
+        let vy = _mm_unpackhi_ps(xy02, xy1z);
+        let zw02 = _mm_unpackhi_ps(v0, v2);
+        let zw1z = _mm_unpackhi_ps(v1, zero);
+        let vz = _mm_unpacklo_ps(zw02, zw1z);
+
+        let ex = _mm_sub_ps(vx, _mm_shuffle_ps::<0xc9>(vx, vx));
+        let ey = _mm_sub_ps(vy, _mm_shuffle_ps::<0xc9>(vy, vy));
+
+        let ex0 = _mm_shuffle_ps::<0x00>(ex, ex);
+        let ey0 = _mm_shuffle_ps::<0x00>(ey, ey);
+        let ex2 = _mm_shuffle_ps::<0xaa>(ex, ex);
+        let ey2 = _mm_shuffle_ps::<0xaa>(ey, ey);
+        let area2 = _mm_fmsub_ps(ex0, ey2, _mm_mul_ps(ey0, ex2));
+
+        let min_v = _mm_floor_ps(_mm_min_ps(_mm_min_ps(v0, v1), v2));
+        let max_v = _mm_max_ps(_mm_max_ps(v0, v1), v2);
+        let diff = _mm_sub_ps(max_v, min_v);
+        let extent = _mm_cvtss_f32(_mm_max_ss(diff, _mm_movehdup_ps(diff)));
+
+        let inv_z = _mm_div_ps(_mm_set1_ps(1.0), vz);
+        let dz = _mm_sub_ps(inv_z, _mm_shuffle_ps::<0xc9>(inv_z, inv_z));
+        let dz0 = _mm_shuffle_ps::<0x00>(dz, dz);
+        let dz2 = _mm_shuffle_ps::<0xaa>(dz, dz);
+
+        let inv_area = _mm_div_ps(_mm_set1_ps(1.0), area2);
+        let dz_dx = _mm_mul_ps(inv_area, _mm_fmsub_ps(dz2, ey0, _mm_mul_ps(ey2, dz0)));
+        let dz_dy = _mm_mul_ps(inv_area, _mm_fmsub_ps(dz0, ex2, _mm_mul_ps(dz2, ex0)));
+        let z_const = _mm_fmadd_ps(
+            dz_dy,
+            _mm_shuffle_ps::<0x55>(v0, v0),
+            _mm_fmadd_ps(dz_dx, _mm_shuffle_ps::<0x00>(v0, v0), _mm_shuffle_ps::<0x00>(inv_z, inv_z)),
+        );
+
+        let ec = _mm_fnmadd_ps(ex, vy, _mm_mul_ps(ey, vx));
+
+        #[repr(C, align(16))]
+        struct TriData([[f32; 4]; 4]);
+        let mut tri_data = TriData([[0.0; 4]; 4]);
+        let r0_vec = _mm_insert_ps::<0x30>(ec, z_const);
+        let neg_dz_dy = _mm_xor_ps(dz_dy, _mm_set1_ps(-0.0f32));
+        let r1_vec = _mm_insert_ps::<0x30>(ex, neg_dz_dy);
+        let r2_vec = _mm_insert_ps::<0x30>(ey, dz_dx);
+        let r3_vec = _mm_unpacklo_ps(min_v, max_v);
+        _mm_store_ps(tri_data.0[0].as_mut_ptr(), r0_vec);
+        _mm_store_ps(tri_data.0[1].as_mut_ptr(), r1_vec);
+        _mm_store_ps(tri_data.0[2].as_mut_ptr(), r2_vec);
+        _mm_store_ps(tri_data.0[3].as_mut_ptr(), r3_vec);
+
+        let flags = *(binner.add(0xf4) as *const u32);
+        if 2.0f32 >= extent && (flags & 4) != 0 && small_tri_cb(tri_data.0.as_ptr()) == 0 {
+            return 0;
+        }
+
+        // Packed 4-column SSE tile coverage for all 3 rows (screen 128×72, tiles 32×24).
+        let x_left = _mm_set_ps(96.0, 64.0, 32.0, 0.0);
+        let x_right = _mm_set_ps(128.0, 96.0, 64.0, 32.0);
+        let min_x = _mm_shuffle_ps::<0x00>(min_v, min_v);
+        let max_x = _mm_shuffle_ps::<0x00>(max_v, max_v);
+        let col_x = _mm_and_ps(_mm_cmplt_ps(x_left, max_x), _mm_cmplt_ps(min_x, x_right));
+        if _mm_movemask_ps(col_x) == 0 {
+            return 0;
+        }
+
+        let tx = _mm_and_ps(_mm_cmplt_ps(ey, zero), _mm_set1_ps(32.0));
+        let ty = _mm_and_ps(_mm_cmpge_ps(ex, zero), _mm_set1_ps(24.0));
+        let step_y = _mm_mul_ps(ex, _mm_set1_ps(24.0));
+        let bias0 = _mm_fmsub_ps(ey, tx, _mm_mul_ps(ex, ty));
+        let bias1 = _mm_sub_ps(bias0, step_y);
+        let bias2 = _mm_sub_ps(bias1, step_y);
+
+        let e0_col = _mm_fnmadd_ps(x_left, ey0, _mm_shuffle_ps::<0x00>(ec, ec));
+        let e1_col = _mm_fnmadd_ps(x_left, _mm_shuffle_ps::<0x55>(ey, ey), _mm_shuffle_ps::<0x55>(ec, ec));
+        let e2_col = _mm_fnmadd_ps(x_left, ey2, _mm_shuffle_ps::<0xaa>(ec, ec));
+
+        let min_y = _mm_cvtss_f32(_mm_movehdup_ps(min_v));
+        let max_y = _mm_cvtss_f32(_mm_movehdup_ps(max_v));
+
+        let mut tile_mask = 0u32;
+        if min_y < 24.0 && 0.0 < max_y {
+            let m0 = _mm_and_ps(
+                _mm_and_ps(
+                    _mm_cmplt_ps(_mm_shuffle_ps::<0x00>(bias0, bias0), e0_col),
+                    _mm_cmplt_ps(_mm_shuffle_ps::<0x55>(bias0, bias0), e1_col),
+                ),
+                _mm_and_ps(_mm_cmplt_ps(_mm_shuffle_ps::<0xaa>(bias0, bias0), e2_col), col_x),
+            );
+            tile_mask |= _mm_movemask_ps(m0) as u32;
+        }
+        if min_y < 48.0 && 24.0 < max_y {
+            let m1 = _mm_and_ps(
+                _mm_and_ps(
+                    _mm_cmplt_ps(_mm_shuffle_ps::<0x00>(bias1, bias1), e0_col),
+                    _mm_cmplt_ps(_mm_shuffle_ps::<0x55>(bias1, bias1), e1_col),
+                ),
+                _mm_and_ps(_mm_cmplt_ps(_mm_shuffle_ps::<0xaa>(bias1, bias1), e2_col), col_x),
+            );
+            tile_mask |= (_mm_movemask_ps(m1) as u32) << 4;
+        }
+        if min_y < 72.0 && 48.0 < max_y {
+            let m2 = _mm_and_ps(
+                _mm_and_ps(
+                    _mm_cmplt_ps(_mm_shuffle_ps::<0x00>(bias2, bias2), e0_col),
+                    _mm_cmplt_ps(_mm_shuffle_ps::<0x55>(bias2, bias2), e1_col),
+                ),
+                _mm_and_ps(_mm_cmplt_ps(_mm_shuffle_ps::<0xaa>(bias2, bias2), e2_col), col_x),
+            );
+            tile_mask |= (_mm_movemask_ps(m2) as u32) << 8;
+        }
+
+        if tile_mask == 0 {
+            return 0;
+        }
+
+        let out_dst = tri_out_buf.offset((local_tri_idx as isize) << 6) as *mut f32;
+        _mm_storeu_ps(out_dst, r0_vec);
+        _mm_storeu_ps(out_dst.add(4), r1_vec);
+        _mm_storeu_ps(out_dst.add(8), r2_vec);
+        _mm_storeu_ps(out_dst.add(12), r3_vec);
+
+        let tri_id = local_tri_idx.wrapping_add(base_tri_idx) as u16;
+        let (cnt_off, step): (usize, i32) = if 4.0f32 >= extent { (0x30, -1) } else { (0x00, 1) };
+        let counters = binner.add(cnt_off) as *mut i32;
+
+        let mut active = tile_mask;
+        while active != 0 {
+            let t = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let cnt = *counters.add(t);
+            *(binner.add(0xfc + t * 0xe00) as *mut u16).offset(cnt as isize) = tri_id;
+            *counters.add(t) = cnt.wrapping_add(step);
+        }
+        1
+    }
+}
+
+/// Fast-entry cull check for `OCCL_BinRasterTriangle` (`+0x4de98b0`):
+/// executes backface, small-triangle depth, and subpixel culls using ONLY
+/// Win64 volatile registers (`xmm0..xmm5`) with direct SSE `vminps`/`vmaxps`/`vroundps`
+/// (zero `vcmpunordps`/`vblendvps`, zero callee-saved spills on culled tris).
+#[inline(always)]
+unsafe fn occl_bin_raster_triangle_is_culled(
+    binner: *mut u8,
+    v0_ptr: *const [f32; 4],
+    v1_ptr: *const [f32; 4],
+    v2_ptr: *const [f32; 4],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_add_ps, _mm_cmpeq_ps, _mm_cvtss_f32, _mm_floor_ps, _mm_loadu_ps, _mm_max_ps,
+            _mm_max_ss, _mm_min_ps, _mm_movehdup_ps, _mm_movemask_ps, _mm_mul_ps, _mm_round_ps,
+            _mm_set1_ps, _mm_shuffle_ps, _mm_sub_ps, _mm_sub_ss, _MM_FROUND_NO_EXC,
+            _MM_FROUND_TO_ZERO,
+        };
+        let v0 = _mm_loadu_ps(v0_ptr as *const f32);
+        let v1 = _mm_loadu_ps(v1_ptr as *const f32);
+        let v2 = _mm_loadu_ps(v2_ptr as *const f32);
+
+        // Backface cull in volatile registers (`xmm0..xmm5` only!):
+        // `area2 = (v0.x - v1.x) * (v2.y - v0.y) - (v0.y - v1.y) * (v2.x - v0.x)`
+        let e0 = _mm_sub_ps(v0, v1);
+        let e2 = _mm_sub_ps(v2, v0);
+        let p = _mm_mul_ps(e0, _mm_shuffle_ps::<0x01>(e2, e2));
+        let area2 = _mm_cvtss_f32(_mm_sub_ss(p, _mm_movehdup_ps(p)));
+        if !(area2 > 0.0) {
+            return true;
+        }
+
+        // Direct `vminps`/`vmaxps`/`vroundps` (no Rust NaN-preserving `vcmpunordps` branches!)
+        let min_v = _mm_floor_ps(_mm_min_ps(_mm_min_ps(v0, v1), v2));
+        let max_v = _mm_max_ps(_mm_max_ps(v0, v1), v2);
+        let diff = _mm_sub_ps(max_v, min_v);
+        let extent = _mm_cvtss_f32(_mm_max_ss(diff, _mm_movehdup_ps(diff)));
+
+        if 2.0f32 >= extent {
+            let flags = *(binner.add(0xf4) as *const u32);
+            if (flags & 1) != 0 {
+                let z_thresh = *(binner.add(0xf0) as *const f32);
+                if (*v0_ptr)[2] > z_thresh && (*v1_ptr)[2] > z_thresh && (*v2_ptr)[2] > z_thresh {
+                    return true;
+                }
+            }
+            if (flags & 2) != 0 {
+                const TRUNC: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+                let half = _mm_set1_ps(0.5);
+                let t0 = _mm_round_ps::<TRUNC>(_mm_add_ps(v0, half));
+                let t1 = _mm_round_ps::<TRUNC>(_mm_add_ps(v1, half));
+                if (_mm_movemask_ps(_mm_cmpeq_ps(t0, t1)) & 3) == 3 {
+                    let t2 = _mm_round_ps::<TRUNC>(_mm_add_ps(v2, half));
+                    if (_mm_movemask_ps(_mm_cmpeq_ps(t2, t1)) & 3) == 3 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        let v0 = *v0_ptr;
+        let v1 = *v1_ptr;
+        let v2 = *v2_ptr;
+        let area2 = (v0[0] - v1[0]) * (v2[1] - v0[1]) - (v0[1] - v1[1]) * (v2[0] - v0[0]);
+        if !(area2 > 0.0) {
+            return true;
+        }
+        let min_x = v0[0].min(v1[0]).min(v2[0]).floor();
+        let min_y = v0[1].min(v1[1]).min(v2[1]).floor();
+        let max_x = v0[0].max(v1[0]).max(v2[0]);
+        let max_y = v0[1].max(v1[1]).max(v2[1]);
+        let dx = max_x - min_x;
+        let dy = max_y - min_y;
+        let extent = if dx > dy { dx } else { dy };
+        if 2.0f32 >= extent {
+            let flags = *(binner.add(0xf4) as *const u32);
+            if (flags & 1) != 0 {
+                let z_thresh = *(binner.add(0xf0) as *const f32);
+                if v0[2] > z_thresh && v1[2] > z_thresh && v2[2] > z_thresh {
+                    return true;
+                }
+            }
+            if (flags & 2) != 0 {
+                let (t0x, t0y) = ((v0[0] + 0.5).trunc(), (v0[1] + 0.5).trunc());
+                let (t1x, t1y) = ((v1[0] + 0.5).trunc(), (v1[1] + 0.5).trunc());
+                if t0x == t1x && t0y == t1y {
+                    let (t2x, t2y) = ((v2[0] + 0.5).trunc(), (v2[1] + 0.5).trunc());
+                    if t2x == t1x && t2y == t1y {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Testable entry for `OCCL_BinRasterTriangle` with an injectable small-triangle callback.
+#[inline(always)]
+#[allow(clippy::too_many_arguments, dead_code)]
 unsafe fn occl_bin_raster_triangle_inner(
     binner: *mut u8,
     v0_ptr: *const [f32; 4],
@@ -2919,66 +3494,46 @@ unsafe fn occl_bin_raster_triangle_inner(
     small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8,
 ) -> u8 {
     unsafe {
-        let v0 = *v0_ptr;
-        let v1 = *v1_ptr;
-        let v2 = *v2_ptr;
-
-        let ex0 = v0[0] - v1[0];
-        let ex1 = v1[0] - v2[0];
-        let ex2 = v2[0] - v0[0];
-        let ey0 = v0[1] - v1[1];
-        let ey1 = v1[1] - v2[1];
-        let ey2 = v2[1] - v0[1];
-
-        let area2 = ex0 * ey2 - ey0 * ex2;
-        if !(area2 > 0.0) {
+        if occl_bin_raster_triangle_is_culled(binner, v0_ptr, v1_ptr, v2_ptr) {
             return 0;
         }
+        occl_bin_raster_triangle_slow(
+            binner,
+            v0_ptr,
+            v1_ptr,
+            v2_ptr,
+            tri_out_buf,
+            local_tri_idx,
+            base_tri_idx,
+            small_tri_cb,
+        )
+    }
+}
 
-        let min_x = v0[0].min(v1[0]).min(v2[0]).floor();
-        let min_y = v0[1].min(v1[1]).min(v2[1]).floor();
-        let max_x = v0[0].max(v1[0]).max(v2[0]);
-        let max_y = v0[1].max(v1[1]).max(v2[1]);
-        let dx = max_x - min_x;
-        let dy = max_y - min_y;
-        // Matches `vmaxss dx, dy`: returns `dy` if either is NaN, else max.
-        let extent = if dx > dy { dx } else { dy };
-
-        let flags = *(binner.add(0xf4) as *const u32);
-        if 2.0f32 >= extent {
-            if (flags & 1) != 0 {
-                let z_thresh = *(binner.add(0xf0) as *const f32);
-                if v0[2] > z_thresh && v1[2] > z_thresh && v2[2] > z_thresh {
-                    return 0;
-                }
-            }
-            if (flags & 2) != 0 {
-                let t0x = (v0[0] + 0.5).trunc();
-                let t0y = (v0[1] + 0.5).trunc();
-                let t1x = (v1[0] + 0.5).trunc();
-                let t1y = (v1[1] + 0.5).trunc();
-                if t0x == t1x && t0y == t1y {
-                    let t2x = (v2[0] + 0.5).trunc();
-                    let t2y = (v2[1] + 0.5).trunc();
-                    if t2x == t1x && t2y == t1y {
-                        return 0;
-                    }
-                }
-            }
-        }
-
+/// Exact 7-arg Win64 slow-path trampoline for `recomp_occl_bin_raster_triangle`
+/// so the fast entry tail-jumps directly with a 0-byte stack frame and zero
+/// `IMAGE_BASE` load on culled triangles.
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn occl_bin_raster_triangle_slow_hook(
+    binner: *mut u8,
+    v0: *const [f32; 4],
+    v1: *const [f32; 4],
+    v2: *const [f32; 4],
+    tri_out_buf: *mut u8,
+    local_tri_idx: i32,
+    base_tri_idx: i32,
+) -> u8 {
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8 =
+            std::mem::transmute(base + OCCL_SMALL_TRI_COVERAGE_FN_RVA);
         occl_bin_raster_triangle_slow(
             binner,
             v0,
             v1,
             v2,
-            [ex0, ex1, ex2],
-            [ey0, ey1, ey2],
-            area2,
-            [min_x, min_y],
-            [max_x, max_y],
-            extent,
-            flags,
             tri_out_buf,
             local_tri_idx,
             base_tri_idx,
@@ -2999,10 +3554,10 @@ extern "win64" fn recomp_occl_bin_raster_triangle(
     base_tri_idx: i32,
 ) -> u8 {
     unsafe {
-        let base = IMAGE_BASE.load(Relaxed);
-        let small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8 =
-            std::mem::transmute(base + OCCL_SMALL_TRI_COVERAGE_FN_RVA);
-        occl_bin_raster_triangle_inner(
+        if occl_bin_raster_triangle_is_culled(binner, v0, v1, v2) {
+            return 0;
+        }
+        occl_bin_raster_triangle_slow_hook(
             binner,
             v0,
             v1,
@@ -3010,7 +3565,6 @@ extern "win64" fn recomp_occl_bin_raster_triangle(
             tri_out_buf,
             local_tri_idx,
             base_tri_idx,
-            small_tri_cb,
         )
     }
 }
@@ -3334,11 +3888,12 @@ unsafe fn anim_decompress_quantized_channels_avx2(
                 let s32 = _mm_add_epi32(s64, _mm_shuffle_epi32::<0xb1>(s64));
                 let val0 = _mm_cvtsi128_si32(s32);
 
-                let mut cur_lanes = [0i32; 8];
-                unsafe {
-                    std::arch::x86_64::_mm256_storeu_si256(cur_lanes.as_mut_ptr().cast(), cur);
-                }
-                let val1 = val0.wrapping_add(cur_lanes[lane_k as usize]);
+                // Extract `cur[lane_k]` directly in registers via `vpermd` (`_mm256_permutevar8x32_epi32`),
+                // eliminating the 32 B store -> 4 B load STLF stall on a stack array.
+                let cur_k = _mm_cvtsi128_si32(_mm256_castsi256_si128(
+                    std::arch::x86_64::_mm256_permutevar8x32_epi32(cur, v_k),
+                ));
+                let val1 = val0.wrapping_add(cur_k);
 
                 let f0 = val0 as f32;
                 let f1 = val1 as f32;
@@ -3356,6 +3911,7 @@ unsafe fn anim_decompress_quantized_channels_avx2(
 
 /// Scalar fallback / reference for `ANIM_DecompressQuantizedChannels`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"), allow(dead_code))]
 unsafe fn anim_decompress_quantized_channels_scalar(
     count: u32,
     mut stream: *const u8,
@@ -3486,8 +4042,25 @@ extern "win64" fn recomp_anim_decompress_quantized_channels(
     total_frames: u32,
     skip_sentinel_plus_16: u32,
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
     {
+        unsafe {
+            anim_decompress_quantized_channels_avx2(
+                count,
+                stream,
+                chan_ids,
+                frame_idx,
+                frac,
+                out_buf,
+                remap_table,
+                total_frames,
+                skip_sentinel_plus_16,
+            );
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             unsafe {
                 anim_decompress_quantized_channels_avx2(
@@ -3504,19 +4077,19 @@ extern "win64" fn recomp_anim_decompress_quantized_channels(
             }
             return;
         }
-    }
-    unsafe {
-        anim_decompress_quantized_channels_scalar(
-            count,
-            stream,
-            chan_ids,
-            frame_idx,
-            frac,
-            out_buf,
-            remap_table,
-            total_frames,
-            skip_sentinel_plus_16,
-        );
+        unsafe {
+            anim_decompress_quantized_channels_scalar(
+                count,
+                stream,
+                chan_ids,
+                frame_idx,
+                frac,
+                out_buf,
+                remap_table,
+                total_frames,
+                skip_sentinel_plus_16,
+            );
+        }
     }
 }
 
