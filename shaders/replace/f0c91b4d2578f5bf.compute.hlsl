@@ -67,8 +67,15 @@ ByteAddressBuffer open_cbv_word(uint w, out uint base_off)
 ByteAddressBuffer open_raw_word(uint w, out uint base_off)
 {
     bool hi = (w >> 31u) != 0u;
-    uint sh = t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
-    base_off = select(hi, w << 4u, sh);
+    [branch]
+    if (hi)
+    {
+        base_off = w << 4u;
+    }
+    else
+    {
+        base_off = t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
+    }
     uint slot = min(select(hi, HEAP_VIEW_SLOT, w), NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
