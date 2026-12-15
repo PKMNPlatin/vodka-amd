@@ -1412,6 +1412,44 @@ pub(crate) struct Quick {
 /// The slot of the view record `r` names, if a kept view of the table
 /// answers for it or it carries the slot of a view of per-frame memory
 /// whose set still has it: one load each. (A bind whose list named the
+/// Prefetches the `TABLE` or `PLACED_TABLE` [`KeyView`] slot that a captured
+/// 32-byte record will probe in [`quick`] / [`take`], hiding L3 latency in
+/// `State::stand`.
+#[inline(always)]
+pub(crate) fn prefetch_slot(words: &[u64; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let w0 = words[0];
+        if (w0 as u32) != super::VIEW_TAG {
+            return;
+        }
+        let i = (w0 >> 32) as u32;
+        let w1 = words[1];
+        let kind = (w1 as u32) >> KIND_SHIFT;
+        let slot = if kind == 0 {
+            TABLE.slot_made(i)
+        } else if kind == PLACED || kind == MIP {
+            let w3 = words[3];
+            if (w3 as u32) == ENTRY && (words[2] >> 32) as u32 == 0 && (w3 >> 32) as u32 != 0 {
+                PLACED_TABLE.slot_made((w1 >> 32) as u32)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(slot) = slot {
+            // SAFETY: non-faulting hint on a `'static` `KeyView` slot.
+            unsafe { _mm_prefetch(std::ptr::from_ref(slot).cast::<i8>(), _MM_HINT_T0) };
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = words;
+}
+
+/// The staged view's slot and kind from the lockless table or carried record,
+/// when the entry already answers for `r` (a repeat use in a list whose view
 /// slot already names it so; the first use in a list asks [`take`].)
 #[inline(always)]
 pub(crate) fn quick(r: &Record) -> Option<Quick> {

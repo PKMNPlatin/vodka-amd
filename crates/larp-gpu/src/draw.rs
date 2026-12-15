@@ -976,6 +976,36 @@ struct TableSnapshot {
 }
 
 impl TableSnapshot {
+    fn capture_with_prefetch(
+        &mut self,
+        built: &Built,
+        all: bool,
+        dirty: u8,
+        reads: Reads<'_>,
+        halves: &[u32],
+        mut read: impl FnMut(u32) -> [u64; 4],
+        prefetch: impl Fn(u32),
+    ) {
+        if all {
+            self.entries.clear();
+            let entries = &built.entries;
+            let len = entries.len();
+            self.entries.reserve(len);
+            for i in 0..len {
+                if i + 2 < len {
+                    prefetch(entries[i + 2] & crate::tablefill::INDEX);
+                }
+                let k = entries[i] & crate::tablefill::INDEX;
+                self.entries.push(read(k));
+            }
+        } else {
+            self.capture(built, false, dirty, reads, halves, read);
+            return;
+        }
+        self.halves.clear();
+        self.halves.extend(halves.iter().map(|&dword| read(dword / 8)));
+    }
+
     fn capture(
         &mut self,
         built: &Built,
@@ -3495,8 +3525,7 @@ fn view_bias(
 /// that many bytes, copied whole at submission with nothing asked of the
 /// guards (`Shadow::refresh_exact`); without one `len` bytes from there,
 /// as root views always were. Counted either way (diagnostics).
-fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64) {
-    let left = shadow.left(address);
+fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, left: u64) {
     if size != 0 {
         let len = size.min(left);
         #[cfg(feature = "diagnostics")]
@@ -3508,8 +3537,8 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
         return;
     }
     #[cfg(feature = "diagnostics")]
-    crate::rootsize::used(false, address, size, len, left);
-    shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
+    crate::rootsize::used(false, address, size, left, left);
+    shadow.refresh(list, address, left, Ask::sizeless(Who::RootSrv));
 }
 
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
@@ -5702,6 +5731,13 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return Ok(None);
             };
+            #[cfg(not(feature = "diagnostics"))]
+            if s.fed() {
+                hold_fed_once(&mut self.fed_held, list, s, address, size, Who::RootSrv);
+            } else {
+                refresh_root_srv(list, s, address, size, s.left(address));
+            }
+            #[cfg(feature = "diagnostics")]
             refresh_root_srv(list, s, address, size, s.left(address));
             (s.gpu(address), s.offset(address))
         };
@@ -7963,7 +7999,11 @@ impl State {
         let persistent = matches!(described, Described::Persistent(_));
         if persistent {
             let all = !stands || built.counts.moved != now.moved || cfg!(feature = "diagnostics");
-            snapshot.capture(built, all, built.counts.dirty_mask(now), reads, halves, read);
+            snapshot.capture_with_prefetch(built, all, built.counts.dirty_mask(now), reads, halves, read, |k| {
+                if k < in_heap {
+                    crate::descriptor::prefetch_record(table + u64::from(k) * 32);
+                }
+            });
         }
         // No driver calls, staging, residency waits or scratch uploads under
         // the rewrite lock. Live still protects the staged slots we resolve.
@@ -8012,7 +8052,18 @@ impl State {
             let (mut carried, mut next_bytes) = (0u64, 0);
             let mut lasts_mask = 0u8;
             built.found.clear();
-            for i in 0..built.entries.len() {
+            let n_entries = built.entries.len();
+            for i in 0..n_entries {
+                if i + 2 < n_entries {
+                    if let Some(entries) = captured {
+                        crate::descriptor::stage::prefetch_slot(&entries[i + 2]);
+                    } else {
+                        let next_k = built.entries[i + 2] & tablefill::INDEX;
+                        if next_k < in_heap {
+                            crate::descriptor::prefetch_record(table + u64::from(next_k) * 32);
+                        }
+                    }
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
@@ -8104,7 +8155,19 @@ impl State {
             built.reset_owing();
             let mut lasts_mask = 0u8;
             let mut next_bytes = 0usize;
-            for (i, e) in built.entries.iter_mut().enumerate() {
+            let n_retaken = built.entries.len();
+            for i in 0..n_retaken {
+                if i + 2 < n_retaken {
+                    if let Some(entries) = captured {
+                        crate::descriptor::stage::prefetch_slot(&entries[i + 2]);
+                    } else {
+                        let next_k = built.entries[i + 2] & tablefill::INDEX;
+                        if next_k < in_heap {
+                            crate::descriptor::prefetch_record(table + u64::from(next_k) * 32);
+                        }
+                    }
+                }
+                let e = &mut built.entries[i];
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run; their
                 // slots are stored in `entries` order.)

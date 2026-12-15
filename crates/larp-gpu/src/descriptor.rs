@@ -822,11 +822,36 @@ impl ShapeSet {
 
 const _: () = assert!(std::mem::size_of::<ShapeSet>() == 64);
 
+struct ShapeCache(std::cell::UnsafeCell<Option<Box<[ShapeSet; SHAPE_NUMBERS_SETS]>>>);
+
+impl ShapeCache {
+    const fn new() -> Self {
+        Self(std::cell::UnsafeCell::new(None))
+    }
+
+    #[inline(always)]
+    fn get_table(&self) -> Option<&mut [ShapeSet; SHAPE_NUMBERS_SETS]> {
+        // SAFETY: thread-local, never re-entered across `shape_at` or callers.
+        unsafe { (*self.0.get()).as_deref_mut() }
+    }
+
+    #[inline(always)]
+    fn get_or_init(&self) -> &mut [ShapeSet; SHAPE_NUMBERS_SETS] {
+        // SAFETY: thread-local, never re-entered across callers.
+        let slot = unsafe { &mut *self.0.get() };
+        slot.get_or_insert_with(|| {
+            vec![ShapeSet::EMPTY; SHAPE_NUMBERS_SETS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!())
+        })
+    }
+}
+
 thread_local! {
     /// The numbers of the shapes the thread named last, 4-way set-associative
     /// tag cache (one 64-byte cache line per set, 32 KiB total per thread).
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<ShapeSet>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static SHAPE_NUMBERS: ShapeCache = const { ShapeCache::new() };
 }
 
 /// Look up an already-numbered `shape` with precomputed hash `h`: first in
@@ -837,8 +862,9 @@ fn shape_cached(shape: &Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
-    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        let s = kept.get_mut(set)?;
+    let known = SHAPE_NUMBERS.with(|kept| {
+        let table = kept.get_table()?;
+        let s = &mut table[set];
         for w in 0..4 {
             let num_plus_one = s.numbers[w];
             if num_plus_one != 0 && s.hashes[w] == h {
@@ -870,11 +896,9 @@ fn shape_cached(shape: &Shape, h: u64) -> Option<u32> {
 
 #[inline]
 fn shape_cache_insert(set: usize, h: u64, n: u32) {
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_SETS, ShapeSet::EMPTY);
-        }
-        let s = &mut kept[set];
+    SHAPE_NUMBERS.with(|kept| {
+        let table = kept.get_or_init();
+        let s = &mut table[set];
         s.hashes.copy_within(0..3, 1);
         s.numbers.copy_within(0..3, 1);
         s.hashes[0] = h;
@@ -1546,6 +1570,21 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
     }
 }
 
+/// Non-faulting software prefetch for a 32-byte descriptor slot and its
+/// seqlock stripe ahead of [`read_record`].
+#[inline(always)]
+pub(crate) fn prefetch_record(handle: u64) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting hint; `stripe(handle)` is static.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch(handle as *const i8, _MM_HINT_T0);
+        _mm_prefetch(std::ptr::from_ref(stripe(handle)).cast::<i8>(), _MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = handle;
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1998,16 +2037,20 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
-        // A texture of `crate::texevents`: its levels go up now, and the
-        // slot is made after their copy, at the next submission.
-        if crate::texevents::takes(&view) {
-            crate::texevents::placed(&view);
-            if handle != 0 {
-                event_record(handle, view);
+        // Buffer SRVs (`D3D12_RESOURCE_DIMENSION_BUFFER == 1`) are never
+        // managed by `texevents` (`takes` and `left` both bail on `r[0] == 1`).
+        if resource[0] != 1 {
+            // A texture of `crate::texevents`: its levels go up now, and the
+            // slot is made after their copy, at the next submission.
+            if crate::texevents::takes(&view) {
+                crate::texevents::placed(&view);
+                if handle != 0 {
+                    event_record(handle, view);
+                }
+                return;
             }
-            return;
+            crate::texevents::left(&view);
         }
-        crate::texevents::left(&view);
         placed_record(handle, view);
     }
 }
