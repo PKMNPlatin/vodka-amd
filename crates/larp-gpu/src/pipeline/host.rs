@@ -584,17 +584,21 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
-    /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
-    pub(crate) quad: bool,
     /// It runs the translation that reads every table constant view through the
     /// lists (`Shader::lists_translated`): its pipeline's root SRVs of them passed 64 dwords.
     pub(crate) lists: bool,
-    /// The stage fell back to the unreplaced translation after D3D12 refused
-    /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
-    pub(crate) fallback: bool,
+    /// Cached pointer to the resolved [`Translated`] living inside `self.shader`'s
+    /// immutable `OnceLock<Translated>`, avoiding per-draw branch + `Arc` + `OnceLock`
+    /// lookups in [`Stage::translated`].
+    translated: *const Translated,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
+
+// SAFETY: `Stage::translated` points to an immutable `Translated` (`Send + Sync`)
+// stored inside `self.shader: Arc<Shader>`'s `OnceLock`, which outlives `Stage`.
+unsafe impl Send for Stage {}
+unsafe impl Sync for Stage {}
 
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
@@ -768,21 +772,12 @@ impl Plan {
 }
 
 impl Stage {
+    #[inline(always)]
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad {
-            if self.lists {
-                self.shader.quad_lists_translated()
-            } else {
-                self.shader.quad_translated()
-            }
-        } else if self.lists {
-            self.shader.lists_translated()
-        } else if self.fallback {
-            self.shader.unreplaced_translated()
-        } else {
-            self.shader.translated()
-        }
-        .expect("host pipelines are made from translated shaders")
+        // SAFETY: `self.translated` was obtained from `self.shader`'s immutable
+        // `OnceLock<Translated>` at `Stage` construction, and `self.shader: Arc<Shader>`
+        // keeps that heap allocation alive for the entire lifetime of `self`.
+        unsafe { &*self.translated }
     }
 }
 
@@ -1042,9 +1037,8 @@ impl HostPipeline {
                     walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                     heap_structures: !stage_fallback && !lists && crate::shader_replace::heap_structures(&shader.hash),
-                    quad,
                     lists,
-                    fallback: stage_fallback,
+                    translated: std::ptr::from_ref(translated),
                     plan: translated.plan(),
                 };
                 let dwords = t.user_data_dwords();
