@@ -140,6 +140,18 @@ static STREAMING_MGR_SLOT: AtomicUsize = AtomicUsize::new(0);
 type InitTlsTidFn = unsafe extern "win64" fn() -> u32;
 type CritSectionWaitFn = unsafe extern "win64" fn(*mut u8, u32, u64) -> u8;
 
+#[cfg(windows)]
+static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn init_title_tls_index() -> usize {
+    let idx = larp_loader::title_tls_index().unwrap_or(0) as usize;
+    TITLE_TLS_INDEX.store(idx, Relaxed);
+    idx
+}
+
 #[inline(always)]
 pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
     let tls_array: *const *mut u8;
@@ -151,7 +163,10 @@ pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
             options(nostack, pure, readonly),
         );
         #[cfg(windows)]
-        let tls_idx = larp_loader::title_tls_index().unwrap_or(0) as usize;
+        let tls_idx = {
+            let cached = TITLE_TLS_INDEX.load(Relaxed);
+            if cached != usize::MAX { cached } else { init_title_tls_index() }
+        };
         #[cfg(not(windows))]
         let tls_idx = 0usize;
         *tls_array.add(tls_idx)
