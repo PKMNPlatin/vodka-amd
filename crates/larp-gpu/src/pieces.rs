@@ -110,8 +110,8 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -152,7 +152,7 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    update_shadows(|v| *v = vec![None; slots as usize]);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -243,13 +243,30 @@ impl Piece {
     }
 }
 
+/// Free runs of a large buffer, indexed by both start unit (for O(log N)
+/// neighbor coalescing on [`give`]) and `(len, first)` (for O(log N) best-fit
+/// lookup on [`take_units`] instead of an O(N) `BTreeMap` linear scan).
+struct FreeRuns {
+    by_addr: BTreeMap<u32, u32>,
+    by_size: BTreeSet<(u32, u32)>,
+}
+
+impl FreeRuns {
+    fn new(units: u32) -> Self {
+        Self {
+            by_addr: BTreeMap::from([(0, units)]),
+            by_size: BTreeSet::from([(units, 0)]),
+        }
+    }
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// A large buffer's free units: first unit → units, apart, plus size index.
+    free: Option<FreeRuns>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -305,8 +322,19 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
-/// slots), read at every bind without the state's lock.
-static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// slots), published as an immutable snapshot so hot `answer()` lookups
+/// read a thread-local copy without contending on `SHADOWS.read()` across
+/// all recording threads.
+static SHADOWS: RwLock<Option<Arc<Vec<Option<Arc<Shadow>>>>>> = RwLock::new(None);
+static SHADOWS_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn update_shadows(f: impl FnOnce(&mut Vec<Option<Arc<Shadow>>>)) {
+    let mut guard = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = guard.as_deref().cloned().unwrap_or_default();
+    f(&mut next);
+    *guard = Some(Arc::new(next));
+    SHADOWS_GEN.fetch_add(1, Release);
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -349,13 +377,14 @@ impl State {
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                        for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
+                        update_shadows(|shadows| {
+                            for s in slot..slot + b.slots {
+                                self.taken[s as usize] = false;
+                                if let Some(e) = shadows.get_mut(s as usize) {
+                                    *e = None;
+                                }
                             }
-                        }
+                        });
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
@@ -426,16 +455,17 @@ impl State {
         });
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
-            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-            for s in slot..slot + slots {
-                self.taken[s as usize] = true;
-                if let Some(e) = shadows.get_mut(s as usize) {
-                    *e = Some(shadow.clone());
+            update_shadows(|shadows| {
+                for s in slot..slot + slots {
+                    self.taken[s as usize] = true;
+                    if let Some(e) = shadows.get_mut(s as usize) {
+                        *e = Some(shadow.clone());
+                    }
                 }
-            }
+            });
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| FreeRuns::new(UNITS));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -603,30 +633,35 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
+/// `n` units from the smallest free run that has them (O(log N) best-fit).
+fn take_units(free: &mut FreeRuns, n: u32) -> Option<u32> {
+    let &(len, first) = free.by_size.range((n, 0)..).next()?;
+    free.by_size.remove(&(len, first));
+    free.by_addr.remove(&first);
     if len > n {
-        free.insert(first + n, len - n);
+        free.by_addr.insert(first + n, len - n);
+        free.by_size.insert((len - n, first + n));
     }
     Some(first)
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
+fn give(free: &mut FreeRuns, mut first: u32, mut n: u32) {
+    if let Some((&a, &len)) = free.by_addr.range(..first).next_back()
         && a + len == first
     {
-        free.remove(&a);
+        free.by_addr.remove(&a);
+        free.by_size.remove(&(len, a));
         first = a;
         n += len;
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
+    if let Some(&len) = free.by_addr.get(&(first + n)) {
+        free.by_addr.remove(&(first + n));
+        free.by_size.remove(&(len, first + n));
         n += len;
     }
-    free.insert(first, n);
+    free.by_addr.insert(first, n);
+    free.by_size.insert((n, first));
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -901,7 +936,19 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    thread_local! {
+        static LOCAL_SHADOWS: std::cell::RefCell<(u64, Option<Arc<Vec<Option<Arc<Shadow>>>>>)> =
+            const { std::cell::RefCell::new((0, None)) };
+    }
+    let generation = SHADOWS_GEN.load(Acquire);
+    let slot = slot_of(address) as usize;
+    let shadow = LOCAL_SHADOWS.with_borrow_mut(|cache| {
+        if cache.0 != generation {
+            cache.1 = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).clone();
+            cache.0 = generation;
+        }
+        cache.1.as_ref()?.get(slot)?.clone()
+    });
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
