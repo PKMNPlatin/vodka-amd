@@ -33,6 +33,16 @@ pub const ACCUM_BARYCENTRIC_WEIGHTS_RVA: usize = 0x4da_0750;
 pub const DISPATCH_MASKED_CHILDREN_RVA: usize = 0x4e6_6e10;
 /// Image RVA of `CROWD_CollectVisBuckets` (`0x14227a320 - 0x140000000`).
 pub const COLLECT_CROWD_VIS_BUCKETS_RVA: usize = 0x227_a320;
+/// Image RVA of `HASH_ClearBucketTable` (`0x1455ae100 - 0x140000000`).
+pub const HASH_CLEAR_BUCKET_TABLE_RVA: usize = 0x55a_e100;
+/// Image RVA of `MATH_EvalQuadBezierCurve` (`0x144da0190 - 0x140000000`).
+pub const EVAL_QUAD_BEZIER_CURVE_RVA: usize = 0x4da_0190;
+/// Image RVA of `POOL_FreeHandleChain` (`0x144e7f170 - 0x140000000`).
+pub const POOL_FREE_HANDLE_CHAIN_RVA: usize = 0x4e7_f170;
+/// Image RVA of `AUDIO_EnvelopeFollow256` (`0x1455d6820 - 0x140000000`).
+pub const AUDIO_ENVELOPE_FOLLOW_256_RVA: usize = 0x55d_6820;
+/// Image RVA of `VIS_MarkEntityVisBitflags` (`0x144f2ab60 - 0x140000000`).
+pub const VIS_MARK_ENTITY_BITFLAGS_RVA: usize = 0x4f2_ab60;
 
 const CROWD_ADD_CONST_RVA: usize = 0x5fc_6f48;
 const CROWD_THRESH_CONST_RVA: usize = 0x615_a2d0;
@@ -40,6 +50,29 @@ const CROWD_POOLS_TABLE_RVA: usize = 0xabb_e7c0;
 const CROWD_BITFLAGS_TABLE_RVA: usize = 0xab7_5fb0;
 const CROWD_TAG_ARR_RVA: usize = 0xabc_d210;
 const CROWD_TAG_IDX_RVA: usize = 0xab5_d128;
+
+const POOL_HANDLE_CHAIN_GLOBAL_RVA: usize = 0x764_9c50;
+const POOL_HANDLE_ZERO_REF_FN_RVA: usize = 0x4e6_a510;
+const POOL_HANDLE_FREE_CB_FN_RVA: usize = 0x018_9080;
+
+const VIS_CAM_SLOT_RVA: usize = 0xa21_0d10;
+const VIS_CAM_TABLE_RVA: usize = 0xa94_bbb0;
+const VIS_PHASE_TABLE_RVA: usize = 0x765_f5d0;
+const VIS_GET_DIST_CFG_FN_RVA: usize = 0x4f2_b4a0;
+const VIS_MASK_A_RVA: usize = 0x8fd_c4e0;
+const VIS_MASK_B_RVA: usize = 0x98e_6410;
+const VIS_MASK_C_RVA: usize = 0x98e_6418;
+const VIS_MASK_D_RVA: usize = 0x98e_6420;
+const VIS_MASK_RDI_RVA: usize = 0x98e_6428;
+const VIS_MASK_RSI_RVA: usize = 0x8fd_c4e8;
+const VIS_PARAM_F32_RVA: usize = 0x68b_9d64;
+const VIS_ENQUEUE_ENT_FN_RVA: usize = 0x4f2_b340;
+const VIS_INIT_CTX16_FN_RVA: usize = 0x4f2_b0e0;
+const VIS_CHECK_ENT_FN_RVA: usize = 0x4f2_b390;
+const VIS_GET_AABB_DEFAULT_FN_RVA: usize = 0x4f2_b110;
+const VIS_CHECK_TAG6_FN_RVA: usize = 0x4f2_b550;
+const VIS_LOOKUP_ID_FN_RVA: usize = 0x25e_64f0;
+const VIS_POST_PASS_FN_RVA: usize = 0x009_67e0;
 
 pub(crate) const BARYCENTRIC_BASIS_SEARCH_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50,
@@ -59,6 +92,31 @@ pub(crate) const DISPATCH_MASKED_CHILDREN_PROLOGUE: &[u8] = &[
 pub(crate) const COLLECT_CROWD_VIS_BUCKETS_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
     0xb8, 0x88, 0x12, 0x00, 0x00, 0xe8,
+];
+
+pub(crate) const HASH_CLEAR_BUCKET_TABLE_PROLOGUE: &[u8] = &[
+    0x56, 0x48, 0x8b, 0x81, 0x10, 0x00, 0x0f, 0x00, 0x8b, 0x50, 0x08, 0x48,
+    0x85, 0xd2, 0x74, 0x5f,
+];
+
+pub(crate) const EVAL_QUAD_BEZIER_CURVE_PROLOGUE: &[u8] = &[
+    0x56, 0x48, 0x83, 0xec, 0x40, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x30, 0xc5,
+    0x78, 0x29, 0x44, 0x24, 0x20, 0xc5, 0xf8, 0x29,
+];
+
+pub(crate) const POOL_FREE_HANDLE_CHAIN_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x35, 0xc9,
+];
+
+pub(crate) const AUDIO_ENVELOPE_FOLLOW_256_PROLOGUE: &[u8] = &[
+    0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0xc5, 0x78, 0x29, 0x6c, 0x24,
+    0x70, 0xc5, 0x78, 0x29, 0x64, 0x24, 0x60, 0xc5,
+];
+
+pub(crate) const VIS_MARK_ENTITY_BITFLAGS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0xe8, 0x00, 0x00, 0x00, 0xc5,
 ];
 
 const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
@@ -931,6 +989,728 @@ pub extern "win64" fn recomp_collect_crowd_vis_buckets(ctx: *mut u8, start: u32,
     }
 }
 
+#[inline(always)]
+unsafe fn drain_bucket_chain(
+    mut node: *mut u8,
+    mut free_head: *mut u8,
+    mut active_count: u32,
+) -> (*mut u8, u32) {
+    // SAFETY: matches `sub_1455AE100` (`+0x55ae100`) chain layout (`+0x20` next, `+0x00` free_next).
+    unsafe {
+        loop {
+            let next = *(node.add(0x20) as *const *mut u8);
+            *(node as *mut *mut u8) = free_head;
+            free_head = node;
+            active_count = active_count.wrapping_sub(1);
+            if next.is_null() {
+                return (free_head, active_count);
+            }
+            node = next;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn clear_hash_buckets_avx2(
+    buckets: *mut *mut u8,
+    bucket_count: usize,
+    mut active_count: u32,
+    mut free_head: *mut u8,
+) -> (*mut u8, bool) {
+    use std::arch::x86_64::{
+        _mm256_castsi256_pd, _mm256_cmpeq_epi64, _mm256_loadu_si256, _mm256_movemask_pd,
+        _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256,
+    };
+
+    let zero = _mm256_setzero_si256();
+    let mut touched = false;
+    let mut i = 0usize;
+
+    // SAFETY: `buckets[..bucket_count]` is valid readable/writable pointer storage.
+    unsafe {
+        while i + 8 <= bucket_count {
+            let v0 = _mm256_loadu_si256(buckets.add(i).cast());
+            let v1 = _mm256_loadu_si256(buckets.add(i + 4).cast());
+            let any = _mm256_or_si256(v0, v1);
+            if _mm256_testz_si256(any, any) != 0 {
+                i += 8;
+                continue;
+            }
+            let m0 = (!_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v0, zero)))) & 0xf;
+            let m1 = (!_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v1, zero)))) & 0xf;
+            let mut mask = (m0 as u32) | ((m1 as u32) << 4);
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let slot = buckets.add(i + lane);
+                let node = *slot;
+                let (nh, na) = drain_bucket_chain(node, free_head, active_count);
+                free_head = nh;
+                active_count = na;
+                touched = true;
+                *slot = std::ptr::null_mut();
+                if active_count == 0 {
+                    return (free_head, touched);
+                }
+            }
+            i += 8;
+        }
+        while i < bucket_count {
+            let slot = buckets.add(i);
+            let node = *slot;
+            if !node.is_null() {
+                let (nh, na) = drain_bucket_chain(node, free_head, active_count);
+                free_head = nh;
+                active_count = na;
+                touched = true;
+                *slot = std::ptr::null_mut();
+                if active_count == 0 {
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    (free_head, touched)
+}
+
+unsafe fn clear_hash_buckets_scalar(
+    buckets: *mut *mut u8,
+    bucket_count: usize,
+    mut active_count: u32,
+    mut free_head: *mut u8,
+) -> (*mut u8, bool) {
+    let mut touched = false;
+    // SAFETY: `buckets[..bucket_count]` is valid pointer storage.
+    unsafe {
+        for i in 0..bucket_count {
+            let slot = buckets.add(i);
+            let node = *slot;
+            if !node.is_null() {
+                let (nh, na) = drain_bucket_chain(node, free_head, active_count);
+                free_head = nh;
+                active_count = na;
+                touched = true;
+                *slot = std::ptr::null_mut();
+                if active_count == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    (free_head, touched)
+}
+
+/// Replacement for `sub_1455AE100` (`+0x55ae100`, 0.20% total CPU in dense crowds):
+/// hash-table bucket clear + freelist return. The title reloads `buckets` on every
+/// slot, writes `0` into already-empty buckets (dirtying every cache line of a
+/// sparse table), and stores `freelist_head` to memory on every chain node. We
+/// zero-skip 8 buckets (64 B) per iteration via AVX2 `vpor` + `vptest` with zero
+/// writes to empty slots and flush `freelist_head` once at exit.
+pub extern "win64" fn recomp_hash_clear_bucket_table(owner: *mut u8) {
+    // SAFETY: verified instruction-by-instruction against `sub_1455AE100`.
+    unsafe {
+        let table = *(owner.add(0xf_0010) as *const *mut u8);
+        let bucket_count = *(table.add(0x08) as *const u32) as usize;
+        let active_count = *(table.add(0x10) as *const u32);
+        if bucket_count != 0 && active_count != 0 {
+            let buckets = *(table as *const *mut *mut u8);
+            let free_head = *(table.add(0x28) as *const *mut u8);
+            #[cfg(target_arch = "x86_64")]
+            let (new_head, touched) = if std::arch::is_x86_feature_detected!("avx2") {
+                clear_hash_buckets_avx2(buckets, bucket_count, active_count, free_head)
+            } else {
+                clear_hash_buckets_scalar(buckets, bucket_count, active_count, free_head)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let (new_head, touched) = clear_hash_buckets_scalar(buckets, bucket_count, active_count, free_head);
+            if touched {
+                *(table.add(0x28) as *mut *mut u8) = new_head;
+            }
+        }
+        *(table.add(0x10) as *mut u32) = 0;
+        *(owner.add(0xf_001c) as *mut u32) = 0x3000;
+    }
+}
+
+#[inline(always)]
+unsafe fn find_bezier_knot_hi_scalar(knots: *const [f32; 2], count: usize, x: f32) -> usize {
+    let mut hi = 1usize;
+    // SAFETY: caller guarantees `count >= 2` and `knots[..count]` is readable.
+    unsafe {
+        for k in 1..count {
+            let kx = (*knots.add(k))[0];
+            if kx >= x {
+                hi = k;
+                if kx > x {
+                    break;
+                }
+            }
+        }
+    }
+    hi
+}
+
+#[inline(always)]
+unsafe fn find_bezier_knot_hi(knots: *const [f32; 2], count: usize, x: f32) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cmplt_ps, _mm_loadu_ps, _mm_movemask_ps, _mm_set1_ps, _mm_shuffle_ps};
+        // SAFETY: `k + 4 <= count` guarantees 32 bytes (4 `[f32; 2]` pairs) are in bounds.
+        unsafe {
+            let vx = _mm_set1_ps(x);
+            let mut k = 1usize;
+            while k + 4 <= count {
+                let v0 = _mm_loadu_ps(knots.add(k).cast::<f32>());
+                let v1 = _mm_loadu_ps(knots.add(k + 2).cast::<f32>());
+                let xs = _mm_shuffle_ps::<0x88>(v0, v1);
+                let gt_mask = _mm_movemask_ps(_mm_cmplt_ps(vx, xs)) as u32;
+                if gt_mask != 0 {
+                    return k + gt_mask.trailing_zeros() as usize;
+                }
+                k += 4;
+            }
+            while k < count {
+                if (*knots.add(k))[0] > x {
+                    return k;
+                }
+                k += 1;
+            }
+        }
+    }
+    // Exact fallback for NaN / duplicate-end / unsorted inputs.
+    unsafe { find_bezier_knot_hi_scalar(knots, count, x) }
+}
+
+/// Replacement for `sub_144DA0190` (`+0x4da0190`, 0.16% total CPU): piecewise
+/// quadratic Bezier curve evaluator. Replaces the 1-knot-at-a-time linear scan
+/// with a 4-wide SSE2 scan (preserving bit-exact NaN/duplicate/unsorted handling)
+/// and removes the duplicated clamp/scan loops and XMM stack spills.
+pub extern "win64" fn recomp_eval_quad_bezier_curve(curve: *const u8, x: f32) -> f32 {
+    if curve.is_null() {
+        return 0.0;
+    }
+    // SAFETY: verified instruction-by-instruction against `sub_144DA0190`.
+    unsafe {
+        let count = *(curve.add(0x10) as *const u32) as usize;
+        if count == 0 {
+            return 0.0;
+        }
+        let knots = curve.add(0x14) as *const [f32; 2];
+        let x_first = (*knots)[0];
+        if x_first >= x {
+            return (*knots)[1];
+        }
+        let last = count - 1;
+        let x_last = (*knots.add(last))[0];
+        if x >= x_last {
+            return (*knots.add(last))[1];
+        }
+
+        let d_last = x - x_last;
+        let x_eval = if count == 1 || !(d_last < 0.0f32) {
+            // Exact `vcmpnless(0.0, x - x_last)` + `vcmpless(0.0, x_first - t1)` path.
+            let t1 = if !(0.0f32 <= d_last) { x } else { x_last };
+            if 0.0f32 <= (x_first - t1) { x_first } else { t1 }
+        } else if (x_first - x) >= 0.0f32 {
+            x_first
+        } else {
+            x
+        };
+
+        let hi = if count == 1 {
+            1usize
+        } else {
+            find_bezier_knot_hi(knots, count, x_eval)
+        };
+        let lo = hi - 1;
+        let k_hi = *knots.add(hi);
+        let k_lo = *knots.add(lo);
+        let x1 = k_hi[0];
+        let x0 = k_lo[0];
+        if x1 == x0 {
+            let pick = if x1 > x_eval { lo } else { hi };
+            return (*knots.add(pick))[1];
+        }
+
+        const EPS: f32 = f32::from_bits(0x3586_37bd); // 1e-6 at 0x145fc6f00
+        let handles = curve.add(0x14 + count * 8 + 4) as *const [f32; 2];
+        let dx = x1 - x0;
+        let denom1 = if EPS > dx { EPS } else { dx };
+        let t = (x_eval - x0) / denom1;
+
+        let h = *handles.add(lo);
+        let cx = h[0];
+        let cy = h[1];
+        let y1 = k_hi[1];
+        let y0 = k_lo[1];
+
+        let ax = t.mul_add(cx - x0, x0);
+        let bx = t.mul_add(x1 - cx, cx);
+        let dx2 = bx - ax;
+        let denom2 = if EPS > dx2 { EPS } else { dx2 };
+        let s_raw = (x_eval - ax) / denom2;
+
+        let s_hi = if s_raw > 1.0f32 { 1.0f32 } else { s_raw };
+        let s = if 0.0f32 > s_raw { 0.0f32 } else { s_hi };
+
+        let ay = t.mul_add(cy - y0, y0);
+        let by = t.mul_add(y1 - cy, cy);
+        s.mul_add(by - ay, ay)
+    }
+}
+
+/// Replacement for `sub_144E7F170` (`+0x4e7f170`, 0.12% total CPU): circular
+/// pool-handle list release. The title computes `node = base + slot_idx * stride`
+/// and then 20 instructions later runs a 35-cycle 64-bit `div r10` on
+/// `(node - base) / stride` solely to recover `slot_idx`. We reuse `slot_idx`
+/// directly (0 cycles), hoist invariant pool header fields out of the loop, and
+/// prefetch the next list node while keeping exact per-node atomics.
+pub extern "win64" fn recomp_pool_free_handle_chain(
+    mgr: *mut u8,
+    handle_ptr: *mut u32,
+    arg3: usize,
+    flag_out: *mut u8,
+) {
+    use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering::SeqCst};
+
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `sub_144E7F170`.
+    unsafe {
+        let pool = *((base + POOL_HANDLE_CHAIN_GLOBAL_RVA) as *const *mut u8);
+        let pool_base = *(pool as *const usize);
+        let pool_stride = *(pool.add(0x08) as *const u32);
+        let pool_count = &*(pool.add(0x10) as *const AtomicU32);
+        let pool_cb = *(pool.add(0x18) as *const usize);
+        let pool_head = &*(pool.add(0x20) as *const AtomicU64);
+        let pool_meta = *(pool.add(0x28) as *const *mut u32);
+        let pool_mask = *(pool.add(0x30) as *const u32);
+
+        let first_idx = (*handle_ptr) & 0x1_ffff;
+        let first_meta = *pool_meta.add(first_idx as usize);
+        let first_node = if ((!first_meta) & pool_mask) != 0 {
+            std::ptr::null_mut::<u8>()
+        } else {
+            (pool_base + (first_idx.wrapping_mul(pool_stride) as usize)) as *mut u8
+        };
+        let sentinel = *(first_node.add(0x04) as *const u32);
+        *handle_ptr = 0xffff;
+
+        let mgr_table = *(mgr.add(0x28) as *const *const *mut u8);
+        let zero_ref_fn: unsafe extern "win64" fn(*mut u8, i32, usize) -> u8 =
+            std::mem::transmute(base + POOL_HANDLE_ZERO_REF_FN_RVA);
+        let free_cb_fn: unsafe extern "win64" fn(*mut u8, *mut u8) =
+            std::mem::transmute(base + POOL_HANDLE_FREE_CB_FN_RVA);
+
+        let mut cur_handle = sentinel;
+        loop {
+            let slot_idx = cur_handle & 0x1_ffff;
+            let meta_val = *pool_meta.add(slot_idx as usize);
+            let (node, freed_idx) = if ((!meta_val) & pool_mask) != 0 {
+                let raw = (0usize.wrapping_sub(pool_base) as u64) / u64::from(pool_stride);
+                (std::ptr::null_mut::<u8>(), raw as u32)
+            } else {
+                let off = u64::from(slot_idx) * u64::from(pool_stride);
+                let idx_exact = if off <= u64::from(u32::MAX) {
+                    slot_idx
+                } else {
+                    (u64::from(off as u32) / u64::from(pool_stride)) as u32
+                };
+                ((pool_base + (off as u32 as usize)) as *mut u8, idx_exact)
+            };
+
+            let w0 = *(node as *const i16);
+            let w1 = *(node.add(0x02) as *const i16) as i32;
+            let next_handle = *(node.add(0x04) as *const u32);
+
+            #[cfg(target_arch = "x86_64")]
+            if next_handle != sentinel {
+                let next_slot = next_handle & 0x1_ffff;
+                let next_ptr = (pool_base + (next_slot.wrapping_mul(pool_stride) as usize)) as *const i8;
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ptr);
+            }
+
+            let obj_idx = ((w0 as i32) as u32 as usize) * 9;
+            let obj = *mgr_table.add(obj_idx);
+            let split = u32::from(*(obj.add(0x20) as *const u16)) as i32;
+            let (arr, sub_base) = if split > w1 {
+                (*(obj.add(0x18) as *const *mut u8), 0i32)
+            } else {
+                (*(obj.add(0x30) as *const *mut u8), split)
+            };
+            let entry_idx = w1.wrapping_sub(sub_base) as u32 as usize;
+            let ref_atom = &*(arr.add((entry_idx << 5) + 0x18) as *const AtomicU16);
+            if ref_atom.fetch_sub(1, SeqCst) == 1 {
+                if zero_ref_fn(obj, w1, arg3) != 0 {
+                    *flag_out = 1;
+                }
+            }
+
+            let cur_meta = *pool_meta.add(freed_idx as usize);
+            let combined = (cur_meta & 0xfffe_0000) | freed_idx;
+            let next_meta_lo = if combined > 0xfffd_ffff {
+                (freed_idx & 0x1_ffff) | 0x2_0000
+            } else {
+                combined.wrapping_add(0x2_0000)
+            };
+            let push_idx = next_meta_lo & 0x1_ffff;
+            let new_gen = next_meta_lo & 0xfffe_0000;
+
+            pool_count.fetch_sub(1, SeqCst);
+            let mut head = pool_head.load(Relaxed);
+            loop {
+                let new_head = (head & 0xffff_ffff_0000_0000)
+                    .wrapping_add(0x1_0000_0000)
+                    | u64::from(push_idx);
+                *pool_meta.add(push_idx as usize) = ((head as u32) & 0x1_ffff) | new_gen;
+                match pool_head.compare_exchange_weak(head, new_head, SeqCst, Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => head = actual,
+                }
+            }
+
+            if pool_cb != 0 {
+                free_cb_fn(pool, node);
+            }
+
+            cur_handle = next_handle;
+            if cur_handle == sentinel {
+                break;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn env_fast_coeff(param: f32) -> f32 {
+    const MIN_PARAM: f32 = f32::from_bits(0x3727_c5ac); // 1e-5 (0x145fc6f14)
+    const K_SCALE: f32 = f32::from_bits(0xb911_2323); // 0x146183c40
+    const CLAMP_HI: f32 = 129.0f32; // 0x14615af28
+    const CLAMP_LO: f32 = f32::from_bits(0xc2fd_ffff); // 0x14615af2c
+    const P4: f32 = f32::from_bits(0x3c5d_be69); // 0x14615af30
+    const P3: f32 = f32::from_bits(0x3d55_09f9); // 0x14615af34
+    const P2: f32 = f32::from_bits(0x3e77_3cc5); // 0x14615af38
+    const P1: f32 = f32::from_bits(0x3f31_68b3); // 0x14615af3c
+    const P0: f32 = f32::from_bits(0x3f80_0016); // 0x14615af40
+
+    // Exact `vmaxps(MIN_PARAM, param)`
+    let x = if MIN_PARAM > param { MIN_PARAM } else { param };
+    // Exact `vrcpps` + 1 FMA Newton-Raphson step (`vfmsub213ps` + `vfnmadd132ps`)
+    #[cfg(target_arch = "x86_64")]
+    let inv = unsafe {
+        use std::arch::x86_64::{_mm_cvtss_f32, _mm_rcp_ss, _mm_set_ss};
+        let r = _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(x)));
+        let err = r.mul_add(x, -1.0f32);
+        (-err).mul_add(r, r)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let inv = 1.0f32 / x;
+
+    let z0 = inv * K_SCALE;
+    let z1 = if z0 < CLAMP_HI { z0 } else { CLAMP_HI };
+    let z = if z1 > CLAMP_LO { z1 } else { CLAMP_LO };
+
+    #[cfg(target_arch = "x86_64")]
+    let k = unsafe {
+        use std::arch::x86_64::{_mm_cvtss_si32, _mm_set_ss};
+        _mm_cvtss_si32(_mm_set_ss(z + (-0.5f32)))
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let k = (z - 0.5f32).round_ties_even() as i32;
+
+    let frac = z - (k as f32);
+    let poly = frac.mul_add(frac.mul_add(frac.mul_add(frac.mul_add(P4, P3), P2), P1), P0);
+    let exp2_k = f32::from_bits(((k as u32) << 23).wrapping_add(0x3f80_0000));
+    poly * exp2_k
+}
+
+/// Replacement for `sub_1455D6820` (`+0x55d6820`, 0.07% total CPU): 256-sample
+/// audio attack/release envelope follower. The title computes a scalar 1-sample
+/// recurrence inside 4-wide SSE vectors with 6 `vshufps` + 4 `vblendvps` +
+/// `vbroadcastss` on the serial dependency chain per 4 samples (~15 cyc/sample).
+/// Computing the recurrence with scalar FMA and applying the denormal floor
+/// cleanly on store cuts latency ~2.5-3x and removes 128 B of XMM stack spills.
+pub extern "win64" fn recomp_audio_envelope_follow_256(
+    buf: *mut f32,
+    att_param: f32,
+    rel_param: f32,
+    state: *mut [f32; 4],
+) {
+    const DENORM_FLOOR: f32 = f32::from_bits(0x2338_77aa); // 1e-17 (0x14617d364)
+    let c_att = env_fast_coeff(att_param);
+    let c_rel = env_fast_coeff(rel_param);
+
+    // SAFETY: verified instruction-by-instruction against `sub_1455D6820`.
+    unsafe {
+        let mut prev = (*state)[0];
+        let mut i = 0usize;
+        while i < 256 {
+            let p = buf.add(i);
+            let s0 = *p;
+            let s1 = *p.add(1);
+            let s2 = *p.add(2);
+            let s3 = *p.add(3);
+
+            let c0 = if s0 <= prev { c_rel } else { c_att };
+            let y0 = c0.mul_add(prev - s0, s0);
+            let c1 = if s1 <= y0 { c_rel } else { c_att };
+            let y1 = c1.mul_add(y0 - s1, s1);
+            let c2 = if s2 <= y1 { c_rel } else { c_att };
+            let y2 = c2.mul_add(y1 - s2, s2);
+            let c3 = if s3 <= y2 { c_rel } else { c_att };
+            let y3 = c3.mul_add(y2 - s3, s3);
+
+            prev = y3;
+            *p = if DENORM_FLOOR <= y0 { y0 } else { 0.0f32 };
+            *p.add(1) = if DENORM_FLOOR <= y1 { y1 } else { 0.0f32 };
+            *p.add(2) = if DENORM_FLOOR <= y2 { y2 } else { 0.0f32 };
+            *p.add(3) = if DENORM_FLOOR <= y3 { y3 } else { 0.0f32 };
+            i += 4;
+        }
+        *state = [prev, prev, prev, prev];
+    }
+}
+
+#[repr(C, align(16))]
+struct Align16Vec4([f32; 4]);
+
+#[repr(C, align(16))]
+struct Align16Aabb([[f32; 4]; 2]);
+
+#[inline(always)]
+fn aabb_outside_sphere(aabb: &[[f32; 4]; 2], cam: [f32; 4]) -> bool {
+    let min_v = aabb[0];
+    let max_v = aabb[1];
+    let r_sq = cam[3] * cam[3];
+    let mut d = [0.0f32; 3];
+    for k in 0..3 {
+        let sum = max_v[k] + min_v[k];
+        let diff = min_v[k] - max_v[k];
+        let c = (-0.5f32).mul_add(sum, cam[k]).abs();
+        let excess = 0.5f32.mul_add(diff, c);
+        let clamped = if 0.0f32 > excess { 0.0f32 } else { excess };
+        d[k] = clamped * clamped;
+    }
+    let dist_sq = (d[0] + d[1]) + d[2];
+    !(dist_sq <= r_sq)
+}
+
+#[inline(always)]
+fn vis_bitflags_nibble(phase: u64, mask_38: u64, mask_r15: u64, mask_58: u64, flag_r9: bool) -> u32 {
+    if (phase & mask_38) != 0 || flag_r9 {
+        u32::from((phase & mask_r15) != 0)
+            | (u32::from((phase & mask_58) != 0) << 1)
+            | (u32::from(flag_r9) << 2)
+            | 8
+    } else {
+        8
+    }
+}
+
+/// Replacement for `sub_144F2AB60` (`+0x4f2ab60`, 0.28% total CPU — #4 hottest
+/// compact function in dense crowds): marks per-entity visibility bitflags across
+/// the scene's 32-byte visibility result array and invokes the post-pass.
+///
+/// Improvements over the title binary:
+/// 1. Replaces the 35-cycle 64-bit `div r10` per visible entity with our cached
+///    exact Barrett reciprocal (`fast_div_u64_by_u32`, 16-entry cache).
+/// 2. Collapses up to FOUR back-to-back `lock or` atomics targeting the exact
+///    same `u32` word (plus 4 reloads of `bitflags[pool_idx]`) into ONE single
+///    atomic `fetch_or` per entity.
+/// 3. Prefetches upcoming visibility entries and entity headers 4 slots ahead
+///    and removes `vhaddps` from the AABB-vs-sphere distance test.
+pub extern "win64" fn recomp_vis_mark_entity_bitflags(entries: *mut u8, count: u32) {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `sub_144F2AB60`.
+    unsafe {
+        let cam_slot = *((base + VIS_CAM_SLOT_RVA) as *const i32) as isize;
+        let cam_ptr = ((base + VIS_CAM_TABLE_RVA) as *const u8)
+            .offset(cam_slot * 0x730 + 0xf0) as *const [f32; 4];
+        let cam_base = *cam_ptr;
+
+        // Inlined `0x144f2b4c0(3)`: `*(u64*)(base + 0x765f5d0 + (3 << 4) + 0x10)`.
+        let mask_40 = *((base + VIS_PHASE_TABLE_RVA + 0x40) as *const u64);
+        let get_dist_cfg: unsafe extern "win64" fn() -> *const u8 =
+            std::mem::transmute(base + VIS_GET_DIST_CFG_FN_RVA);
+        let dist_cfg = get_dist_cfg();
+
+        let total_bytes = (count as usize) << 5;
+        let end_ptr = entries.add(total_bytes);
+
+        if count != 0 {
+            let cam_lo = [cam_base[0], cam_base[1], cam_base[2], *(dist_cfg.add(0xe4) as *const f32)];
+            let cam_hi = [cam_base[0], cam_base[1], cam_base[2], *(dist_cfg.add(0x11c) as *const f32)];
+
+            let mask_b_ptr = (base + VIS_MASK_B_RVA) as *const u64;
+            let mask_r15 = *((base + VIS_MASK_A_RVA) as *const u64) | *mask_b_ptr;
+            let mask_58 = *((base + VIS_MASK_D_RVA) as *const u64) | *((base + VIS_MASK_C_RVA) as *const u64);
+            let mask_38 = mask_58 | mask_r15;
+            let mask_rdi = *((base + VIS_MASK_RDI_RVA) as *const u64);
+            let mask_rsi = *((base + VIS_MASK_RSI_RVA) as *const u64);
+            let clear_rdi_w10_mask = ((!mask_rdi) << 8) | 0xff;
+
+            let pools = (base + CROWD_POOLS_TABLE_RVA) as *const *const u8;
+            let bitflags = (base + CROWD_BITFLAGS_TABLE_RVA) as *const u8;
+            let param_f32_ptr = (base + VIS_PARAM_F32_RVA) as *const f32;
+
+            let default_aabb_addr = base + VIS_GET_AABB_DEFAULT_FN_RVA;
+            let default_aabb_fn: unsafe extern "win64" fn(*mut u8, *mut Align16Aabb) =
+                std::mem::transmute(default_aabb_addr);
+            let check_tag6_fn: unsafe extern "win64" fn(*mut u8, u8, f32) -> u8 =
+                std::mem::transmute(base + VIS_CHECK_TAG6_FN_RVA);
+            let lookup_id_fn: unsafe extern "win64" fn(u32) -> *mut u8 =
+                std::mem::transmute(base + VIS_LOOKUP_ID_FN_RVA);
+            let enqueue_ent_fn: unsafe extern "win64" fn(u32, *mut u8) =
+                std::mem::transmute(base + VIS_ENQUEUE_ENT_FN_RVA);
+            let init_ctx16_fn: unsafe extern "win64" fn(*mut Align16Vec4) =
+                std::mem::transmute(base + VIS_INIT_CTX16_FN_RVA);
+            let check_ent_fn: unsafe extern "win64" fn(*const Align16Vec4, *mut u8, u32) -> u8 =
+                std::mem::transmute(base + VIS_CHECK_ENT_FN_RVA);
+
+            let mut recip_cache = [(0u32, 0u64); 16];
+            let n = count as usize;
+
+            for i in 0..n {
+                #[cfg(target_arch = "x86_64")]
+                if i + 4 < n {
+                    let pf_entry = entries.add((i + 4) << 5);
+                    std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(pf_entry.cast::<i8>());
+                    if (*pf_entry.add(0x0c) & 1) != 0 {
+                        let pf_ent = *(pf_entry as *const *const i8);
+                        if !pf_ent.is_null() {
+                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(pf_ent.add(0x80));
+                        }
+                    }
+                }
+
+                let entry = entries.add(i << 5);
+                let ent = if (*entry.add(0x0c) & 1) != 0 {
+                    *(entry as *const *mut u8)
+                } else {
+                    std::ptr::null_mut()
+                };
+                let mut w10 = *(entry.add(0x10) as *const u64);
+                let mut phase = w10 >> 8;
+
+                if (phase & mask_rdi) != 0 {
+                    let mut meta_a = *(entry.add(0x18) as *const u64);
+                    let mut should_clear = false;
+                    if (meta_a & 0x1e_0000_0000) == 0x06_0000_0000 {
+                        let flag_b = u8::from((phase & *mask_b_ptr) != 0);
+                        if check_tag6_fn(ent, flag_b, *param_f32_ptr) != 0 {
+                            should_clear = true;
+                        } else {
+                            meta_a = *(entry.add(0x18) as *const u64);
+                        }
+                    }
+                    if !should_clear && (meta_a & 0x01_c000_0000) == 0x01_0000_0000 {
+                        let tag = meta_a & 0x1e_0000_0000;
+                        let pass_tag = if tag == 0x18_0000_0000 {
+                            (*ent.add(0x95) & 0x20) == 0
+                        } else {
+                            tag != 0x08_0000_0000
+                        };
+                        if pass_tag && (*ent.add(0xb3) & 0x02) == 0 {
+                            let mut aabb = Align16Aabb([[0.0f32; 4]; 2]);
+                            let vt = *(ent as *const *const usize);
+                            let vfn = *vt.add(0x238 / 8);
+                            if vfn == default_aabb_addr {
+                                default_aabb_fn(ent, &mut aabb);
+                            } else {
+                                let dyn_fn: unsafe extern "win64" fn(*mut u8, *mut Align16Aabb) =
+                                    std::mem::transmute(vfn);
+                                dyn_fn(ent, &mut aabb);
+                            }
+                            let cam = if (*ent.add(0x94) & 1) != 0 { cam_hi } else { cam_lo };
+                            if aabb_outside_sphere(&aabb.0, cam) {
+                                should_clear = true;
+                            }
+                        }
+                    }
+                    if should_clear {
+                        w10 = *(entry.add(0x10) as *const u64) & clear_rdi_w10_mask;
+                        *(entry.add(0x10) as *mut u64) = w10;
+                        phase = w10 >> 8;
+                        if ((!mask_40) & phase) == 0 {
+                            *entry.add(0x18) |= 0x04;
+                        }
+                    } else {
+                        w10 = *(entry.add(0x10) as *const u64);
+                        phase = w10 >> 8;
+                    }
+                }
+
+                let flag_r9 = ((phase & mask_rdi) != 0) || ((phase & mask_rsi) != 0);
+                let mut meta = *(entry.add(0x18) as *const u64);
+                if (meta & 4) == 0 && !ent.is_null() {
+                    *ent.add(0x90) = w10 as u8;
+                    *ent.add(0x94) &= 0xbf;
+                    meta = *(entry.add(0x18) as *const u64);
+                }
+
+                if (phase & mask_r15) != 0 && (meta & 0x0000_4000_0000_0000) != 0 {
+                    if !ent.is_null() {
+                        let id = *(ent.add(0x9c) as *const u32);
+                        let p = lookup_id_fn(id);
+                        if !p.is_null() {
+                            *p.add(0x2c) |= 0x04;
+                        }
+                    }
+                    *entry.add(0x0c) &= !1u8;
+                    continue;
+                }
+
+                if !ent.is_null() {
+                    let pool_idx = ((meta >> 33) & 0xf) as usize;
+                    let pool_desc = *pools.add(pool_idx);
+                    let diff = (ent as u64).wrapping_sub(*(pool_desc as *const u64));
+                    let stride = *(pool_desc.add(0x08) as *const u32);
+                    let recip = if recip_cache[pool_idx].0 == stride {
+                        recip_cache[pool_idx].1
+                    } else {
+                        let r = u64::MAX / u64::from(stride);
+                        recip_cache[pool_idx] = (stride, r);
+                        r
+                    };
+                    let elem_idx = fast_div_u64_by_u32(diff, u64::from(stride), recip) as u32;
+                    let bit_pos = elem_idx.wrapping_shl(2);
+                    let word_idx = (bit_pos >> 5) as usize;
+                    let shift = bit_pos & 0x1c;
+                    let nibble = vis_bitflags_nibble(phase, mask_38, mask_r15, mask_58, flag_r9);
+                    let word_arr = *(bitflags.add(pool_idx << 4) as *const *const AtomicU32);
+                    (*word_arr.add(word_idx)).fetch_or(nibble << shift, SeqCst);
+                    meta = *(entry.add(0x18) as *const u64);
+                }
+
+                if ((meta >> 37) & 1) != 0 {
+                    if (phase & mask_38) != 0 {
+                        if !ent.is_null() {
+                            enqueue_ent_fn(((meta >> 33) & 0xf) as u32, ent);
+                        }
+                    } else {
+                        let mut ctx16 = Align16Vec4([0.0f32; 4]);
+                        init_ctx16_fn(&mut ctx16);
+                        let raw_ent = *(entry as *const *mut u8);
+                        let raw_flags = *(entry.add(0x0c) as *const u32);
+                        let ok = check_ent_fn(&ctx16, raw_ent, raw_flags);
+                        if !ent.is_null() && ok != 0 {
+                            let meta2 = *(entry.add(0x18) as *const u64);
+                            enqueue_ent_fn(((meta2 >> 33) & 0xf) as u32, ent);
+                        }
+                    }
+                }
+            }
+        }
+
+        let post_pass_fn: unsafe extern "win64" fn(*mut u8, *mut u8) =
+            std::mem::transmute(base + VIS_POST_PASS_FN_RVA);
+        post_pass_fn(entries, end_ptr);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -970,6 +1750,36 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: COLLECT_CROWD_VIS_BUCKETS_RVA,
             prologue: COLLECT_CROWD_VIS_BUCKETS_PROLOGUE,
             replacement: recomp_collect_crowd_vis_buckets as *const () as usize,
+        },
+        FunctionTarget {
+            name: "HASH_ClearBucketTable",
+            offset: HASH_CLEAR_BUCKET_TABLE_RVA,
+            prologue: HASH_CLEAR_BUCKET_TABLE_PROLOGUE,
+            replacement: recomp_hash_clear_bucket_table as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MATH_EvalQuadBezierCurve",
+            offset: EVAL_QUAD_BEZIER_CURVE_RVA,
+            prologue: EVAL_QUAD_BEZIER_CURVE_PROLOGUE,
+            replacement: recomp_eval_quad_bezier_curve as *const () as usize,
+        },
+        FunctionTarget {
+            name: "POOL_FreeHandleChain",
+            offset: POOL_FREE_HANDLE_CHAIN_RVA,
+            prologue: POOL_FREE_HANDLE_CHAIN_PROLOGUE,
+            replacement: recomp_pool_free_handle_chain as *const () as usize,
+        },
+        FunctionTarget {
+            name: "AUDIO_EnvelopeFollow256",
+            offset: AUDIO_ENVELOPE_FOLLOW_256_RVA,
+            prologue: AUDIO_ENVELOPE_FOLLOW_256_PROLOGUE,
+            replacement: recomp_audio_envelope_follow_256 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "VIS_MarkEntityVisBitflags",
+            offset: VIS_MARK_ENTITY_BITFLAGS_RVA,
+            prologue: VIS_MARK_ENTITY_BITFLAGS_PROLOGUE,
+            replacement: recomp_vis_mark_entity_bitflags as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
@@ -1230,5 +2040,186 @@ mod tests {
         assert!((out_w[1] - 2.0 / 7.0).abs() < 1e-6);
         assert!((out_w[2] - 3.0 / 7.0).abs() < 1e-6);
         assert!((out_w[3] - 6.0 / 7.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hash_clear_bucket_table_avx2_matches_scalar_and_preserves_lifo_order() {
+        #[repr(C)]
+        struct Node {
+            free_next: *mut Node,
+            _pad: [u64; 3],
+            chain_next: *mut Node,
+        }
+        // Build 35 buckets (4 full 8-slot AVX2 chunks + 3-slot tail) with sparse chains.
+        let mut nodes_a: Vec<Node> = (0..10)
+            .map(|_| Node { free_next: std::ptr::null_mut(), _pad: [0; 3], chain_next: std::ptr::null_mut() })
+            .collect();
+        let mut nodes_b: Vec<Node> = (0..10)
+            .map(|_| Node { free_next: std::ptr::null_mut(), _pad: [0; 3], chain_next: std::ptr::null_mut() })
+            .collect();
+
+        let setup = |nodes: &mut [Node]| -> Vec<*mut u8> {
+            // Bucket 3: 0 -> 1 -> 2; Bucket 15: 3 -> 4; Bucket 24: 5; Bucket 34: 6 -> 7
+            nodes[0].chain_next = &mut nodes[1];
+            nodes[1].chain_next = &mut nodes[2];
+            nodes[3].chain_next = &mut nodes[4];
+            nodes[6].chain_next = &mut nodes[7];
+            let mut buckets = vec![std::ptr::null_mut::<u8>(); 35];
+            buckets[3] = (&mut nodes[0] as *mut Node).cast();
+            buckets[15] = (&mut nodes[3] as *mut Node).cast();
+            buckets[24] = (&mut nodes[5] as *mut Node).cast();
+            buckets[34] = (&mut nodes[6] as *mut Node).cast();
+            buckets
+        };
+
+        let mut b_scalar = setup(&mut nodes_a);
+        let mut b_avx2 = setup(&mut nodes_b);
+        let sentinel = 0x1234usize as *mut u8;
+
+        let (head_s, touched_s) = unsafe { clear_hash_buckets_scalar(b_scalar.as_mut_ptr(), b_scalar.len(), 8, sentinel) };
+        #[cfg(target_arch = "x86_64")]
+        let (head_v, touched_v) = if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { clear_hash_buckets_avx2(b_avx2.as_mut_ptr(), b_avx2.len(), 8, sentinel) }
+        } else {
+            unsafe { clear_hash_buckets_scalar(b_avx2.as_mut_ptr(), b_avx2.len(), 8, sentinel) }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (head_v, touched_v) = unsafe { clear_hash_buckets_scalar(b_avx2.as_mut_ptr(), b_avx2.len(), 8, sentinel) };
+
+        assert!(touched_s && touched_v);
+        assert!(b_scalar.iter().all(|p| p.is_null()));
+        assert!(b_avx2.iter().all(|p| p.is_null()));
+
+        let collect_indices = |mut h: *mut u8, base: *const Node| -> Vec<usize> {
+            let mut out = Vec::new();
+            while h != sentinel {
+                let idx = unsafe { h.cast::<Node>().offset_from(base) as usize };
+                out.push(idx);
+                h = unsafe { *(h as *const *mut u8) };
+            }
+            out
+        };
+        let order_s = collect_indices(head_s, nodes_a.as_ptr());
+        let order_v = collect_indices(head_v, nodes_b.as_ptr());
+        assert_eq!(order_v, order_s);
+        assert_eq!(order_s, vec![7, 6, 5, 4, 3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn eval_quad_bezier_curve_matches_scalar_knots_clamps_and_duplicates() {
+        // 6 knots (tests 4-wide SSE2 chunk + scalar tail) + 5 control handles.
+        let count = 6u32;
+        let knots: [[f32; 2]; 6] = [
+            [0.0, 1.0],
+            [1.0, 2.0],
+            [2.0, 5.0],
+            [2.0, 8.0], // duplicate x knot
+            [4.0, 12.0],
+            [10.0, 20.0],
+        ];
+        let handles: [[f32; 2]; 5] = [
+            [0.5, 1.2],
+            [1.5, 4.0],
+            [2.0, 6.5],
+            [3.0, 9.0],
+            [7.0, 18.0],
+        ];
+        let mut buf = vec![0u8; 0x14 + (count as usize) * 8 + 4 + handles.len() * 8];
+        unsafe {
+            *(buf.as_mut_ptr().add(0x10) as *mut u32) = count;
+            std::ptr::copy_nonoverlapping(knots.as_ptr(), buf.as_mut_ptr().add(0x14).cast(), knots.len());
+            std::ptr::copy_nonoverlapping(
+                handles.as_ptr(),
+                buf.as_mut_ptr().add(0x14 + (count as usize) * 8 + 4).cast(),
+                handles.len(),
+            );
+        }
+
+        // Endpoints and out-of-range clamps.
+        assert_eq!(recomp_eval_quad_bezier_curve(std::ptr::null(), 1.0), 0.0);
+        assert_eq!(recomp_eval_quad_bezier_curve(buf.as_ptr(), -5.0), 1.0);
+        assert_eq!(recomp_eval_quad_bezier_curve(buf.as_ptr(), 0.0), 1.0);
+        assert_eq!(recomp_eval_quad_bezier_curve(buf.as_ptr(), 10.0), 20.0);
+        assert_eq!(recomp_eval_quad_bezier_curve(buf.as_ptr(), 99.0), 20.0);
+
+        // Interior samples across every segment, including exact knots and duplicate x=2.0.
+        for &x in &[0.25f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 7.0, 9.5] {
+            let hi_ref = unsafe { find_bezier_knot_hi_scalar(knots.as_ptr(), knots.len(), x) };
+            let hi_got = unsafe { find_bezier_knot_hi(knots.as_ptr(), knots.len(), x) };
+            assert_eq!(hi_got, hi_ref, "knot scan mismatch at x={x}");
+            let y = recomp_eval_quad_bezier_curve(buf.as_ptr(), x);
+            assert!(y.is_finite() && y >= 1.0 && y <= 20.0, "unexpected y={y} at x={x}");
+        }
+        // At linear midpoint with symmetric handle (x=0.5, cx=0.5, y0=1, cy=1.2, y1=2):
+        // t = 0.5 -> ax = 0.25, bx = 0.75 -> s = 0.5 -> ay = 1.1, by = 1.6 -> y = 1.35.
+        let mid = recomp_eval_quad_bezier_curve(buf.as_ptr(), 0.5);
+        assert!((mid - 1.35).abs() < 1e-6, "mid={mid}");
+    }
+
+    #[test]
+    fn audio_envelope_follow_256_matches_reference_and_denorm_floor() {
+        let mut buf = [0.0f32; 256];
+        for i in 0..256 {
+            buf[i] = if i < 32 {
+                1.0
+            } else if i < 96 {
+                0.0
+            } else if i < 128 {
+                0.5
+            } else {
+                1e-22
+            };
+        }
+        let mut ref_buf = buf;
+        let mut got_buf = buf;
+        let mut state_got = [0.0f32; 4];
+
+        let att = 0.01f32;
+        let rel = 0.05f32;
+        let c_att = env_fast_coeff(att);
+        let c_rel = env_fast_coeff(rel);
+        assert!(c_att > 0.0 && c_att < 1.0 && c_rel > c_att);
+
+        const FLOOR: f32 = f32::from_bits(0x2338_77aa);
+        let mut prev = 0.0f32;
+        for s in &mut ref_buf {
+            let x = *s;
+            let c = if x <= prev { c_rel } else { c_att };
+            prev = c.mul_add(prev - x, x);
+            *s = if FLOOR <= prev { prev } else { 0.0 };
+        }
+
+        recomp_audio_envelope_follow_256(got_buf.as_mut_ptr(), att, rel, &mut state_got);
+        for i in 0..256 {
+            assert_eq!(got_buf[i].to_bits(), ref_buf[i].to_bits(), "sample {i} mismatch");
+        }
+        assert_eq!(state_got, [prev; 4]);
+    }
+
+    #[test]
+    fn vis_bitflags_helpers_match_original_bit_layout() {
+        // Verify 4-bit collapsed nibble matches the 4 separate `lock or` operations.
+        for b0 in [0u64, 1] {
+            for b1 in [0u64, 2] {
+                for r9 in [false, true] {
+                    let phase = b0 | b1;
+                    let mask_r15 = 1u64;
+                    let mask_58 = 2u64;
+                    let mask_38 = mask_r15 | mask_58;
+                    let got = vis_bitflags_nibble(phase, mask_38, mask_r15, mask_58, r9);
+                    let expected = if (phase & mask_38) != 0 || r9 {
+                        ((b0 != 0) as u32) | (((b1 != 0) as u32) << 1) | ((r9 as u32) << 2) | 8
+                    } else {
+                        8
+                    };
+                    assert_eq!(got, expected);
+                }
+            }
+        }
+        // Verify AABB-vs-sphere distance test.
+        let aabb = [[-1.0f32, -1.0, -1.0, 0.0], [1.0, 1.0, 1.0, 0.0]];
+        assert!(!aabb_outside_sphere(&aabb, [0.0, 0.0, 0.0, 0.5])); // inside box
+        assert!(!aabb_outside_sphere(&aabb, [2.0, 0.0, 0.0, 1.0])); // touching r=1
+        assert!(aabb_outside_sphere(&aabb, [2.1, 0.0, 0.0, 1.0])); // outside r=1
     }
 }

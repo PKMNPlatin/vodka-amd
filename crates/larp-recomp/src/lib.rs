@@ -324,7 +324,7 @@ pub struct Applied {
     pub alloc_replaced: usize,
     /// LOD scale & multiplier functions replaced (out of 2).
     pub lod_replaced: usize,
-    /// Spatial culling kernels replaced (out of 2).
+    /// Spatial/crowd/visibility/math/audio kernels replaced (out of 11).
     pub spatial_replaced: usize,
     /// Core RAGE runtime helpers replaced (out of 11).
     pub core_rt_replaced: usize,
@@ -820,7 +820,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { spatial::apply(base, size, &mut pool) };
         applied.spatial_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [spatial]: {replaced} of 2 SIMD spatial culling & grid-iterator functions replaced in Rust");
+            println!("surgical recomp [spatial]: {replaced} of 11 SIMD spatial/crowd/visibility/math/audio functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [spatial]: active");
         }
     }
