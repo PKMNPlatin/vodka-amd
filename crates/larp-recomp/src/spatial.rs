@@ -6571,6 +6571,214 @@ extern "win64" fn recomp_task_release_conflict_bitsliced7(sched: *mut u8, task_i
     let _ = (sched, task_idx);
 }
 
+// ---------------------------------------------------------------------------
+// 35. `ANIM_EvalLinearExpressionBatch` (`+0x5145290`, 736 B, PURE LEAF).
+//
+// Hot helper of `crExpressions` (`+0x5141100`): evaluates packed batches of
+// four linear-expression op groups over a float channel buffer `*ctx`:
+//   header at `batch + 0`: `[c0: u16, c1: u16, c2: u16, c3: u16]`
+//   ops    at `batch + 8`: `(src: u16, w: u16, dst: u16)` × `(c0+c1+c2+c3)`
+//   data   at `batch + 8 + 6*(c0+c1+c2+c3)`:
+//     - `c0` × 12 B Vec3 deltas: `dst.xyz = src.xyz + w * delta.xyz`
+//     - `c1` × 12 B Vec3 scales: `dst.xyz = src.xyz + w * (src.xyz * delta.xyz)`
+//     - `c2` × 16 B target quats: `dst_q = src_q * nlerp(identity, sign(q.w)*q, w)`
+//     - `c3` ×  4 B scalars:     `dst = src + w * k`
+//
+// Eliminates per-iteration `*ctx` and `c2` reloads in the hot quat loop,
+// replaces 4× scalar `vbroadcastss` loads with 1× `vmovups` + 4× `vshufps`,
+// replaces 2× microcoded `vhaddps` with `vshufps`+`vaddps`, streamlines 12B
+// Vec3 loads from 5 insns to 3 insns (`vmovsd`+`vmovss`+`vmovlhps`), and
+// prefetches upcoming channel slots.
+
+pub const ANIM_EVAL_LINEAR_EXPR_BATCH_RVA: usize = 0x514_5290;
+pub const ANIM_EVAL_LINEAR_EXPR_BATCH_PROLOGUE: &[u8] = &[
+    0x41, 0x57, // push r15
+    0x41, 0x56, // push r14
+    0x41, 0x55, // push r13
+    0x41, 0x54, // push r12
+    0x56, // push rsi
+    0x57, // push rdi
+    0x55, // push rbp
+    0x53, // push rbx
+    0x48, 0x83, 0xec, 0x48, // sub rsp, 0x48
+];
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx", enable = "fma")]
+#[inline]
+unsafe fn load_vec3_12b(p: *const f32) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let xy = _mm_castpd_ps(_mm_load_sd(p as *const f64));
+        let z = _mm_load_ss(p.add(2));
+        _mm_movelh_ps(xy, z)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx", enable = "fma")]
+#[inline]
+unsafe fn store_vec3_12b(dst: *mut f32, v: std::arch::x86_64::__m128) {
+    use std::arch::x86_64::*;
+    unsafe {
+        _mm_store_sd(dst as *mut f64, _mm_castps_pd(v));
+        _mm_store_ss(dst.add(2), _mm_movehl_ps(v, v));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx", enable = "fma")]
+unsafe fn anim_eval_linear_expr_batch_avx(batch: *const u8, ctx: *const *mut f32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let c0 = (batch as *const u16).read_unaligned() as usize;
+        let c1 = (batch.add(2) as *const u16).read_unaligned() as usize;
+        let c2 = (batch.add(4) as *const u16).read_unaligned() as usize;
+        let c3 = (batch.add(6) as *const u16).read_unaligned() as usize;
+        let total = c0 + c1 + c2 + c3;
+        if total == 0 {
+            return;
+        }
+
+        let base = *ctx;
+        let mut ops = batch.add(8) as *const u16;
+        let mut data = batch.add(8 + total * 6);
+
+        // Group 0: Vec3 additive delta (12 B each): dst = delta * w + src
+        for i in 0..c0 {
+            if i + 2 < c0 {
+                let pf_src = ops.add(6).read_unaligned() as usize;
+                let pf_dst = ops.add(8).read_unaligned() as usize;
+                _mm_prefetch(base.add(pf_src) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(base.add(pf_dst) as *const i8, _MM_HINT_T0);
+            }
+            let src_idx = ops.read_unaligned() as usize;
+            let w_idx = ops.add(1).read_unaligned() as usize;
+            let dst_idx = ops.add(2).read_unaligned() as usize;
+            ops = ops.add(3);
+
+            let src = load_vec3_12b(base.add(src_idx));
+            let delta = load_vec3_12b(data as *const f32);
+            data = data.add(12);
+            let w = _mm_broadcast_ss(&*base.add(w_idx));
+            let res = _mm_fmadd_ps(delta, w, src);
+            store_vec3_12b(base.add(dst_idx), res);
+        }
+
+        // Group 1: Vec3 proportional scale-add (12 B each): dst = (delta * src) * w + src
+        for i in 0..c1 {
+            if i + 2 < c1 {
+                let pf_src = ops.add(6).read_unaligned() as usize;
+                let pf_dst = ops.add(8).read_unaligned() as usize;
+                _mm_prefetch(base.add(pf_src) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(base.add(pf_dst) as *const i8, _MM_HINT_T0);
+            }
+            let src_idx = ops.read_unaligned() as usize;
+            let w_idx = ops.add(1).read_unaligned() as usize;
+            let dst_idx = ops.add(2).read_unaligned() as usize;
+            ops = ops.add(3);
+
+            let src = load_vec3_12b(base.add(src_idx));
+            let delta = load_vec3_12b(data as *const f32);
+            data = data.add(12);
+            let w = _mm_broadcast_ss(&*base.add(w_idx));
+            let scaled = _mm_mul_ps(delta, src);
+            let res = _mm_fmadd_ps(scaled, w, src);
+            store_vec3_12b(base.add(dst_idx), res);
+        }
+
+        // Group 2: Quaternion nlerp-delta product (16 B each, hottest loop):
+        //   qf = q ^ sign(q.w)
+        //   d  = fmsub(w, qf + [-0,-0,-0,-1], [-0,-0,-0,-1])
+        //   dq = d * rsqrt_nr(dot(d, d))
+        //   dst_q = src_q * dq
+        if c2 != 0 {
+            let sign_mask = _mm_set1_ps(-0.0f32);
+            let ident_neg = _mm_set_ps(-1.0f32, -0.0f32, -0.0f32, -0.0f32);
+            let neg_half = _mm_set1_ps(-0.5f32);
+            for i in 0..c2 {
+                if i + 2 < c2 {
+                    let pf_src = ops.add(6).read_unaligned() as usize;
+                    let pf_dst = ops.add(8).read_unaligned() as usize;
+                    _mm_prefetch(base.add(pf_src) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(base.add(pf_dst) as *const i8, _MM_HINT_T0);
+                }
+                let src_idx = ops.read_unaligned() as usize;
+                let w_idx = ops.add(1).read_unaligned() as usize;
+                let dst_idx = ops.add(2).read_unaligned() as usize;
+                ops = ops.add(3);
+
+                let q = _mm_loadu_ps(data as *const f32);
+                data = data.add(16);
+                let w = _mm_broadcast_ss(&*base.add(w_idx));
+                let src_q = _mm_loadu_ps(base.add(src_idx));
+
+                let qw_sign = _mm_and_ps(_mm_shuffle_ps::<0xff>(q, q), sign_mask);
+                let qf = _mm_xor_ps(q, qw_sign);
+                let d = _mm_fmsub_ps(w, _mm_add_ps(qf, ident_neg), ident_neg);
+
+                // Bit-exact (sq0+sq1)+(sq2+sq3) horizontal sum without microcoded `vhaddps`.
+                let sq = _mm_mul_ps(d, d);
+                let s01_23 = _mm_add_ps(sq, _mm_shuffle_ps::<0xb1>(sq, sq));
+                let dot = _mm_add_ps(s01_23, _mm_shuffle_ps::<0x4e>(s01_23, s01_23));
+
+                let r = _mm_rsqrt_ps(dot);
+                let dr2 = _mm_mul_ps(_mm_mul_ps(r, r), dot);
+                let nr = _mm_fmsub_ps(neg_half, dr2, neg_half);
+                let inv_len = _mm_fmadd_ps(nr, r, r);
+
+                let dq = _mm_mul_ps(inv_len, d);
+                let ndq = _mm_xor_ps(dq, sign_mask);
+
+                let sx = _mm_shuffle_ps::<0x00>(src_q, src_q);
+                let sy = _mm_shuffle_ps::<0x55>(src_q, src_q);
+                let sz = _mm_shuffle_ps::<0xaa>(src_q, src_q);
+                let sw = _mm_shuffle_ps::<0xff>(src_q, src_q);
+
+                let acc0 = _mm_mul_ps(dq, sw);
+                let b_x = _mm_blend_ps::<0x0a>(ndq, dq);
+                let p_x = _mm_shuffle_ps::<0x1b>(b_x, b_x);
+                let acc1 = _mm_fmadd_ps(sx, p_x, acc0);
+
+                let p_y = _mm_castpd_ps(_mm_shuffle_pd::<0x01>(_mm_castps_pd(dq), _mm_castps_pd(ndq)));
+                let acc2 = _mm_fmadd_ps(sy, p_y, acc1);
+
+                let b_z = _mm_blend_ps::<0x09>(ndq, dq);
+                let p_z = _mm_shuffle_ps::<0xb1>(b_z, b_z);
+                let out = _mm_fmadd_ps(sz, p_z, acc2);
+
+                _mm_storeu_ps(base.add(dst_idx), out);
+            }
+        }
+
+        // Group 3: Scalar FMA (4 B each): dst = k * w + src
+        let scalars = data as *const f32;
+        for i in 0..c3 {
+            let src_idx = ops.read_unaligned() as usize;
+            let w_idx = ops.add(1).read_unaligned() as usize;
+            let dst_idx = ops.add(2).read_unaligned() as usize;
+            ops = ops.add(3);
+
+            let k = _mm_load_ss(scalars.add(i));
+            let w = _mm_load_ss(base.add(w_idx));
+            let src = _mm_load_ss(base.add(src_idx));
+            let res = _mm_fmadd_ss(k, w, src);
+            _mm_store_ss(base.add(dst_idx), res);
+        }
+    }
+}
+
+/// Replacement for `ANIM_EvalLinearExpressionBatch` (`+0x5145290`, 736 B, PURE LEAF).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_eval_linear_expr_batch(batch: *const u8, ctx: *const *mut f32) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        anim_eval_linear_expr_batch_avx(batch, ctx);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (batch, ctx);
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -6781,6 +6989,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: TASK_RELEASE_CONFLICT_BITSLICED7_RVA,
             prologue: TASK_RELEASE_CONFLICT_BITSLICED7_PROLOGUE,
             replacement: recomp_task_release_conflict_bitsliced7 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_EvalLinearExpressionBatch",
+            offset: ANIM_EVAL_LINEAR_EXPR_BATCH_RVA,
+            prologue: ANIM_EVAL_LINEAR_EXPR_BATCH_PROLOGUE,
+            replacement: recomp_anim_eval_linear_expr_batch as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
@@ -8593,6 +8807,142 @@ mod tests {
             // First 48 bytes must be all zero; next 96 bytes must match `out_base` bit-for-bit!
             assert!(out_ex.0[..48].iter().all(|&b| b == 0));
             assert_eq!(&out_ex.0[48..144], &out_base.0[..96]);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn anim_eval_linear_expr_batch_matches_scalar_reference() {
+        let mut batch = Vec::<u8>::new();
+        let (c0, c1, c2, c3) = (2u16, 2u16, 3u16, 2u16);
+        for c in [c0, c1, c2, c3] {
+            batch.extend_from_slice(&c.to_le_bytes());
+        }
+        // Ops: (src_idx, w_idx, dst_idx)
+        let ops: [(u16, u16, u16); 9] = [
+            // Group 0 (Vec3 add): non-aliasing & in-place aliasing (writes 3,4,5; sentinel at 6)
+            (0, 32, 3),
+            (3, 33, 3),
+            // Group 1 (Vec3 scale-add): non-aliasing & in-place (writes 10,11,12; sentinel at 13)
+            (7, 34, 10),
+            (10, 35, 10),
+            // Group 2 (Quat nlerp * src_q): positive q.w, negative q.w, in-place
+            (16, 36, 20),
+            (20, 37, 24),
+            (24, 38, 24),
+            // Group 3 (Scalar FMA)
+            (28, 39, 29),
+            (29, 40, 29),
+        ];
+        for (s, w, d) in ops {
+            batch.extend_from_slice(&s.to_le_bytes());
+            batch.extend_from_slice(&w.to_le_bytes());
+            batch.extend_from_slice(&d.to_le_bytes());
+        }
+        let g0_data: [[f32; 3]; 2] = [[1.5, -2.25, 0.75], [-0.5, 4.0, 1.25]];
+        let g1_data: [[f32; 3]; 2] = [[0.25, -0.5, 2.0], [1.0, 0.125, -0.75]];
+        // Include positive w, negative w (shortest-arc flip), and near-identity
+        let g2_data: [[f32; 4]; 3] = [
+            [0.3, -0.4, 0.5, 0.70710677],
+            [0.5, 0.5, -0.5, -0.5],
+            [-0.1, 0.2, -0.3, 0.92736185],
+        ];
+        let g3_data: [f32; 2] = [3.5, -1.25];
+        for v in g0_data.iter().chain(g1_data.iter()) {
+            for f in v {
+                batch.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        for q in &g2_data {
+            for f in q {
+                batch.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        for k in &g3_data {
+            batch.extend_from_slice(&k.to_le_bytes());
+        }
+
+        let mut buf_got = vec![0.0f32; 48];
+        buf_got[0..3].copy_from_slice(&[1.0, 2.0, -3.0]);
+        buf_got[7..10].copy_from_slice(&[4.0, -2.0, 0.5]);
+        // Unit starting quaternion at 16..20
+        let q0 = [0.2f32, -0.3, 0.4, (1.0f32 - 0.04 - 0.09 - 0.16).sqrt()];
+        buf_got[16..20].copy_from_slice(&q0);
+        buf_got[28] = 2.25;
+        buf_got[32..41].copy_from_slice(&[0.5, -0.75, 0.4, 0.25, 0.6, 0.85, 0.35, -2.0, 0.5]);
+        // Sentinel guards right after 12-byte Vec3 destinations to ensure zero 4th-lane clobber
+        buf_got[6] = 777.0;
+        buf_got[13] = 888.0;
+
+        let mut buf_ref = buf_got.clone();
+
+        // Scalar reference matching exact algebra
+        for (idx, &(s, w_i, d)) in ops[0..2].iter().enumerate() {
+            let w = buf_ref[w_i as usize];
+            for c in 0..3 {
+                buf_ref[d as usize + c] = g0_data[idx][c] * w + buf_ref[s as usize + c];
+            }
+        }
+        for (idx, &(s, w_i, d)) in ops[2..4].iter().enumerate() {
+            let w = buf_ref[w_i as usize];
+            for c in 0..3 {
+                let sv = buf_ref[s as usize + c];
+                buf_ref[d as usize + c] = (g1_data[idx][c] * sv) * w + sv;
+            }
+        }
+        for (idx, &(s, w_i, d)) in ops[4..7].iter().enumerate() {
+            let w = buf_ref[w_i as usize];
+            let mut q = g2_data[idx];
+            if q[3].is_sign_negative() {
+                for c in 0..4 {
+                    q[c] = -q[c];
+                }
+            }
+            let dv = [w * q[0], w * q[1], w * q[2], w * (q[3] - 1.0) + 1.0];
+            let inv = 1.0 / (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2] + dv[3] * dv[3]).sqrt();
+            let dq = [dv[0] * inv, dv[1] * inv, dv[2] * inv, dv[3] * inv];
+            let sq = [
+                buf_ref[s as usize],
+                buf_ref[s as usize + 1],
+                buf_ref[s as usize + 2],
+                buf_ref[s as usize + 3],
+            ];
+            // dst = sq * dq (Hamilton product)
+            let out = [
+                sq[3] * dq[0] + sq[0] * dq[3] + sq[1] * dq[2] - sq[2] * dq[1],
+                sq[3] * dq[1] - sq[0] * dq[2] + sq[1] * dq[3] + sq[2] * dq[0],
+                sq[3] * dq[2] + sq[0] * dq[1] - sq[1] * dq[0] + sq[2] * dq[3],
+                sq[3] * dq[3] - sq[0] * dq[0] - sq[1] * dq[1] - sq[2] * dq[2],
+            ];
+            buf_ref[d as usize..d as usize + 4].copy_from_slice(&out);
+        }
+        for (idx, &(s, w_i, d)) in ops[7..9].iter().enumerate() {
+            buf_ref[d as usize] = g3_data[idx] * buf_ref[w_i as usize] + buf_ref[s as usize];
+        }
+
+        let mut ptr = buf_got.as_mut_ptr();
+        unsafe {
+            anim_eval_linear_expr_batch_avx(batch.as_ptr(), &mut ptr as *const *mut f32);
+        }
+
+        // Sentinels untouched (strict 12-byte stores)
+        assert_eq!(buf_got[6], 777.0);
+        assert_eq!(buf_got[13], 888.0);
+
+        for i in 0..buf_got.len() {
+            let diff = (buf_got[i] - buf_ref[i]).abs();
+            assert!(
+                diff < 1e-5,
+                "lane {i} mismatch: got={}, ref={}, diff={diff}",
+                buf_got[i],
+                buf_ref[i]
+            );
+        }
+
+        // Empty batch must not dereference ctx
+        let empty = [0u8; 8];
+        unsafe {
+            anim_eval_linear_expr_batch_avx(empty.as_ptr(), std::ptr::null());
         }
     }
 }

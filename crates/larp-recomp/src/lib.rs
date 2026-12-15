@@ -1140,6 +1140,7 @@ mod tests {
             ("ANIM_BuildBoneSkinningMatricesEx", spatial::ANIM_BUILD_BONE_SKINNING_MATRICES_EX_RVA, spatial::ANIM_BUILD_BONE_SKINNING_MATRICES_EX_PROLOGUE),
             ("TASK_PropagateConflictGraph", spatial::TASK_PROPAGATE_CONFLICT_GRAPH_RVA, spatial::TASK_PROPAGATE_CONFLICT_GRAPH_PROLOGUE),
             ("TASK_ReleaseConflictBitSliced7", spatial::TASK_RELEASE_CONFLICT_BITSLICED7_RVA, spatial::TASK_RELEASE_CONFLICT_BITSLICED7_PROLOGUE),
+            ("ANIM_EvalLinearExpressionBatch", spatial::ANIM_EVAL_LINEAR_EXPR_BATCH_RVA, spatial::ANIM_EVAL_LINEAR_EXPR_BATCH_PROLOGUE),
             ("RAGE_SetTlsBitsetPlaneFlags", core_rt::SET_TLS_BITSET_PLANE_FLAGS_RVA, core_rt::SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE),
             ("RAGE_PushAndCopyFivePlaneBitset", core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA, core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE),
             ("RAGE_ClearFivePlaneBitsetArray", core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA, core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_PROLOGUE),
