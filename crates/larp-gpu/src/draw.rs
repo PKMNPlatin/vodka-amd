@@ -2455,33 +2455,69 @@ fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
     }
 }
 
-/// The most answers a [`DirectMemo`] holds: at one more it is emptied.
+/// The most answers a [`DirectMemo`] holds in its overflow victim map: at one
+/// more it is emptied.
 const DIRECT_MEMO_MOST: usize = 1 << 12;
-/// Inline direct-mapped L1 fast cache in front of [`DirectMemo::at`] so hot
-/// per-draw direct-constant lookups avoid `HashMap` SIMD probing.
-const DIRECT_FAST: usize = 64;
+/// 2-way set-associative L1 cache in front of [`DirectMemo::at`]: 256 sets ×
+/// 2 ways × 32 B = 16 KiB (one 64-byte cache line per set), eliminating both
+/// 48-byte cache-line straddling and per-insert `HashMap` traffic when sets
+/// do not overflow.
+const DIRECT_FAST_SETS: usize = 256;
+/// Sentinel GPU virtual address encoding `None` inside 8 bytes (D3D12 GPU
+/// virtual addresses are never `u64::MAX`).
+const DIRECT_NONE_GPU: u64 = u64::MAX;
+/// High bit of [`DirectSlot::made`] marks a snapshot-bound entry whose low 31
+/// bits hold the `fills` count it was created at (`0` = valid all epoch).
+const DIRECT_MADE_SNAPSHOT: u32 = 1 << 31;
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct DirectSlot {
     key: (u64, u32, u32),
-    gpu: Option<u64>,
-    made: u64,
+    gpu: u64,
+    made: u32,
     epoch: u32,
 }
 
 impl Default for DirectSlot {
     fn default() -> Self {
-        Self { key: (0, 0, 0), gpu: None, made: 0, epoch: 0 }
+        Self { key: (0, 0, 0), gpu: DIRECT_NONE_GPU, made: 0, epoch: 0 }
     }
 }
+
+impl DirectSlot {
+    #[inline(always)]
+    fn decode_gpu(self) -> Option<u64> {
+        (self.gpu != DIRECT_NONE_GPU).then_some(self.gpu)
+    }
+
+    #[inline(always)]
+    fn valid_for(self, fills: u64) -> bool {
+        self.made == 0 || (fills < u64::from(DIRECT_MADE_SNAPSHOT) && self.made == ((fills as u32) | DIRECT_MADE_SNAPSHOT))
+    }
+
+    #[inline(always)]
+    fn made_u64(self) -> u64 {
+        if self.made == 0 { 0 } else { u64::from(self.made & !DIRECT_MADE_SNAPSHOT) + 1 }
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Default)]
+struct DirectSet([DirectSlot; 2]);
+
+const _: () = {
+    assert!(std::mem::size_of::<DirectSlot>() == 32);
+    assert!(std::mem::size_of::<DirectSet>() == 64);
+};
 
 #[inline(always)]
 fn direct_fast_idx(key: (u64, u32, u32)) -> usize {
     let h = (key.0 >> 4)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (u64::from(key.1) << 17)
+        ^ (u64::from(key.1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
         ^ u64::from(key.2);
-    ((h ^ (h >> 32)) as usize) & (DIRECT_FAST - 1)
+    ((h ^ (h >> 32)) as usize) & (DIRECT_FAST_SETS - 1)
 }
 
 /// Where a host list's root SRVs of table constant views read
@@ -2491,7 +2527,10 @@ fn direct_fast_idx(key: (u64, u32, u32)) -> usize {
 struct DirectMemo {
     list: (u64, u64),
     epoch: u32,
-    fast: [DirectSlot; DIRECT_FAST],
+    /// True once at least one live 2-way set entry evicted into `at` in the
+    /// current epoch; while false, `get` skips probing `at` completely.
+    spilled: bool,
+    fast: Box<[DirectSet; DIRECT_FAST_SETS]>,
     at: crate::host::FastMap<(u64, u32, u32), (Option<u64>, u64)>,
 }
 
@@ -2500,7 +2539,8 @@ impl Default for DirectMemo {
         Self {
             list: (0, 0),
             epoch: 1,
-            fast: [DirectSlot::default(); DIRECT_FAST],
+            spilled: false,
+            fast: Box::new([DirectSet::default(); DIRECT_FAST_SETS]),
             at: crate::host::FastMap::default(),
         }
     }
@@ -2512,15 +2552,16 @@ impl DirectMemo {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.epoch = 1;
-            self.fast.fill(DirectSlot::default());
+            self.fast.fill(DirectSet::default());
         }
     }
 
     #[inline]
     fn clear(&mut self) {
         self.list = (0, 0);
-        if !self.at.is_empty() {
+        if self.spilled {
             self.at.clear();
+            self.spilled = false;
         }
         self.bump_epoch();
     }
@@ -2529,32 +2570,101 @@ impl DirectMemo {
     fn get(&mut self, list: (u64, u64), fills: u64, key: (u64, u32, u32)) -> Option<Option<u64>> {
         if self.list != list {
             self.list = list;
-            if !self.at.is_empty() {
+            if self.spilled {
                 self.at.clear();
+                self.spilled = false;
             }
             self.bump_epoch();
             return None;
         }
         let idx = direct_fast_idx(key);
-        let slot = &self.fast[idx];
-        if slot.epoch == self.epoch && slot.key == key {
-            return (slot.made == 0 || slot.made == fills + 1).then_some(slot.gpu);
+        let set = &mut self.fast[idx].0;
+        if set[0].epoch == self.epoch && set[0].key == key {
+            return set[0].valid_for(fills).then_some(set[0].decode_gpu());
+        }
+        if set[1].epoch == self.epoch && set[1].key == key {
+            let hit = set[1];
+            set[1] = set[0];
+            set[0] = hit;
+            return hit.valid_for(fills).then_some(hit.decode_gpu());
+        }
+        if !self.spilled {
+            return None;
         }
         let &(gpu, made) = self.at.get(&key)?;
-        self.fast[idx] = DirectSlot { key, gpu, made, epoch: self.epoch };
-        (made == 0 || made == fills + 1).then_some(gpu)
+        if made == 0 || made == fills + 1 {
+            if let Some(encoded_made) = encode_direct_made(made) {
+                let promoted = DirectSlot {
+                    key,
+                    gpu: gpu.unwrap_or(DIRECT_NONE_GPU),
+                    made: encoded_made,
+                    epoch: self.epoch,
+                };
+                let evicted = set[1];
+                set[1] = set[0];
+                set[0] = promoted;
+                if evicted.epoch == self.epoch && evicted.key != key {
+                    self.at.insert(evicted.key, (evicted.decode_gpu(), evicted.made_u64()));
+                }
+            }
+            Some(gpu)
+        } else {
+            None
+        }
     }
 
     #[inline]
     fn put(&mut self, key: (u64, u32, u32), gpu: Option<u64>, snapshot: Option<u64>) {
+        let made_u64 = snapshot.map_or(0, |fills| fills + 1);
+        let Some(made) = encode_direct_made(made_u64) else {
+            if self.at.len() >= DIRECT_MEMO_MOST {
+                self.at.clear();
+                self.bump_epoch();
+            }
+            self.at.insert(key, (gpu, made_u64));
+            self.spilled = true;
+            return;
+        };
+        let slot = DirectSlot {
+            key,
+            gpu: gpu.unwrap_or(DIRECT_NONE_GPU),
+            made,
+            epoch: self.epoch,
+        };
+        let idx = direct_fast_idx(key);
+        let set = &mut self.fast[idx].0;
+        if set[0].epoch != self.epoch || set[0].key == key {
+            set[0] = slot;
+            return;
+        }
+        if set[1].epoch != self.epoch || set[1].key == key {
+            set[1] = set[0];
+            set[0] = slot;
+            return;
+        }
+        let evicted = set[1];
         if self.at.len() >= DIRECT_MEMO_MOST {
             self.at.clear();
+            self.spilled = false;
             self.bump_epoch();
+            let fresh = DirectSlot { epoch: self.epoch, ..slot };
+            self.fast[idx].0[0] = fresh;
+            return;
         }
-        let made = snapshot.map_or(0, |fills| fills + 1);
-        let idx = direct_fast_idx(key);
-        self.fast[idx] = DirectSlot { key, gpu, made, epoch: self.epoch };
-        self.at.insert(key, (gpu, made));
+        self.at.insert(evicted.key, (evicted.decode_gpu(), evicted.made_u64()));
+        self.spilled = true;
+        set[1] = set[0];
+        set[0] = slot;
+    }
+}
+
+#[inline(always)]
+fn encode_direct_made(made: u64) -> Option<u32> {
+    if made == 0 {
+        Some(0)
+    } else {
+        let fills = made - 1;
+        (fills < u64::from(DIRECT_MADE_SNAPSHOT)).then_some((fills as u32) | DIRECT_MADE_SNAPSHOT)
     }
 }
 
