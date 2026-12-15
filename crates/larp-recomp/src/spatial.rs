@@ -43,6 +43,19 @@ pub const POOL_FREE_HANDLE_CHAIN_RVA: usize = 0x4e7_f170;
 pub const AUDIO_ENVELOPE_FOLLOW_256_RVA: usize = 0x55d_6820;
 /// Image RVA of `VIS_MarkEntityVisBitflags` (`0x144f2ab60 - 0x140000000`).
 pub const VIS_MARK_ENTITY_BITFLAGS_RVA: usize = 0x4f2_ab60;
+/// Image RVA of `SPATIAL_GridSphereSlabTest` (`0x144e9a620 - 0x140000000`).
+pub const SPATIAL_GRID_SPHERE_SLAB_TEST_RVA: usize = 0x4e9_a620;
+/// Image RVA of `STREAM_FindSlotInBucket28` (`0x144e4f4f0 - 0x140000000`).
+pub const STREAM_FIND_SLOT_BUCKET28_RVA: usize = 0x4e4_f4f0;
+/// Image RVA of `AUDIO_BiquadCascade256` (`0x144dccdd0 - 0x140000000`).
+pub const AUDIO_BIQUAD_CASCADE_256_RVA: usize = 0x4dc_cdd0;
+/// Image RVA of `VIS_CheckEntityConeVis` (`0x144e7d1b0 - 0x140000000`).
+pub const VIS_CHECK_ENTITY_CONE_RVA: usize = 0x4e7_d1b0;
+
+const GRID_SPHERE_INNER_FN_RVA: usize = 0x4e9_a6d0;
+const VIS_CONE_DEFAULT_SPHERE_FN_RVA: usize = 0x4e7_d3e0;
+const VIS_CONE_ACOSF_FN_RVA: usize = 0x5f4_0740;
+const VIS_CONE_COS_THRESH_RVA: usize = 0x76d_5428;
 
 const CROWD_ADD_CONST_RVA: usize = 0x5fc_6f48;
 const CROWD_THRESH_CONST_RVA: usize = 0x615_a2d0;
@@ -117,6 +130,26 @@ pub(crate) const AUDIO_ENVELOPE_FOLLOW_256_PROLOGUE: &[u8] = &[
 pub(crate) const VIS_MARK_ENTITY_BITFLAGS_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x81, 0xec, 0xe8, 0x00, 0x00, 0x00, 0xc5,
+];
+
+pub(crate) const SPATIAL_GRID_SPHERE_SLAB_TEST_PROLOGUE: &[u8] = &[
+    0x48, 0x83, 0xec, 0x48, 0xc5, 0xf8, 0x29, 0x74, 0x24, 0x30, 0xc5, 0xf8,
+    0x28, 0x02, 0xc5, 0xf8, 0x28, 0xa1, 0x80, 0x00,
+];
+
+pub(crate) const STREAM_FIND_SLOT_BUCKET28_PROLOGUE: &[u8] = &[
+    0x56, 0x81, 0xe2, 0xff, 0xff, 0xff, 0x0f, 0x81, 0xfa, 0xff, 0xff, 0xff,
+    0x0f, 0x0f, 0x84, 0x93, 0x00, 0x00, 0x00, 0x89,
+];
+
+pub(crate) const AUDIO_BIQUAD_CASCADE_256_PROLOGUE: &[u8] = &[
+    0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50, 0xc5, 0x78,
+    0x29, 0x54, 0x24, 0x40, 0xc5, 0x78, 0x29, 0x4c,
+];
+
+pub(crate) const VIS_CHECK_ENTITY_CONE_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60, 0xc5, 0x78, 0x29, 0x44, 0x24,
+    0x50, 0xc5, 0xf8, 0x29, 0x7c, 0x24, 0x40, 0xc5,
 ];
 
 const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
@@ -893,9 +926,13 @@ pub extern "win64" fn recomp_collect_crowd_vis_buckets(ctx: *mut u8, start: u32,
             let idx = (start as usize) + step;
             let ent_arr = *(ctx.add(0x4d0) as *const *const *mut u8);
             #[cfg(target_arch = "x86_64")]
-            if step + 4 < count {
-                let next_ent = *ent_arr.add(idx + 4);
-                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent.cast::<i8>());
+            if step + 8 < count {
+                // Prefetch all 3 hot entity cache lines (+0x00/+0x31, +0x80/+0xb4, +0xc0/+0xc8)
+                // 8 entities ahead to hide L3/DRAM misses (87.5% of samples in 60s perf).
+                let next_ent = (*ent_arr.add(idx + 8)).cast::<i8>();
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent);
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent.add(0x80));
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent.add(0xc0));
             }
             let ent = *ent_arr.add(idx);
             if (*ent.add(0x31) as i8) < 0 {
@@ -1711,6 +1748,262 @@ pub extern "win64" fn recomp_vis_mark_entity_bitflags(entries: *mut u8, count: u
     }
 }
 
+#[inline(always)]
+fn grid_sphere_slab_radius(z: f32, r: f32, min_z: f32, max_z: f32) -> f32 {
+    if min_z <= z && z < max_z {
+        return r;
+    }
+    let dz_min = (z - min_z).abs();
+    let dz_max = (z - max_z).abs();
+    let dz = if dz_max < dz_min { dz_max } else { dz_min };
+    if !(dz < r) {
+        return 0.0f32;
+    }
+    let rem = (-dz).mul_add(dz, r * r);
+    if !(rem > 0.0f32) {
+        return 0.0f32;
+    }
+    rem.sqrt()
+}
+
+/// Replacement for `sub_144E9A620` (`+0x4e9a620`, 0.15% total CPU): 3D grid
+/// sphere-vs-Z-slab wrapper around `sub_144E9A6D0`. When the sphere misses the
+/// Z-slab (`dz >= r` or `r <= 0`), the title still computes `vrsqrtps+vrcpps`
+/// and calls `sub_144E9A6D0` (which spills/restores 9 XMM regs + 5 GPRs = 184 B)
+/// solely to return 0 at its first instruction (`0.0 >= new_r`). Returning 0
+/// directly skips both the math and the 184-byte callee prologue/epilogue.
+pub extern "win64" fn recomp_spatial_grid_sphere_slab_test(
+    grid: *const u8,
+    sphere: *const [f32; 4],
+) -> u8 {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `sub_144E9A620` & `sub_144E9A6D0`.
+    unsafe {
+        let s = *sphere;
+        let min_z = *(grid.add(0x88) as *const f32);
+        let max_z = *(grid.add(0xa8) as *const f32);
+        let new_r = grid_sphere_slab_radius(s[2], s[3], min_z, max_z);
+        if !(new_r > 0.0f32) {
+            return 0;
+        }
+        let arg = Align16Vec4([s[0], s[1], s[2], new_r]);
+        let inner_fn: unsafe extern "win64" fn(*const u8, *const Align16Vec4) -> u8 =
+            std::mem::transmute(base + GRID_SPHERE_INNER_FN_RVA);
+        inner_fn(grid, &arg)
+    }
+}
+
+#[inline(always)]
+unsafe fn scan_bucket28_entries(mut ptr: *mut u8, mut count: usize, key: u32) -> *mut u8 {
+    // SAFETY: caller guarantees `count` 28-byte entries starting at `ptr`.
+    unsafe {
+        while count >= 4 {
+            if (*(ptr as *const u32) & 0x0fff_ffff) == key {
+                return ptr;
+            }
+            let p1 = ptr.add(28);
+            if (*(p1 as *const u32) & 0x0fff_ffff) == key {
+                return p1;
+            }
+            let p2 = ptr.add(56);
+            if (*(p2 as *const u32) & 0x0fff_ffff) == key {
+                return p2;
+            }
+            let p3 = ptr.add(84);
+            if (*(p3 as *const u32) & 0x0fff_ffff) == key {
+                return p3;
+            }
+            ptr = ptr.add(112);
+            count -= 4;
+        }
+        while count > 0 {
+            if (*(ptr as *const u32) & 0x0fff_ffff) == key {
+                return ptr;
+            }
+            ptr = ptr.add(28);
+            count -= 1;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// Replacement for `sub_144E4F4F0` (`+0x4e4f4f0`, 0.11% total CPU during high-speed
+/// streaming): 28-byte-stride streaming hash bucket scan (mod 503). Eliminates 10
+/// loop-invariant sentinel comparisons (`cmp edx, 0xfffffff`) executed per entry in
+/// the title binary and unrolls the scan 4x.
+pub extern "win64" fn recomp_stream_find_slot_bucket28(table: *const u8, raw_key: u32) -> *mut u8 {
+    let key = raw_key & 0x0fff_ffff;
+    let bucket_idx = if key == 0x0fff_ffff {
+        0xbdu32
+    } else {
+        key % 503
+    };
+    // SAFETY: verified instruction-by-instruction against `sub_144E4F4F0`.
+    unsafe {
+        let bucket = table.add((bucket_idx as usize) * 160);
+        let sub = (*(table.add(0x14) as *const u32) as usize) << 4;
+        let count = *(bucket.add(sub + 0x24) as *const u32) as usize;
+        if count == 0 {
+            return std::ptr::null_mut();
+        }
+        let entries = *(bucket.add(sub + 0x28) as *const *mut u8);
+        scan_bucket28_entries(entries, count, key)
+    }
+}
+
+/// Replacement for `sub_144DCCDD0` (`+0x4dccdd0`, 0.11% total CPU): 256-sample
+/// cascaded 2nd-order DF-II transposed audio biquad filter. Software-pipelines
+/// stage 1 of sample `i + 1` alongside stage 2 of sample `i` so stage 2's FMA
+/// latency runs in parallel on Zen 3's dual FMA pipes while keeping every FMA
+/// operation bit-for-bit identical.
+pub extern "win64" fn recomp_audio_biquad_cascade_256(
+    buf: *mut f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    state: *mut [f32; 4],
+) {
+    // SAFETY: verified instruction-by-instruction against `sub_144DCCDD0` (Win64 7-arg ABI).
+    unsafe {
+        let st = *state;
+        let mut s1_0 = st[0];
+        let mut s1_1 = st[1];
+        let mut s2_0 = st[2];
+        let mut s2_1 = st[3];
+
+        // Prime stage 1 with sample 0.
+        let x0 = *buf;
+        let mut y1 = x0.mul_add(b0, s1_0);
+        let t1_0 = x0.mul_add(b1, s1_1);
+        s1_0 = (-y1).mul_add(a1, t1_0);
+        s1_1 = b2.mul_add(x0, -(y1 * a2));
+
+        // Pipelined steady state: stage 2 on sample `i - 1` overlaps with stage 1 on sample `i`.
+        let mut i = 1usize;
+        while i < 256 {
+            let y1_prev = y1;
+            let xi = *buf.add(i);
+
+            // Stage 2 for sample `i - 1` (independent of `xi` and `s1_*`):
+            let y2 = y1_prev.mul_add(b0, s2_0);
+            let t2_0 = y1_prev.mul_add(b1, s2_1);
+            // Stage 1 for sample `i` (independent of `s2_*`):
+            y1 = xi.mul_add(b0, s1_0);
+            let t1_0 = xi.mul_add(b1, s1_1);
+
+            *buf.add(i - 1) = y2;
+            s2_0 = (-y2).mul_add(a1, t2_0);
+            s2_1 = b2.mul_add(y1_prev, -(y2 * a2));
+
+            s1_0 = (-y1).mul_add(a1, t1_0);
+            s1_1 = b2.mul_add(xi, -(y1 * a2));
+            i += 1;
+        }
+
+        // Drain stage 2 for sample 255.
+        let y2_last = y1.mul_add(b0, s2_0);
+        let t2_last = y1.mul_add(b1, s2_1);
+        *buf.add(255) = y2_last;
+        s2_0 = (-y2_last).mul_add(a1, t2_last);
+        s2_1 = b2.mul_add(y1, -(y2_last * a2));
+
+        *state = [s1_0, s1_1, s2_0, s2_1];
+    }
+}
+
+#[inline(always)]
+fn vis_cone_test_math(
+    center: [f32; 4],
+    r: f32,
+    cam_pos: [f32; 4],
+    cam_dir: [f32; 4],
+    half_fov_param: f32,
+    is_type1: bool,
+    cos_thresh: f32,
+    acosf_fn: unsafe extern "win64" fn(f32) -> f32,
+) -> u8 {
+    const EPS_INV: f32 = f32::from_bits(0x3727_c5ac); // 1e-5
+    const DEG_SCALE: f32 = f32::from_bits(0x3b64_c38a); // 0.0034906589
+    let dx = center[0] - cam_pos[0];
+    let dy = center[1] - cam_pos[1];
+    let dz = center[2] - cam_pos[2];
+    let dist_sq = (dx * dx + dy * dy) + dz * dz;
+    let dist = if dist_sq >= f32::MIN_POSITIVE { dist_sq.sqrt() } else { 0.0f32 };
+    if r > dist {
+        return 1;
+    }
+    let inv = 1.0f32 / (dist + EPS_INV);
+    let dot = ((inv * dx) * cam_dir[0] + (inv * dy) * cam_dir[1]) + (inv * dz) * cam_dir[2];
+    if 0.0f32 > dot {
+        return 0;
+    }
+    if r > 15.0f32 && is_type1 {
+        return 1;
+    }
+    let cos_half = dist / r.mul_add(r, dist * dist).sqrt();
+    if !(cos_thresh > cos_half) {
+        return 0;
+    }
+    // SAFETY: valid title `acosf` function pointer.
+    let (a0, a1) = unsafe { (acosf_fn(cos_half), acosf_fn(dot)) };
+    u8::from((half_fov_param * DEG_SCALE) > (a1 - a0))
+}
+
+/// Replacement for `sub_144E7D1B0` (`+0x4e7d1b0`, 0.10% total CPU): entity
+/// sphere-vs-view-cone visibility test. Replaces 3 multi-instruction
+/// `vrsqrtps+NR*x` sequences and 6 slow `vhaddps` horizontal adds with direct
+/// hardware `vsqrtss` and exact scalar dot products.
+pub extern "win64" fn recomp_vis_check_entity_cone(
+    ent: *mut u8,
+    cam_pos: *const [f32; 4],
+    cam_dir: *const [f32; 4],
+    half_fov_param: f32,
+) -> u8 {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `sub_144E7D1B0`.
+    unsafe {
+        if (*ent.add(0x36) & 0x40) != 0 {
+            return 0;
+        }
+        let (center, r) = if (*ent.add(0x30) & 0xfe) == 0x0c {
+            let a = *(ent.add(0xf0) as *const [f32; 4]);
+            let b = *(ent.add(0x100) as *const [f32; 4]);
+            let hx = 0.5f32 * (b[0] - a[0]);
+            let hy = 0.5f32 * (b[1] - a[1]);
+            let hz = 0.5f32 * (b[2] - a[2]);
+            let r_sq = (hx * hx + hy * hy) + hz * hz;
+            let rad = if r_sq >= f32::MIN_POSITIVE { r_sq.sqrt() } else { 0.0f32 };
+            (
+                [0.5f32 * (b[0] + a[0]), 0.5f32 * (b[1] + a[1]), 0.5f32 * (b[2] + a[2]), rad],
+                rad,
+            )
+        } else {
+            let mut out = Align16Vec4([0.0f32; 4]);
+            let default_addr = base + VIS_CONE_DEFAULT_SPHERE_FN_RVA;
+            let vt = *(ent as *const *const usize);
+            let vfn = *vt.add(0x218 / 8);
+            let rad = if vfn == default_addr {
+                let f: unsafe extern "win64" fn(*mut u8, *mut Align16Vec4) -> f32 =
+                    std::mem::transmute(default_addr);
+                f(ent, &mut out)
+            } else {
+                let f: unsafe extern "win64" fn(*mut u8, *mut Align16Vec4) -> f32 =
+                    std::mem::transmute(vfn);
+                f(ent, &mut out)
+            };
+            (out.0, rad)
+        };
+
+        let is_type1 = (*(ent.add(0x96) as *const u16) & 0xf) == 1;
+        let cos_thresh = *((base + VIS_CONE_COS_THRESH_RVA) as *const f32);
+        let acosf_fn: unsafe extern "win64" fn(f32) -> f32 =
+            std::mem::transmute(base + VIS_CONE_ACOSF_FN_RVA);
+        vis_cone_test_math(center, r, *cam_pos, *cam_dir, half_fov_param, is_type1, cos_thresh, acosf_fn)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -1780,6 +2073,30 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: VIS_MARK_ENTITY_BITFLAGS_RVA,
             prologue: VIS_MARK_ENTITY_BITFLAGS_PROLOGUE,
             replacement: recomp_vis_mark_entity_bitflags as *const () as usize,
+        },
+        FunctionTarget {
+            name: "SPATIAL_GridSphereSlabTest",
+            offset: SPATIAL_GRID_SPHERE_SLAB_TEST_RVA,
+            prologue: SPATIAL_GRID_SPHERE_SLAB_TEST_PROLOGUE,
+            replacement: recomp_spatial_grid_sphere_slab_test as *const () as usize,
+        },
+        FunctionTarget {
+            name: "STREAM_FindSlotInBucket28",
+            offset: STREAM_FIND_SLOT_BUCKET28_RVA,
+            prologue: STREAM_FIND_SLOT_BUCKET28_PROLOGUE,
+            replacement: recomp_stream_find_slot_bucket28 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "AUDIO_BiquadCascade256",
+            offset: AUDIO_BIQUAD_CASCADE_256_RVA,
+            prologue: AUDIO_BIQUAD_CASCADE_256_PROLOGUE,
+            replacement: recomp_audio_biquad_cascade_256 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "VIS_CheckEntityConeVis",
+            offset: VIS_CHECK_ENTITY_CONE_RVA,
+            prologue: VIS_CHECK_ENTITY_CONE_PROLOGUE,
+            replacement: recomp_vis_check_entity_cone as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
@@ -2221,5 +2538,85 @@ mod tests {
         assert!(!aabb_outside_sphere(&aabb, [0.0, 0.0, 0.0, 0.5])); // inside box
         assert!(!aabb_outside_sphere(&aabb, [2.0, 0.0, 0.0, 1.0])); // touching r=1
         assert!(aabb_outside_sphere(&aabb, [2.1, 0.0, 0.0, 1.0])); // outside r=1
+    }
+
+    #[test]
+    fn grid_sphere_slab_radius_matches_slab_and_outside_cases() {
+        // Inside Z-slab [10.0, 20.0): keeps original radius unchanged.
+        assert_eq!(grid_sphere_slab_radius(10.0, 5.0, 10.0, 20.0), 5.0);
+        assert_eq!(grid_sphere_slab_radius(15.0, 5.0, 10.0, 20.0), 5.0);
+        // Outside Z-slab by dz=3 with r=5 -> new_r = 4.
+        assert!((grid_sphere_slab_radius(7.0, 5.0, 10.0, 20.0) - 4.0).abs() < 1e-6);
+        assert!((grid_sphere_slab_radius(23.0, 5.0, 10.0, 20.0) - 4.0).abs() < 1e-6);
+        // Tangent or beyond (dz >= r) -> 0.0 early-out.
+        assert_eq!(grid_sphere_slab_radius(5.0, 5.0, 10.0, 20.0), 0.0);
+        assert_eq!(grid_sphere_slab_radius(26.0, 5.0, 10.0, 20.0), 0.0);
+        assert_eq!(grid_sphere_slab_radius(f32::NAN, 5.0, 10.0, 20.0), 0.0);
+    }
+
+    #[test]
+    fn stream_find_slot_bucket28_scans_unrolled_and_tail() {
+        let mut entries = [[0u32; 7]; 11]; // 11 * 28 bytes (2 unrolled chunks + 3 tail)
+        for (i, slot) in entries.iter_mut().enumerate() {
+            slot[0] = ((i as u32) << 28) | ((i as u32) * 10 + 7);
+        }
+        let base = entries.as_mut_ptr().cast::<u8>();
+        for i in 0..11 {
+            let found = unsafe { scan_bucket28_entries(base, 11, (i as u32) * 10 + 7) };
+            assert_eq!(found, unsafe { base.add(i * 28) });
+        }
+        assert!(unsafe { scan_bucket28_entries(base, 11, 9999) }.is_null());
+    }
+
+    #[test]
+    fn audio_biquad_cascade_256_is_bit_exact_with_unpipelined_reference() {
+        let (b0, b1, b2, a1, a2) = (0.067455f32, 0.134911f32, 0.067455f32, -1.14298f32, 0.412802f32);
+        let mut ref_buf = [0.0f32; 256];
+        for i in 0..256 {
+            ref_buf[i] = ((i as f32) * 0.17).sin() * 0.8;
+        }
+        let mut got_buf = ref_buf;
+        let mut ref_st = [0.05f32, -0.03, 0.02, -0.01];
+        let mut got_st = ref_st;
+
+        // Exact unpipelined reference matching `sub_144DCCDD0` instructions.
+        for s in &mut ref_buf {
+            let x = *s;
+            let y1 = x.mul_add(b0, ref_st[0]);
+            let t1 = x.mul_add(b1, ref_st[1]);
+            let y2 = y1.mul_add(b0, ref_st[2]);
+            let t2 = y1.mul_add(b1, ref_st[3]);
+            ref_st[0] = (-y1).mul_add(a1, t1);
+            ref_st[1] = b2.mul_add(x, -(y1 * a2));
+            *s = y2;
+            ref_st[2] = (-y2).mul_add(a1, t2);
+            ref_st[3] = b2.mul_add(y1, -(y2 * a2));
+        }
+
+        recomp_audio_biquad_cascade_256(got_buf.as_mut_ptr(), b0, b1, b2, a1, a2, &mut got_st);
+        for i in 0..256 {
+            assert_eq!(got_buf[i].to_bits(), ref_buf[i].to_bits(), "sample {i}");
+        }
+        for k in 0..4 {
+            assert_eq!(got_st[k].to_bits(), ref_st[k].to_bits(), "state {k}");
+        }
+    }
+
+    #[test]
+    fn vis_cone_test_math_matches_inside_behind_and_angle_gates() {
+        unsafe extern "win64" fn test_acos(x: f32) -> f32 {
+            x.clamp(-1.0, 1.0).acos()
+        }
+        let cam_pos = [0.0f32, 0.0, 0.0, 0.0];
+        let cam_dir = [0.0f32, 0.0, 1.0, 0.0];
+        // Camera inside sphere -> visible (1)
+        assert_eq!(vis_cone_test_math([0.0, 0.0, 2.0, 0.0], 5.0, cam_pos, cam_dir, 60.0, false, 0.999, test_acos), 1);
+        // Behind camera -> culled (0)
+        assert_eq!(vis_cone_test_math([0.0, 0.0, -20.0, 0.0], 2.0, cam_pos, cam_dir, 60.0, false, 0.999, test_acos), 0);
+        // Large type-1 entity in front -> visible (1)
+        assert_eq!(vis_cone_test_math([0.0, 0.0, 100.0, 0.0], 20.0, cam_pos, cam_dir, 1.0, true, 0.5, test_acos), 1);
+        // Dead ahead with wide cone -> visible (1); far off-axis -> culled (0)
+        assert_eq!(vis_cone_test_math([0.0, 0.0, 10.0, 0.0], 2.0, cam_pos, cam_dir, 90.0, false, 0.999, test_acos), 1);
+        assert_eq!(vis_cone_test_math([20.0, 0.0, 1.0, 0.0], 2.0, cam_pos, cam_dir, 20.0, false, 0.999, test_acos), 0);
     }
 }
