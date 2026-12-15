@@ -160,12 +160,14 @@ pub mod rdna {
     pub const MAX_MIN: u32 = 1;
     /// `v_mul_legacy_f32`: plain product when finite/non-zero, or single compare when one factor can be 0/NaN/Inf.
     pub const LEGACY: u32 = 2;
-    /// `v_med3_f32` between two ordered constants: minimum of maximum.
+    /// `v_med3_f32` between two ordered constants: minimum of maximum (and Saturate for [0, 1]).
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: host Frc as-is.
     pub const FRACT: u32 = 8;
+    /// `v_cvt_f16_f32` / `v_cvt_pkrtz_f16_f32`: single hardware `legacyF32ToF16` without enabling NaN-unsafe `FAST_FP`.
+    pub const F16_CVT: u32 = 16;
     /// All RDNA float forms enabled.
-    pub const ALL: u32 = 15;
+    pub const ALL: u32 = 31;
 }
 
 /// On an AMD RDNA host ([`set_host_rdna`]): which console float instructions are emitted as

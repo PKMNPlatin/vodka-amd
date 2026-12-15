@@ -6039,12 +6039,14 @@ impl<'a> Lower<'a> {
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
-    /// Keeps VODKA's 1-op `FAST_FP` `legacyF32ToF16` fast path when `fast_fp()` is on;
-    /// otherwise uses [`Self::f16_short`] (19-24 ops, bit-exact) when `LARP_F16_NATIVE`
-    /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
+    /// Keeps VODKA's 1-op `legacyF32ToF16` hardware path when `fast_fp()` or
+    /// `LARP_RDNA_FLOAT` `F16_CVT` is active (avoiding `FAST_FP`'s NaN-unsafe
+    /// fast-math flags on Radeon); otherwise uses [`Self::f16_short`] (19-24 ops,
+    /// bit-exact) when `LARP_F16_NATIVE` is live (default), or [`Self::f16_emulated`]
+    /// (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
-        if self.fast_fp() {
+        if self.fast_fp() || host_rdna() & super::rdna::F16_CVT != 0 {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -6335,7 +6337,11 @@ impl<'a> Lower<'a> {
                 && !x.is_nan()
                 && !y.is_nan()
             {
-                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                let (lo, hi, lo_f, hi_f) =
+                    if x.total_cmp(&y).is_le() { (k1, k2, x, y) } else { (k2, k1, y, x) };
+                if lo_f.to_bits() == 0 && hi_f == 1.0 {
+                    return self.unary(7, v);
+                }
                 let raised = self.binary(35, v, lo);
                 return self.binary(36, raised, hi);
             }

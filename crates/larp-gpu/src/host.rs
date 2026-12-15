@@ -2362,8 +2362,9 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             if rdna {
                 tracing::info!(
                     forms = larp_shader::emit::host_rdna_float(),
-                    "host device: AMD RDNA float forms active: {:#x} of 0xf (LARP_RDNA_FLOAT; NVIDIA unaffected)",
-                    larp_shader::emit::host_rdna_float()
+                    "host device: AMD RDNA float forms active: {:#x} of {:#x} (LARP_RDNA_FLOAT; NVIDIA unaffected)",
+                    larp_shader::emit::host_rdna_float(),
+                    larp_shader::emit::rdna::ALL
                 );
             }
         }
