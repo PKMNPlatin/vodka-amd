@@ -1590,27 +1590,33 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
-#[inline]
+#[inline(always)]
 fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
     if handle & 15 == 0 {
         if N == 8 {
-            // Fast path for full 32-byte view records (two aligned 16-byte loads,
-            // no zero-init or chunk copy loop).
+            // Fast path for full 32-byte view records: single 32-byte aligned AVX2
+            // load when 32-byte aligned (all 32-byte-stride heap slots), else two
+            // 16-byte aligned loads; no zero-init or intermediate copy.
+            #[cfg(target_feature = "avx2")]
+            if handle & 31 == 0 {
+                let v = unsafe { (handle as *const core::arch::x86_64::__m256i).read_volatile() };
+                // SAFETY: `N == 8`, so `[u32; N]` is 32 bytes matching `__m256i`.
+                return unsafe { std::mem::transmute_copy(&v) };
+            }
             let p = handle as *const core::arch::x86_64::__m128i;
             // SAFETY: 32-byte descriptor slot, 16-byte aligned; volatile ensures
             // each 16-byte half is loaded whole.
             let pair = unsafe { [p.read_volatile(), p.add(1).read_volatile()] };
-            let mut out = [0u32; N];
-            // SAFETY: `N == 8`, so `out` is 32 bytes matching `[__m128i; 2]`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (&raw const pair).cast::<u32>(),
-                    out.as_mut_ptr(),
-                    8,
-                );
-            }
-            return out;
+            // SAFETY: `N == 8`, so `[u32; N]` is 32 bytes matching `[__m128i; 2]`.
+            return unsafe { std::mem::transmute_copy(&pair) };
+        }
+        if N <= 4 {
+            // Fast path for 3-word tag/index/generation prefix reads: single 16-byte
+            // aligned load, no loop or zero-init.
+            let v = unsafe { (handle as *const core::arch::x86_64::__m128i).read_volatile() };
+            // SAFETY: `N <= 4`, so `[u32; N]` is <= 16 bytes, prefix of `__m128i`.
+            return unsafe { std::mem::transmute_copy(&v) };
         }
         let mut words = [0; N];
         for (k, part) in words.chunks_mut(4).enumerate() {
