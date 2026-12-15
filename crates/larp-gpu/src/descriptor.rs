@@ -682,16 +682,37 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
+/// One page of densely packed immutable [`Shape`] entries written sequentially
+/// under [`VIEWS`]' lock before [`SHAPE_COUNT`] is published with `Release`.
+struct ShapePage([std::cell::UnsafeCell<std::mem::MaybeUninit<Shape>>; SHAPE_PAGE]);
+// SAFETY: each slot `at` is written once under `VIEWS` lock before `SHAPE_COUNT`
+// advances to `at + 1` with `Release`, and is read-only thereafter.
+unsafe impl Sync for ShapePage {}
+
+/// Number of published shapes in [`SHAPE_PAGES`].
+static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
-/// number, and stays: a record's shape is read with no lock ([`shape_at`]).
-static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES / SHAPE_PAGE] =
-    [const { std::sync::OnceLock::new() }; SHAPES / SHAPE_PAGE];
+/// number, and stays: a record's shape is read with no lock ([`shape_at`])
+/// without per-entry `OnceLock` state or nested pointer checks.
+static SHAPE_PAGES: [std::sync::atomic::AtomicPtr<ShapePage>; SHAPES / SHAPE_PAGE] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SHAPES / SHAPE_PAGE];
 const SHAPE_PAGE: usize = 1 << 10;
 
 /// The shape numbered `n`.
+#[inline]
 fn shape_at(n: usize) -> Option<&'static Shape> {
-    SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.get()
+    if n >= SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let page = SHAPE_PAGES.get(n / SHAPE_PAGE)?.load(std::sync::atomic::Ordering::Acquire);
+    if page.is_null() {
+        return None;
+    }
+    // SAFETY: `n < SHAPE_COUNT` (synchronized via Acquire/Release) guarantees
+    // `page` is valid for `'static` and slot `n % SHAPE_PAGE` was initialized.
+    unsafe { Some((*(*page).0.get_unchecked(n % SHAPE_PAGE)).get().cast::<Shape>().as_ref().unwrap_unchecked()) }
 }
 
 /// The shapes' numbers by their words' hash ([`shape_hash`]), read with no
@@ -1007,9 +1028,23 @@ impl Views {
             return None;
         }
         let at = self.shapes;
-        let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
-        let _ = page[at % SHAPE_PAGE].set(shape);
+        let page_idx = at / SHAPE_PAGE;
+        let mut page = SHAPE_PAGES[page_idx].load(std::sync::atomic::Ordering::Relaxed);
+        if page.is_null() {
+            // SAFETY: `[UnsafeCell<MaybeUninit<Shape>>; SHAPE_PAGE]` has no validity
+            // invariants, so allocating uninitialized on the heap avoids putting a
+            // ~118 KiB page on the thread stack.
+            let boxed: Box<ShapePage> = unsafe { Box::new_uninit().assume_init() };
+            page = Box::into_raw(boxed);
+            SHAPE_PAGES[page_idx].store(page, std::sync::atomic::Ordering::Release);
+        }
+        // SAFETY: `VIEWS` lock serializes all writers and `at` has not yet been
+        // published through `SHAPE_COUNT`.
+        unsafe {
+            (*page).0[at % SHAPE_PAGE].get().write(std::mem::MaybeUninit::new(shape));
+        }
         self.shapes += 1;
+        SHAPE_COUNT.store(self.shapes, std::sync::atomic::Ordering::Release);
         SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
@@ -1401,12 +1436,12 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
-#[repr(align(128))]
+#[repr(align(64))]
 struct Stripe(std::sync::atomic::AtomicU64);
-// A 64-slot stride made unrelated descriptors 2 KiB apart contend on
-// the same writer. Mix in the page of slots too, so equal offsets in
-// different heaps do not systematically collide.
-const STRIPES: usize = 4096;
+// 512 × 64 B = 32 KiB (fits in L1D / 6% of Zen 3 L2 instead of thrashing the
+// entire 512 KiB L2 with 4096 × 128 B stripes), while mixing 27 slot bits so
+// unrelated descriptors and equal offsets across heaps rarely collide.
+const STRIPES: usize = 512;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 // Low 16 bits count writers. Bit 16 asks the last writer to wake all
 // parked readers. Higher bits advance on each completed write.
@@ -1415,9 +1450,10 @@ const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
+#[inline(always)]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     let slot = (handle >> 5) as usize;
-    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
+    &STRIPE[(slot ^ (slot >> 9) ^ (slot >> 18)) & (STRIPES - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
