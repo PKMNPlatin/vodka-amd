@@ -183,11 +183,16 @@ unsafe fn critical_section_lock_slow(
     slow_wait: CritSectionWaitFn,
 ) {
     let state_atomic = unsafe { &*(lock as *const AtomicU64) };
-    let mut spin_budget = unsafe { (lock.add(0x1c) as *const u32).read() };
+    // Cap spin iterations and apply progressive PAUSE backoff (1->2->4->8) so
+    // contended locks on an 8C/16T CPU saturated with 8 title-main + 6 larp-list
+    // threads do not starve the holder on its SMT sibling before yielding to
+    // the title's ntsync wait helper.
+    let mut spin_budget = unsafe { (lock.add(0x1c) as *const u32).read() }.min(128);
 
     // TTAS spin loop: test with a shared-cache-line read before issuing LOCK CMPXCHG,
     // and execute inline `PAUSE` instead of calling out-of-line `+0x4f4b620`.
     if spin_budget != 0 {
+        let mut pauses = 1u32;
         loop {
             if state == UNLOCKED_STATE
                 && state_atomic.compare_exchange_weak(UNLOCKED_STATE, desired, Acquire, Relaxed).is_ok()
@@ -195,7 +200,12 @@ unsafe fn critical_section_lock_slow(
                 unsafe { (lock.add(0x10) as *mut u32).write(1) };
                 return;
             }
-            core::hint::spin_loop();
+            for _ in 0..pauses {
+                core::hint::spin_loop();
+            }
+            if pauses < 8 {
+                pauses <<= 1;
+            }
             spin_budget -= 1;
             if spin_budget == 0 {
                 break;
