@@ -75,6 +75,11 @@ const DUMMY_VB_INIT_RVA: usize = 0x43a_4ab0;
 const ROOT_CBV0_REMAP_BASE_RVA: usize = 0x9e1_dac0;
 const ROOT_CBV0_REMAP_SIZE_RVA: usize = 0x9e1_dac8;
 const ROOT_CBV0_REMAP_DST_RVA: usize = 0x9e1_dad0;
+/// `mov rdx, [rax + 0x18]` inside `sub_140033CC0` (`hooks::pieces` patches the
+/// displacement byte at `+3` from `0x18` to `0x38` when streamed pieces are on).
+const VBUF_PTR_DISP_RVA: usize = 0x003_3ef9 + 3;
+
+static VBUF_PTR_OFFSET: AtomicUsize = AtomicUsize::new(0x18);
 
 pub(crate) const BIND_SHADER_PARAMS_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
@@ -1036,7 +1041,7 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
             clear_vertex_stream_state(ctx);
 
             let vbuf = *(geom.add(0x08) as *const *const u8);
-            let vptr = *(vbuf.add(0x18) as *const u64);
+            let vptr = *(vbuf.add(VBUF_PTR_OFFSET.load(Relaxed)) as *const u64);
             if *(ctx.add(0xda40) as *const u64) != vptr {
                 let stride = ((*(vbuf.add(0x0c) as *const u16)) & 0xfff) as u32;
                 let size = stride.wrapping_mul(*(vbuf.add(0x08) as *const u32));
@@ -1080,7 +1085,7 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
             clear_vertex_stream_state(ctx);
 
             let vbuf = *(geom.add(0x08) as *const *const u8);
-            let vptr = *(vbuf.add(0x18) as *const u64);
+            let vptr = *(vbuf.add(VBUF_PTR_OFFSET.load(Relaxed)) as *const u64);
             if *(ctx.add(0xda40) as *const u64) != vptr {
                 let stride = ((*(vbuf.add(0x0c) as *const u16)) & 0xfff) as u32;
                 let size = stride.wrapping_mul(*(vbuf.add(0x08) as *const u32));
@@ -1334,6 +1339,13 @@ pub extern "win64" fn recomp_indirect_draw_offset(ctx: *mut u8, ptr: u64) {
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
+    if VBUF_PTR_DISP_RVA < size {
+        // SAFETY: `VBUF_PTR_DISP_RVA` lies inside the mapped title image.
+        let disp = unsafe { *((base + VBUF_PTR_DISP_RVA) as *const u8) };
+        if disp == 0x18 || disp == 0x38 {
+            VBUF_PTR_OFFSET.store(usize::from(disp), Relaxed);
+        }
+    }
 
     let targets = [
         FunctionTarget {
