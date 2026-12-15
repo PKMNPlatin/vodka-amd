@@ -81,6 +81,14 @@ pub const ANIM_ALLOC_MT_FRAME_DATA_RVA: usize = 0x4da_2740;
 pub const ANIM_LOOKUP_BONE_CHANNEL_PARAMS_RVA: usize = 0x4da_33f0;
 /// Image RVA of `ANIM_ResetCommandBuffer` (`0x144dd1b90 - 0x140000000`).
 pub const ANIM_RESET_COMMAND_BUFFER_RVA: usize = 0x4dd_1b90;
+/// Image RVA of `AUDIO_VectorBiquad256` (`0x144dcd7d0 - 0x140000000`).
+pub const AUDIO_VECTOR_BIQUAD_256_RVA: usize = 0x4dc_d7d0;
+/// Image RVA of `ANIM_BuildBoneSkinningMatricesEx` (`0x144e333f0 - 0x140000000`).
+pub const ANIM_BUILD_BONE_SKINNING_MATRICES_EX_RVA: usize = 0x4e3_33f0;
+/// Image RVA of `TASK_PropagateConflictGraph` (`0x144e53ef0 - 0x140000000`).
+pub const TASK_PROPAGATE_CONFLICT_GRAPH_RVA: usize = 0x4e5_3ef0;
+/// Image RVA of `TASK_ReleaseConflictBitSliced7` (`0x144e53ad0 - 0x140000000`).
+pub const TASK_RELEASE_CONFLICT_BITSLICED7_RVA: usize = 0x4e5_3ad0;
 
 const ANIM_RESERVE_COMMAND_SLOT_FN_RVA: usize = 0x4da_2e30;
 const ANIM_MT_POOL0_RVA: usize = 0x9fe_5f78;
@@ -100,6 +108,12 @@ const ANIM_BONE_CHAN_TBL_RVA: usize = 0x752_89b0;
 const ANIM_BONE_CHAN_BASE0_RVA: usize = 0x752_89a0;
 const ANIM_CMD_FREE_HEAD_FN_RVA: usize = 0x4dd_1c20;
 const ANIM_CMD_CLEANUP_SLOT_FN_RVA: usize = 0x4dd_1ca0;
+const ANIM_FIND_ATTACH_GROUP_FN_RVA: usize = 0x4ec_90d0;
+const ANIM_EVAL_BONE_MAT4_FALLBACK_FN_RVA: usize = 0x4ec_0a70;
+const TASK_NOTIFY_SPECIAL_FN_RVA: usize = 0x003_f890;
+const TASK_FLAG2_INIT_FN_RVA: usize = 0x4e5_3760;
+const TASK_FLAG2_EXEC_FN_RVA: usize = 0x005_60b0;
+const TASK_FLAG2_DONE_FN_RVA: usize = 0x4e5_47d0;
 
 const GFX_RING_ALLOC_FN_RVA: usize = 0x4d9_f3e0;
 const GFX_BIND_RING_SRV_FN_RVA: usize = 0x000_4430;
@@ -290,6 +304,26 @@ pub(crate) const ANIM_LOOKUP_BONE_CHANNEL_PARAMS_PROLOGUE: &[u8] = &[
 pub(crate) const ANIM_RESET_COMMAND_BUFFER_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8b,
     0x09, 0xe8, 0x7e, 0x00,
+];
+
+pub(crate) const AUDIO_VECTOR_BIQUAD_256_PROLOGUE: &[u8] = &[
+    0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xb8, 0x05, 0x00, 0x00, 0x48,
+    0x8d, 0xac, 0x24, 0x80,
+];
+
+pub(crate) const ANIM_BUILD_BONE_SKINNING_MATRICES_EX_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0xf8,
+];
+
+pub(crate) const TASK_PROPAGATE_CONFLICT_GRAPH_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0xc8,
+];
+
+pub(crate) const TASK_RELEASE_CONFLICT_BITSLICED7_PROLOGUE: &[u8] = &[
+    0x48, 0x0f, 0xbf, 0xc2, 0x48, 0xc7, 0xc2, 0xe0, 0xfd, 0xff, 0xff, 0x89,
+    0xc0, 0x48, 0x69, 0xc0,
 ];
 
 const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
@@ -2697,13 +2731,14 @@ unsafe fn mat4_relative_to_qts(m_a: *const [f32; 4], m_b: *const [f32; 4]) -> Qt
     }
 }
 
-/// Out-of-line cold missing-parent helper for `ANIM_UpdateBoneChainTransforms`
-/// so the hot bone loop stays compact with low XMM register pressure.
-/// Writes directly to `out` (48 B) so the hot loop never allocates a shared
-/// sret slot across its fast branches and `+0x4da5ae0` writes straight to its
-/// caller's output pointer.
+/// Out-of-line missing-parent helper for `ANIM_UpdateBoneChainTransforms`,
+/// `ANIM_ComposeRelativeBoneQuatTransform` (`+0x4da5ae0`), and
+/// `ANIM_BuildBoneSkinningMatricesEx` (`+0x4e333f0`). Kept out-of-line to hold
+/// down hot-loop XMM register pressure, but NOT `#[cold]` (live perf shows
+/// ~0.32% CPU here) so LLVM places it in hot `.text` and optimizes for speed,
+/// overlapping `m_a` and `parent_world` prefetches with `parent_table` /
+/// `mat4_relative_to_qts_simd`.
 #[cfg(target_arch = "x86_64")]
-#[cold]
 #[inline(never)]
 #[target_feature(enable = "avx,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -2717,17 +2752,22 @@ unsafe fn compose_relative_bone_qts_cold(
     bone_idx: i32,
     out: *mut u8,
 ) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
     unsafe {
+        let m_a = skel_bone_mat4(skel, split, bone_idx);
+        _mm_prefetch(m_a as *const i8, _MM_HINT_T0);
         let parent_bone = *parent_table.offset(bone_idx as isize) as i32;
         let res = if parent_bone == -1 {
             let root = load_qts_simd(buf_base.offset(total_bones * 48));
             compose_qts_simd(root, qts_identity_simd())
         } else {
-            let m_a = skel_bone_mat4(skel, split, bone_idx);
             let m_b = skel_bone_mat4(skel, split, parent_bone);
+            _mm_prefetch(m_b as *const i8, _MM_HINT_T0);
             let parent_slot = *remap_base.offset(parent_bone as isize) as isize;
+            let parent_world_ptr = buf_base.offset(total_bones * 48 + parent_slot * 48 + 0x30);
+            _mm_prefetch(parent_world_ptr as *const i8, _MM_HINT_T0);
             let rel = mat4_relative_to_qts_simd(m_a, m_b);
-            let parent_world = load_qts_simd(buf_base.offset(total_bones * 48 + parent_slot * 48 + 0x30));
+            let parent_world = load_qts_simd(parent_world_ptr);
             compose_qts_simd(parent_world, rel)
         };
         store_qts_simd(out, res);
@@ -5002,7 +5042,6 @@ fn mt_decode_node(raw: u32, pool0: usize, pool1: usize) -> *mut u8 {
     pool.wrapping_add(off) as *mut u8
 }
 
-#[cold]
 #[inline(never)]
 unsafe fn anim_mt_dispatch_observers(node: *mut u8, msg: *const AnimMtMsg) {
     unsafe {
@@ -5021,6 +5060,10 @@ unsafe fn anim_mt_dispatch_observers(node: *mut u8, msg: *const AnimMtMsg) {
         while !obs.is_null() {
             let vtbl = *(obs as *const *const usize);
             let next = *(obs.add(0x10) as *const *mut u8);
+            #[cfg(target_arch = "x86_64")]
+            if !next.is_null() {
+                std::arch::x86_64::_mm_prefetch(next as *const i8, std::arch::x86_64::_MM_HINT_T0);
+            }
             let cb: unsafe extern "win64" fn(*mut u8, *const AnimMtMsg) =
                 std::mem::transmute(*vtbl.add(2));
             cb(obs, msg);
@@ -5276,6 +5319,13 @@ unsafe fn anim_evaluate_motion_tree_inner(
                     node_flags = *(node.add(0x08) as *const u16);
                     obs_mask = *(node.add(0x16) as *const u16);
                     node_type = *node.add(0x14);
+                    #[cfg(target_arch = "x86_64")]
+                    if (obs_mask & 0x38) != 0 {
+                        let obs = *(node.add(0x30) as *const *const i8);
+                        if !obs.is_null() {
+                            std::arch::x86_64::_mm_prefetch(obs, std::arch::x86_64::_MM_HINT_T0);
+                        }
+                    }
 
                     // Inlined `+0x4da26c0(iter, node)` -> `+0x4da2720` -> `+0x4da2740` + `+0x4da6f80`
                     let data = *(node.add(0x28) as *const *mut u8);
@@ -5569,6 +5619,958 @@ extern "win64" fn recomp_anim_reset_command_buffer(buf: *mut u8) {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Batch 7 — Audio Vector Biquad, Extended Bone Skinning, and Bit-Sliced
+// Task Conflict Graph Propagator / Releaser:
+//   - `AUDIO_VectorBiquad256` (`+0x4dcd7d0`, 2031 B, 0.208%–0.249% CPU, LEAF)
+//   - `ANIM_BuildBoneSkinningMatricesEx` (`+0x4e333f0`, 2309 B, 0.255%–0.281%)
+//   - `TASK_PropagateConflictGraph` (`+0x4e53ef0`, 2007 B, 0.235% CPU)
+//   - `TASK_ReleaseConflictBitSliced7` (`+0x4e53ad0`, 330 B, 0.156%–0.172%, LEAF)
+// ----------------------------------------------------------------------------
+
+/// Pure 128-bit XMM Block-4 biquad filter for `AUDIO_VectorBiquad256`
+/// (`+0x4dcd7d0`, 2031 B, PURE LEAF).
+///
+/// The title binary calls a non-inlined stack-bouncing lane extractor
+/// (`+0x4dcdfc0`) 32 times (64× `vzeroupper` + 32 STLF stalls) just to
+/// transpose the 4×8 block matrix, then runs a 64-iteration loop with 3×
+/// cross-lane `vpermpd` + `vextractf128` + `vaddps` on a ~22-cycle loop-carried
+/// feedback dependency chain.
+///
+/// We construct the exact 8 column vectors directly in XMM registers (0 calls,
+/// 0 `vzeroupper`) and compute the input-only feedforward sum independently of
+/// `y_prev`, cutting the loop-carried feedback chain from ~22 cycles down to
+/// 8 cycles per 4 samples (`vshufps` + parallel `vfmadd`/`vmulps` + `vaddps`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn audio_vector_biquad_256_simd(
+    samples: *mut f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    state: *mut [f32; 4],
+) {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_fmadd_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set_ps, _mm_shuffle_ps,
+        _mm_storeu_ps,
+    };
+    let na1 = -a1;
+    let na2 = -a2;
+
+    // Exact 4×8 block-4 biquad matrix (rows = output sample 0..3, cols =
+    // [x3, x2, x1, x0, x[-1], x[-2], y[-1], y[-2]]):
+    //   row0 = [0,  0,  0,  b0, b1, b2, na1, na2]
+    //   row1 = [0,  0,  b0, b1, b2, 0,  na2, 0  ] + na1*row0
+    //   row2 = [0,  b0, b1, b2, 0,  0,  0,   0  ] + na1*row1 + na2*row0
+    //   row3 = [b0, b1, b2, 0,  0,  0,  0,   0  ] + na1*row2 + na2*row1
+    let r0 = [0.0f32, 0.0, 0.0, b0, b1, b2, na1, na2];
+    let b1_base = [0.0f32, 0.0, b0, b1, b2, 0.0, na2, 0.0];
+    let b2_base = [0.0f32, b0, b1, b2, 0.0, 0.0, 0.0, 0.0];
+    let b3_base = [b0, b1, b2, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    let mut r1 = [0.0f32; 8];
+    let mut r2 = [0.0f32; 8];
+    let mut r3 = [0.0f32; 8];
+    for c in 0..8 {
+        r1[c] = na1.mul_add(r0[c], b1_base[c]);
+        r2[c] = na2.mul_add(r0[c], na1.mul_add(r1[c], b2_base[c]));
+        r3[c] = na2.mul_add(r1[c], na1.mul_add(r2[c], b3_base[c]));
+    }
+
+    let col0 = _mm_set_ps(r3[0], r2[0], r1[0], r0[0]);
+    let col1 = _mm_set_ps(r3[1], r2[1], r1[1], r0[1]);
+    let col2 = _mm_set_ps(r3[2], r2[2], r1[2], r0[2]);
+    let col3 = _mm_set_ps(r3[3], r2[3], r1[3], r0[3]);
+    let col4 = _mm_set_ps(r3[4], r2[4], r1[4], r0[4]);
+    let col5 = _mm_set_ps(r3[5], r2[5], r1[5], r0[5]);
+    let col6 = _mm_set_ps(r3[6], r2[6], r1[6], r0[6]);
+    let col7 = _mm_set_ps(r3[7], r2[7], r1[7], r0[7]);
+
+    unsafe {
+        // state = [y[-1], y[-2], x[-1], x[-2]]
+        let st = _mm_loadu_ps(state as *const f32);
+        let mut x_m1 = _mm_shuffle_ps::<0xaa>(st, st); // s2 = x[-1]
+        let mut x_m2 = _mm_shuffle_ps::<0xff>(st, st); // s3 = x[-2]
+        // Pack [?, ?, y[-2], y[-1]] so lane 3 = y[-1] (`s0`) and lane 2 = y[-2] (`s1`)
+        let mut y_prev = _mm_shuffle_ps::<0x10>(st, st); // [s0, s0, s1, s0]
+        let mut x_last = st;
+
+        let mut i = 0usize;
+        while i < 256 {
+            let x = _mm_loadu_ps(samples.add(i));
+            let x0 = _mm_shuffle_ps::<0x00>(x, x);
+            let x1 = _mm_shuffle_ps::<0x55>(x, x);
+            let x2 = _mm_shuffle_ps::<0xaa>(x, x);
+            let x3 = _mm_shuffle_ps::<0xff>(x, x);
+
+            // Feedforward depends solely on `x` and runs ahead out-of-order.
+            let ff_a = _mm_fmadd_ps(x_m1, col4, _mm_fmadd_ps(x3, col0, _mm_mul_ps(x1, col2)));
+            let ff_b = _mm_fmadd_ps(x_m2, col5, _mm_fmadd_ps(x2, col1, _mm_mul_ps(x0, col3)));
+            let ff = _mm_add_ps(ff_a, ff_b);
+
+            // Minimal 8-cycle feedback critical path: shuf(1) + fma||mul(4) + add(3).
+            let y_m1 = _mm_shuffle_ps::<0xff>(y_prev, y_prev);
+            let y_m2 = _mm_shuffle_ps::<0xaa>(y_prev, y_prev);
+            let y_hi = _mm_mul_ps(y_m2, col7);
+            let y = _mm_add_ps(_mm_fmadd_ps(y_m1, col6, ff), y_hi);
+
+            _mm_storeu_ps(samples.add(i), y);
+            x_m1 = x3;
+            x_m2 = x2;
+            y_prev = y;
+            x_last = x;
+            i += 4;
+        }
+
+        // Write updated state = [y[255], y[254], x[255], x[254]] in one shuffle.
+        let out_st = _mm_shuffle_ps::<0xbb>(y_prev, x_last);
+        _mm_storeu_ps(state as *mut f32, out_st);
+    }
+}
+
+/// Replacement for `AUDIO_VectorBiquad256` (`+0x4dcd7d0`, 2031 B, PURE LEAF).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_audio_vector_biquad_256(
+    samples: *mut f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    state: *mut [f32; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        audio_vector_biquad_256_simd(samples, b0, b1, b2, a1, a2, state);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (samples, b0, b1, b2, a1, a2, state);
+}
+
+/// Cold attachment-group path for `ANIM_BuildBoneSkinningMatricesEx`
+/// (`+0x4e337c0..+0x4e33a66`, taken only when `cfg[0x22] == 1`).
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn anim_build_skinning_ex_attach_cold(
+    skel: *const u8,
+    buf_base: *const u8,
+    world_base: *const u8,
+    total_bones: isize,
+    remap_base: *const i16,
+    parent_table: *const i16,
+    split: i32,
+    bone: i32,
+    bone_q: std::arch::x86_64::__m128,
+    bone_t: std::arch::x86_64::__m128,
+    bone_s: std::arch::x86_64::__m128,
+    find_attach: unsafe extern "win64" fn(*const u8, i32, *mut i32) -> i32,
+    out_slot: *mut u8,
+) -> bool {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_and_ps, _mm_blend_ps, _mm_castsi128_ps, _mm_cmpeq_ps, _mm_cmpneq_ps,
+        _mm_fmadd_ps, _mm_fmsub_ps, _mm_fnmadd_ps, _mm_fnmsub_ps, _mm_loadu_ps, _mm_movemask_ps,
+        _mm_mul_ps, _mm_rcp_ps, _mm_set1_epi32, _mm_set1_ps, _mm_setzero_ps, _mm_shuffle_pd,
+        _mm_shuffle_ps, _mm_storeu_ps, _mm_sub_ps, _mm_unpackhi_ps, _mm_unpacklo_ps, _mm_xor_ps,
+        _mm_castps_pd, _mm_castpd_ps,
+    };
+    unsafe {
+        let mut sub_bone_idx = 0i32;
+        let group_idx = find_attach(skel, bone, &mut sub_bone_idx);
+        if group_idx <= 0 {
+            return false;
+        }
+        let sub_group = *(skel.add(0x18 + (group_idx as u32 as usize) * 8) as *const *const u8);
+        // Inlined `+0x4e33d10(*(skel+0x198), split, bone - sub_bone_idx)`
+        let diff = bone.wrapping_sub(sub_bone_idx).wrapping_sub(split);
+        let attach_bone = if diff >= 0 {
+            let attach_tbl = *(skel.add(0x198) as *const *const i16);
+            *attach_tbl.offset(diff as isize) as i32
+        } else {
+            0i32
+        };
+
+        let (aq, at, as_) = if attach_bone == -1 {
+            let qts = load_qts_simd(buf_base.offset(total_bones * 48));
+            (qts.q, qts.t, qts.s)
+        } else {
+            let aslot = *remap_base.offset(attach_bone as isize) as isize;
+            if aslot == -1 {
+                #[repr(C, align(16))]
+                struct AlignedQts([u8; 48]);
+                let mut tmp = std::mem::MaybeUninit::<AlignedQts>::uninit();
+                compose_relative_bone_qts_cold(
+                    skel,
+                    buf_base,
+                    total_bones,
+                    remap_base,
+                    parent_table,
+                    split,
+                    attach_bone,
+                    tmp.as_mut_ptr() as *mut u8,
+                );
+                let p = tmp.as_ptr() as *const f32;
+                (_mm_loadu_ps(p), _mm_loadu_ps(p.add(4)), _mm_loadu_ps(p.add(8)))
+            } else {
+                let qts = load_qts_simd(world_base.offset(aslot * 48));
+                (qts.q, qts.t, qts.s)
+            }
+        };
+
+        let one = _mm_set1_ps(1.0);
+        let sign = _mm_castsi128_ps(_mm_set1_epi32(i32::MIN));
+        let zero = _mm_setzero_ps();
+
+        // Exact `+0x4e33881..+0x4e33964` relative QTS `attach^-1 * bone`:
+        let eq_zero = _mm_cmpeq_ps(as_, zero);
+        let nz_mask = (!_mm_movemask_ps(eq_zero)) & 7;
+        let safe_s = if nz_mask != 0 { as_ } else { one };
+        let rcp0 = _mm_rcp_ps(safe_s);
+        let neg_safe_s = _mm_xor_ps(sign, safe_s);
+        let inv_s_nr = _mm_fnmadd_ps(_mm_fmsub_ps(rcp0, safe_s, one), rcp0, rcp0);
+        let inv_s = _mm_and_ps(inv_s_nr, _mm_cmpneq_ps(safe_s, neg_safe_s));
+        let rel_s = _mm_mul_ps(bone_s, inv_s);
+
+        let d = _mm_sub_ps(bone_t, at);
+        let conj_q = _mm_blend_ps::<0x8>(_mm_xor_ps(sign, aq), aq);
+        let conj_yzx = _mm_shuffle_ps::<0xc9>(conj_q, conj_q);
+        let conj_zxy = _mm_shuffle_ps::<0xd2>(conj_q, conj_q);
+        let d_zxy = _mm_shuffle_ps::<0xd2>(d, d);
+        let d_yzx = _mm_shuffle_ps::<0xc9>(d, d);
+        let mut t2 = _mm_fnmadd_ps(conj_zxy, d_yzx, _mm_mul_ps(d_zxy, conj_yzx));
+        t2 = _mm_add_ps(t2, t2);
+        let t2_zxy = _mm_shuffle_ps::<0xd2>(t2, t2);
+        let t2_yzx = _mm_shuffle_ps::<0xc9>(t2, t2);
+        let cross2 = _mm_fmsub_ps(conj_zxy, t2_yzx, _mm_mul_ps(t2_zxy, conj_yzx));
+        let aq_w = _mm_shuffle_ps::<0xff>(aq, aq);
+        let neg_rot_d = _mm_add_ps(_mm_fnmsub_ps(t2, aq_w, d), cross2);
+        let neg_rel_t = _mm_mul_ps(inv_s, neg_rot_d);
+
+        // Exact `+0x4e33919..+0x4e33964` quaternion product:
+        let aq_x = _mm_shuffle_ps::<0x00>(aq, aq);
+        let aq_y = _mm_shuffle_ps::<0x55>(aq, aq);
+        let aq_z = _mm_shuffle_ps::<0xaa>(aq, aq);
+        let bq_w = _mm_mul_ps(bone_q, aq_w);
+        let neg_bq = _mm_xor_ps(bone_q, sign);
+        let perm_x = _mm_shuffle_ps::<0x1b>(_mm_blend_ps::<0xa>(neg_bq, bone_q), _mm_blend_ps::<0xa>(neg_bq, bone_q));
+        let acc1 = _mm_fmsub_ps(perm_x, aq_x, bq_w);
+        let perm_y = _mm_castpd_ps(_mm_shuffle_pd::<0x1>(_mm_castps_pd(bone_q), _mm_castps_pd(neg_bq)));
+        let acc2 = _mm_fmadd_ps(perm_y, aq_y, acc1);
+        let perm_z = _mm_shuffle_ps::<0xb1>(_mm_blend_ps::<0x9>(neg_bq, bone_q), _mm_blend_ps::<0x9>(neg_bq, bone_q));
+        let rel_q = _mm_fnmsub_ps(perm_z, aq_z, acc2);
+
+        // Quaternion -> 3×3 rotation matrix * rel_s * sub_inv_bind[sub_bone_idx]:
+        let q2 = _mm_add_ps(rel_q, rel_q);
+        let q_w = _mm_shuffle_ps::<0xff>(rel_q, rel_q);
+        let q_yzx = _mm_shuffle_ps::<0xc9>(rel_q, rel_q);
+        let q_zxy = _mm_shuffle_ps::<0xd2>(rel_q, rel_q);
+        let q2_yzx = _mm_shuffle_ps::<0xc9>(q2, q2);
+        let q2_zxy = _mm_shuffle_ps::<0xd2>(q2, q2);
+
+        let v9 = _mm_fmadd_ps(q_zxy, q2, _mm_mul_ps(q2_yzx, q_w));
+        let v7 = _mm_fnmsub_ps(q2_zxy, q_zxy, _mm_fmsub_ps(q2_yzx, q_yzx, one));
+        let v5 = _mm_fnmadd_ps(q_w, q2_zxy, _mm_mul_ps(q_yzx, q2));
+
+        let r2 = _mm_blend_ps::<0x3>(v7, _mm_blend_ps::<0x2>(v9, v5));
+        let r0 = _mm_blend_ps::<0x3>(v5, _mm_blend_ps::<0x2>(v7, v9));
+        let r1 = _mm_blend_ps::<0x3>(v9, _mm_blend_ps::<0x2>(v5, v7));
+
+        let c0 = _mm_mul_ps(_mm_shuffle_ps::<0x00>(rel_s, rel_s), r0);
+        let c1 = _mm_mul_ps(_mm_shuffle_ps::<0x55>(rel_s, rel_s), r1);
+        let c2 = _mm_mul_ps(_mm_shuffle_ps::<0xaa>(rel_s, rel_s), r2);
+
+        let inv_arr = *(sub_group.add(0x30) as *const *const u8);
+        let m = inv_arr.offset((sub_bone_idx as isize) * 64) as *const f32;
+
+        let m0 = _mm_fmadd_ps(
+            c2,
+            _mm_set1_ps(*m.add(2)),
+            _mm_fmadd_ps(c1, _mm_set1_ps(*m.add(1)), _mm_mul_ps(c0, _mm_set1_ps(*m))),
+        );
+        let m1 = _mm_fmadd_ps(
+            c2,
+            _mm_set1_ps(*m.add(6)),
+            _mm_fmadd_ps(c1, _mm_set1_ps(*m.add(5)), _mm_mul_ps(c0, _mm_set1_ps(*m.add(4)))),
+        );
+        let m2 = _mm_fmadd_ps(
+            c2,
+            _mm_set1_ps(*m.add(10)),
+            _mm_fmadd_ps(c1, _mm_set1_ps(*m.add(9)), _mm_mul_ps(c0, _mm_set1_ps(*m.add(8)))),
+        );
+        // Exact `+0x4e33a57..+0x4e33a61`: `c2*m[14] + c1*m[13] + c0*m[12] - neg_rel_t`
+        let m3_a = _mm_fnmadd_ps(_mm_set1_ps(*m.add(12)), c0, neg_rel_t);
+        let m3_b = _mm_fnmadd_ps(c1, _mm_set1_ps(*m.add(13)), m3_a);
+        let m3 = _mm_fmsub_ps(c2, _mm_set1_ps(*m.add(14)), m3_b);
+
+        let t0 = _mm_unpacklo_ps(m0, m2);
+        let t2 = _mm_unpackhi_ps(m0, m2);
+        let t1 = _mm_unpacklo_ps(m1, m3);
+        let t3 = _mm_unpackhi_ps(m1, m3);
+        let row0 = _mm_unpacklo_ps(t0, t1);
+        let row1 = _mm_unpackhi_ps(t0, t1);
+        let row2 = _mm_unpacklo_ps(t2, t3);
+
+        _mm_storeu_ps(out_slot as *mut f32, row0);
+        _mm_storeu_ps(out_slot.add(16) as *mut f32, row1);
+        _mm_storeu_ps(out_slot.add(32) as *mut f32, row2);
+        true
+    }
+}
+
+/// Cold non-QTS fallback (`mode != 1`) for `ANIM_BuildBoneSkinningMatricesEx`
+/// (`+0x4e33ac2..+0x4e33b3e` and `+0x4e33c05..+0x4e33c88`).
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx,fma")]
+unsafe fn anim_build_skinning_ex_fallback_cold(
+    skel: *const u8,
+    mut out_mats: *mut u8,
+    bone_indices: *const u16,
+    count: usize,
+    eval_mat4: unsafe extern "win64" fn(*const u8, i32, *mut u8),
+) {
+    use std::arch::x86_64::{_mm_loadu_ps, _mm_storeu_ps, _mm_unpackhi_ps, _mm_unpacklo_ps};
+    #[repr(C, align(16))]
+    struct Mat4([f32; 16]);
+    let mut mat = std::mem::MaybeUninit::<Mat4>::uninit();
+    unsafe {
+        for i in 0..count {
+            let bone = if bone_indices.is_null() {
+                i as i32
+            } else {
+                *bone_indices.add(i) as i32
+            };
+            eval_mat4(skel, bone, mat.as_mut_ptr() as *mut u8);
+            let p = mat.as_ptr() as *const f32;
+            let c0 = _mm_loadu_ps(p);
+            let c1 = _mm_loadu_ps(p.add(4));
+            let c2 = _mm_loadu_ps(p.add(8));
+            let c3 = _mm_loadu_ps(p.add(12));
+            let t0 = _mm_unpacklo_ps(c0, c2);
+            let t2 = _mm_unpackhi_ps(c0, c2);
+            let t1 = _mm_unpacklo_ps(c1, c3);
+            let t3 = _mm_unpackhi_ps(c1, c3);
+            _mm_storeu_ps(out_mats as *mut f32, _mm_unpacklo_ps(t0, t1));
+            _mm_storeu_ps(out_mats.add(16) as *mut f32, _mm_unpackhi_ps(t0, t1));
+            _mm_storeu_ps(out_mats.add(32) as *mut f32, _mm_unpacklo_ps(t2, t3));
+            out_mats = out_mats.add(48);
+        }
+    }
+}
+
+/// Core AVX+FMA implementation for `ANIM_BuildBoneSkinningMatricesEx`
+/// (`+0x4e333f0`, 2309 B, `0.255%–0.281%` CPU).
+///
+/// Fixes the title binary's severe Zen 3 overlapping-store-to-load-forwarding
+/// stall (`vmovups [rsp+0x40], ymm1; vmovups [rsp+0x30], ymm0; vmovaps xmm10,
+/// [rsp+0x30]` — 41.3% of all samples in live perf!), hoists skeleton pointers
+/// out of the bone loop, inlines `+0x4e33d00`/`+0x4da5a50`/`+0x4e33d10`, calls
+/// `compose_relative_bone_qts_cold` directly, isolates `has_attach` / `mode != 1`
+/// / collapsed-bone walks into `#[cold]` helpers, and prefetches next bones.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn anim_build_bone_skinning_matrices_ex_simd(
+    cfg: *const u8,
+    find_attach: unsafe extern "win64" fn(*const u8, i32, *mut i32) -> i32,
+    eval_mat4: unsafe extern "win64" fn(*const u8, i32, *mut u8),
+) {
+    use std::arch::x86_64::{
+        _MM_HINT_T0, _mm_add_ps, _mm_blend_ps, _mm_fmadd_ps, _mm_fmsub_ps, _mm_fnmadd_ps,
+        _mm_fnmsub_ps, _mm_loadu_ps, _mm_mul_ps, _mm_prefetch, _mm_set1_ps, _mm_setzero_ps,
+        _mm_shuffle_ps, _mm_storeu_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
+    };
+    unsafe {
+        let skel = *(cfg as *const *const u8);
+        let mut out_mats = *(cfg.add(0x08) as *const *mut u8);
+        let mode = *(cfg.add(0x10) as *const u32);
+        let bone_indices = *(cfg.add(0x18) as *const *const u16);
+        let bone_count_u16 = *(cfg.add(0x20) as *const u16) as usize;
+        let has_attach = *cfg.add(0x22) == 1;
+        let prepend_zero = *cfg.add(0x23) == 1;
+
+        // Inlined `+0x4e33d00(bone_indices, bone_count_u16, skel->remap_stride)`
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let count = if bone_indices.is_null() { remap_stride } else { bone_count_u16 };
+
+        if prepend_zero {
+            let zero = _mm_setzero_ps();
+            _mm_storeu_ps(out_mats as *mut f32, zero);
+            _mm_storeu_ps(out_mats.add(16) as *mut f32, zero);
+            _mm_storeu_ps(out_mats.add(32) as *mut f32, zero);
+            out_mats = out_mats.add(48);
+        }
+
+        if count == 0 {
+            return;
+        }
+        if mode != 1 {
+            anim_build_skinning_ex_fallback_cold(skel, out_mats, bone_indices, count, eval_mat4);
+            return;
+        }
+
+        let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
+        let buf_base = *(skel as *const *const u8);
+        let world_base = buf_base.offset(total_bones * 48 + 0x30);
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let parent_table = remap_base.add(remap_stride);
+        let bitmask = parent_table.add(remap_stride) as *const u32;
+        let split = *(skel.add(0x1d0) as *const i32);
+        let first_group = *(skel.add(0x18) as *const *const u8);
+        let inv_bind_lo = if !first_group.is_null() {
+            *(first_group.add(0x30) as *const *const u8)
+        } else {
+            std::ptr::null()
+        };
+        let inv_bind_hi = *(skel.add(0x1a0) as *const *const u8);
+        let one = _mm_set1_ps(1.0);
+
+        for i in 0..count {
+            if i + 4 < count {
+                let b4 = if bone_indices.is_null() {
+                    (i + 4) as i32
+                } else {
+                    *bone_indices.add(i + 4) as i32
+                };
+                _mm_prefetch(remap_base.offset(b4 as isize) as *const i8, _MM_HINT_T0);
+                let m4 = if b4 < split {
+                    inv_bind_lo.offset((b4 as isize) * 64)
+                } else {
+                    inv_bind_hi.offset(((b4 - split) as isize) * 64)
+                };
+                _mm_prefetch(m4 as *const i8, _MM_HINT_T0);
+            }
+            if i + 2 < count {
+                let b2 = if bone_indices.is_null() {
+                    (i + 2) as isize
+                } else {
+                    *bone_indices.add(i + 2) as isize
+                };
+                let s2 = *remap_base.offset(b2) as isize;
+                if s2 != -1 {
+                    _mm_prefetch(world_base.offset(s2 * 48) as *const i8, _MM_HINT_T0);
+                }
+            }
+
+            let bone = if bone_indices.is_null() {
+                i as i32
+            } else {
+                *bone_indices.add(i) as i32
+            };
+
+            let bm_word = *bitmask.add((bone as u32 >> 5) as usize);
+            let (q, t, s) = if (bm_word & (1u32 << (bone & 31))) != 0 {
+                #[repr(C, align(16))]
+                struct AlignedQts([u8; 48]);
+                let mut tmp = std::mem::MaybeUninit::<AlignedQts>::uninit();
+                anim_build_skinning_collapsed_bone_cold(
+                    skel,
+                    buf_base,
+                    world_base,
+                    total_bones,
+                    remap_base,
+                    parent_table,
+                    bitmask,
+                    split,
+                    bone,
+                    tmp.as_mut_ptr() as *mut u8,
+                );
+                let p = tmp.as_ptr() as *const f32;
+                (_mm_loadu_ps(p), _mm_loadu_ps(p.add(4)), _mm_setzero_ps())
+            } else {
+                let slot = *remap_base.offset(bone as isize) as isize;
+                if slot == -1 {
+                    #[repr(C, align(16))]
+                    struct AlignedQts([u8; 48]);
+                    let mut tmp = std::mem::MaybeUninit::<AlignedQts>::uninit();
+                    compose_relative_bone_qts_cold(
+                        skel,
+                        buf_base,
+                        total_bones,
+                        remap_base,
+                        parent_table,
+                        split,
+                        bone,
+                        tmp.as_mut_ptr() as *mut u8,
+                    );
+                    let p = tmp.as_ptr() as *const f32;
+                    (_mm_loadu_ps(p), _mm_loadu_ps(p.add(4)), _mm_loadu_ps(p.add(8)))
+                } else {
+                    // Direct 3×16B loads eliminate the title's 2×32B overlapping-store STLF stall.
+                    let qts = load_qts_simd(world_base.offset(slot * 48));
+                    (qts.q, qts.t, qts.s)
+                }
+            };
+
+            let out_slot = out_mats.add(i * 48);
+            if has_attach
+                && anim_build_skinning_ex_attach_cold(
+                    skel,
+                    buf_base,
+                    world_base,
+                    total_bones,
+                    remap_base,
+                    parent_table,
+                    split,
+                    bone,
+                    q,
+                    t,
+                    s,
+                    find_attach,
+                    out_slot,
+                )
+            {
+                continue;
+            }
+
+            let m = if bone < split {
+                inv_bind_lo.offset((bone as isize) * 64) as *const f32
+            } else {
+                inv_bind_hi.offset(((bone - split) as isize) * 64) as *const f32
+            };
+
+            let q2 = _mm_add_ps(q, q);
+            let q_w = _mm_shuffle_ps::<0xff>(q, q);
+            let q_yzx = _mm_shuffle_ps::<0xc9>(q, q);
+            let q_zxy = _mm_shuffle_ps::<0xd2>(q, q);
+            let q2_yzx = _mm_shuffle_ps::<0xc9>(q2, q2);
+            let q2_zxy = _mm_shuffle_ps::<0xd2>(q2, q2);
+
+            let v9 = _mm_fmadd_ps(q_zxy, q2, _mm_mul_ps(q2_yzx, q_w));
+            let v7 = _mm_fnmsub_ps(q2_zxy, q_zxy, _mm_fmsub_ps(q2_yzx, q_yzx, one));
+            let v5 = _mm_fnmadd_ps(q_w, q2_zxy, _mm_mul_ps(q_yzx, q2));
+
+            let r2 = _mm_blend_ps::<0x3>(v7, _mm_blend_ps::<0x2>(v9, v5));
+            let r0 = _mm_blend_ps::<0x3>(v5, _mm_blend_ps::<0x2>(v7, v9));
+            let r1 = _mm_blend_ps::<0x3>(v9, _mm_blend_ps::<0x2>(v5, v7));
+
+            let c0 = _mm_mul_ps(r0, _mm_shuffle_ps::<0x00>(s, s));
+            let c1 = _mm_mul_ps(r1, _mm_shuffle_ps::<0x55>(s, s));
+            let c2 = _mm_mul_ps(r2, _mm_shuffle_ps::<0xaa>(s, s));
+
+            let m0 = _mm_fmadd_ps(
+                c2,
+                _mm_set1_ps(*m.add(2)),
+                _mm_fmadd_ps(c1, _mm_set1_ps(*m.add(1)), _mm_mul_ps(c0, _mm_set1_ps(*m))),
+            );
+            let m1 = _mm_fmadd_ps(
+                c2,
+                _mm_set1_ps(*m.add(6)),
+                _mm_fmadd_ps(c1, _mm_set1_ps(*m.add(5)), _mm_mul_ps(c0, _mm_set1_ps(*m.add(4)))),
+            );
+            let m2 = _mm_fmadd_ps(
+                c2,
+                _mm_set1_ps(*m.add(10)),
+                _mm_fmadd_ps(c1, _mm_set1_ps(*m.add(9)), _mm_mul_ps(c0, _mm_set1_ps(*m.add(8)))),
+            );
+            let m3 = _mm_fmadd_ps(
+                c2,
+                _mm_set1_ps(*m.add(14)),
+                _mm_fmadd_ps(
+                    c1,
+                    _mm_set1_ps(*m.add(13)),
+                    _mm_fmadd_ps(c0, _mm_set1_ps(*m.add(12)), t),
+                ),
+            );
+
+            let t0 = _mm_unpacklo_ps(m0, m2);
+            let t2 = _mm_unpackhi_ps(m0, m2);
+            let t1 = _mm_unpacklo_ps(m1, m3);
+            let t3 = _mm_unpackhi_ps(m1, m3);
+            let row0 = _mm_unpacklo_ps(t0, t1);
+            let row1 = _mm_unpackhi_ps(t0, t1);
+            let row2 = _mm_unpacklo_ps(t2, t3);
+
+            _mm_storeu_ps(out_slot as *mut f32, row0);
+            _mm_storeu_ps(out_slot.add(16) as *mut f32, row1);
+            _mm_storeu_ps(out_slot.add(32) as *mut f32, row2);
+        }
+    }
+}
+
+/// Replacement for `ANIM_BuildBoneSkinningMatricesEx` (`+0x4e333f0`, 2309 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_build_bone_skinning_matrices_ex(cfg: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let find_attach: unsafe extern "win64" fn(*const u8, i32, *mut i32) -> i32 =
+            std::mem::transmute(base + ANIM_FIND_ATTACH_GROUP_FN_RVA);
+        let eval_mat4: unsafe extern "win64" fn(*const u8, i32, *mut u8) =
+            std::mem::transmute(base + ANIM_EVAL_BONE_MAT4_FALLBACK_FN_RVA);
+        anim_build_bone_skinning_matrices_ex_simd(cfg, find_attach, eval_mat4);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cfg;
+}
+
+/// AVX2 7-bit vertical bit-sliced counter increment over 544 bytes (`17 × 32 B`)
+/// maintaining `nonzero[+0x11f0] == b0 | b1 | b2 | b3 | b4 | b5 | b6`:
+/// - Skips all 15 loads/stores whenever the 256-bit conflict-row chunk `m == 0`.
+/// - When carry drops to 0 after plane `k < 6`, skips all upper planes `k+1..=6`
+///   and updates `nonzero |= m` (provably bit-exact because any bit with `m == 1`
+///   whose carry stopped at `<= k` flipped a 0->1 bit in `0..=k`, so its 7-bit
+///   counter is strictly nonzero).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn task_bitsliced7_add_row_avx2(sched: *mut u8, row: *const u8) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256,
+        _mm256_testz_si256, _mm256_xor_si256,
+    };
+    const STRIDE: usize = 0x220;
+    unsafe {
+        let mut off = 0usize;
+        while off < STRIDE {
+            let m = _mm256_loadu_si256(row.add(off) as *const __m256i);
+            if _mm256_testz_si256(m, m) != 0 {
+                off += 32;
+                continue;
+            }
+            let p0 = sched.add(0x310 + off) as *mut __m256i;
+            let b0 = _mm256_loadu_si256(p0);
+            let s0 = _mm256_xor_si256(b0, m);
+            let c0 = _mm256_and_si256(b0, m);
+            _mm256_storeu_si256(p0, s0);
+            if _mm256_testz_si256(c0, c0) != 0 {
+                let pnz = sched.add(0x11f0 + off) as *mut __m256i;
+                _mm256_storeu_si256(pnz, _mm256_or_si256(_mm256_loadu_si256(pnz), m));
+                off += 32;
+                continue;
+            }
+
+            let p1 = sched.add(0x530 + off) as *mut __m256i;
+            let b1 = _mm256_loadu_si256(p1);
+            let s1 = _mm256_xor_si256(b1, c0);
+            let c1 = _mm256_and_si256(b1, c0);
+            _mm256_storeu_si256(p1, s1);
+            if _mm256_testz_si256(c1, c1) != 0 {
+                let pnz = sched.add(0x11f0 + off) as *mut __m256i;
+                _mm256_storeu_si256(pnz, _mm256_or_si256(_mm256_loadu_si256(pnz), m));
+                off += 32;
+                continue;
+            }
+
+            let mut nz = _mm256_or_si256(s0, s1);
+
+            let p2 = sched.add(0x750 + off) as *mut __m256i;
+            let b2 = _mm256_loadu_si256(p2);
+            let s2 = _mm256_xor_si256(b2, c1);
+            let c2 = _mm256_and_si256(b2, c1);
+            _mm256_storeu_si256(p2, s2);
+            nz = _mm256_or_si256(nz, s2);
+
+            let p3 = sched.add(0x970 + off) as *mut __m256i;
+            let b3 = _mm256_loadu_si256(p3);
+            let s3 = _mm256_xor_si256(b3, c2);
+            let c3 = _mm256_and_si256(b3, c2);
+            _mm256_storeu_si256(p3, s3);
+            nz = _mm256_or_si256(nz, s3);
+
+            let p4 = sched.add(0xb90 + off) as *mut __m256i;
+            let b4 = _mm256_loadu_si256(p4);
+            let s4 = _mm256_xor_si256(b4, c3);
+            let c4 = _mm256_and_si256(b4, c3);
+            _mm256_storeu_si256(p4, s4);
+            nz = _mm256_or_si256(nz, s4);
+
+            let p5 = sched.add(0xdb0 + off) as *mut __m256i;
+            let b5 = _mm256_loadu_si256(p5);
+            let s5 = _mm256_xor_si256(b5, c4);
+            let c5 = _mm256_and_si256(b5, c4);
+            _mm256_storeu_si256(p5, s5);
+            nz = _mm256_or_si256(nz, s5);
+
+            let p6 = sched.add(0xfd0 + off) as *mut __m256i;
+            let s6 = _mm256_xor_si256(_mm256_loadu_si256(p6), c5);
+            _mm256_storeu_si256(p6, s6);
+            nz = _mm256_or_si256(nz, s6);
+
+            _mm256_storeu_si256(sched.add(0x11f0 + off) as *mut __m256i, nz);
+            off += 32;
+        }
+    }
+}
+
+/// Fused AVX2 544-byte (`17 × 32 B`) mask refresh replacing the title's
+/// `memcpy(0x1410, 0x11f0, 0x220)` + 34 unrolled XMM OR passes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn task_bitsliced_refresh_mask_avx2(sched: *mut u8) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256};
+    unsafe {
+        let mut off = 0usize;
+        while off < 0x220 {
+            let a = _mm256_loadu_si256(sched.add(0x11f0 + off) as *const __m256i);
+            let b = _mm256_loadu_si256(sched.add(0x1630 + off) as *const __m256i);
+            _mm256_storeu_si256(sched.add(0x1410 + off) as *mut __m256i, _mm256_or_si256(a, b));
+            off += 32;
+        }
+        *sched.add(0x1850) = 0;
+    }
+}
+
+/// Cold slow-path handler for `TASK_PropagateConflictGraph` when
+/// `(*(task + 0xd8) & 6) == 2` (`+0x4e545fe..+0x4e546c2`), keeping the
+/// 2,720-byte scratch buffer off the hot stack frame.
+#[cold]
+#[inline(never)]
+unsafe fn task_propagate_flag2_cold(
+    sched: *mut u8,
+    task: *mut u8,
+    fn_init: unsafe extern "win64" fn(*mut u8, *mut u8, u64),
+    fn_exec: unsafe extern "win64" fn(*mut u8, u64, u32, u32),
+    fn_done: unsafe extern "win64" fn(*mut u8),
+) {
+    // Original frame places `r14` at `rsp+0x28` (`8 mod 16`) so that
+    // `r14+0x468`, `r14+0x678`, `r14+0x888` are all 16-byte aligned.
+    #[repr(C, align(16))]
+    struct Flag2Buf([u8; 0xab0]);
+    let mut raw = std::mem::MaybeUninit::<Flag2Buf>::uninit();
+    unsafe {
+        let r14 = (raw.as_mut_ptr() as *mut u8).add(8);
+        *(r14 as *mut u64) = 0x78;
+        *(r14.add(0x08) as *mut *mut u8) = r14.add(0x10);
+        *(r14.add(0x3d0) as *mut u64) = 0x78;
+        *(r14.add(0x3d8) as *mut *mut u8) = r14.add(0x3e0);
+        *(r14.add(0x458) as *mut u64) = 0x40;
+        *(r14.add(0x460) as *mut *mut u8) = r14.add(0x468);
+        *(r14.add(0x668) as *mut u64) = 0x40;
+        *(r14.add(0x670) as *mut *mut u8) = r14.add(0x678);
+        *(r14.add(0x878) as *mut u64) = 0x40;
+        *(r14.add(0x880) as *mut *mut u8) = r14.add(0x888);
+        *(r14.add(0xa88) as *mut u64) = 0;
+        *(r14.add(0xa90) as *mut *mut u8) = sched;
+        *r14.add(0xa98) = 0;
+
+        fn_init(r14, task, 0);
+        fn_exec(r14, 0, 7, 4);
+        fn_done(r14);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn task_propagate_conflict_graph_avx2(
+    sched: *mut u8,
+    out_list: *mut u8,
+    out_first: *mut *mut u8,
+    min_prio: i32,
+    want_cat: i32,
+    notify_special: unsafe extern "win64" fn(*mut u8, *mut u8),
+    fn_init: unsafe extern "win64" fn(*mut u8, *mut u8, u64),
+    fn_exec: unsafe extern "win64" fn(*mut u8, u64, u32, u32),
+    fn_done: unsafe extern "win64" fn(*mut u8),
+) {
+    unsafe {
+        if !out_first.is_null() {
+            *out_first = std::ptr::null_mut();
+        }
+        loop {
+            let blocked = if *sched.add(0x1851) == 1 {
+                if *sched.add(0x1850) == 1 {
+                    task_bitsliced_refresh_mask_avx2(sched);
+                }
+                sched.add(0x1410) as *const u64
+            } else {
+                sched.add(0x11f0) as *const u64
+            };
+
+            let pending_count = *(sched.add(0x1a94) as *const u16);
+            if pending_count == 0 {
+                return;
+            }
+            let min_idx = *(sched.add(0x1a90) as *const u16) as usize;
+            let max_idx = *(sched.add(0x1a92) as *const u16) as usize;
+
+            let idx: usize = if pending_count < 2 && min_idx == max_idx {
+                let word = *blocked.add(min_idx >> 6);
+                let bit = 1u64 << (63 - (min_idx & 63));
+                if (word & bit) != 0 {
+                    return;
+                }
+                min_idx
+            } else {
+                let lo_w = min_idx >> 6;
+                let hi_w = max_idx >> 6;
+                if lo_w > hi_w {
+                    return;
+                }
+                let pending = sched.add(0x1870) as *const u64;
+                let mut found = usize::MAX;
+                let mut w = lo_w;
+                while w <= hi_w {
+                    let avail = (!*blocked.add(w)) & *pending.add(w);
+                    if avail != 0 {
+                        found = (w << 6) | (avail.leading_zeros() as usize);
+                        break;
+                    }
+                    w += 1;
+                }
+                if found == usize::MAX {
+                    return;
+                }
+                found
+            };
+
+            let task_ptrs = *(sched.add(0x1ab0) as *const *const *mut u8);
+            let task = *task_ptrs.add(idx);
+
+            let mut prio = *sched.add(0x1b38);
+            if (prio as i8) < 0 {
+                prio = *task.add(0xc8);
+            }
+            *task.add(0x74) = prio;
+
+            if !out_first.is_null()
+                && (*out_first).is_null()
+                && (prio as u32 as i32) >= min_prio
+                && (*task.add(0x73) as u32 as i32) == want_cat
+            {
+                *out_first = task;
+            } else {
+                let n = *(out_list.add(4) as *const u32);
+                *(out_list.add(4) as *mut u32) = n.wrapping_add(1);
+                *(out_list.add(8 + (n as usize) * 8) as *mut *mut u8) = task.add(0x68);
+            }
+
+            let matrix_base = *(sched.add(0x1aa0) as *const *const u8);
+            let row = matrix_base.add(idx * 0x220);
+            task_bitsliced7_add_row_avx2(sched, row);
+
+            *sched.add(0x1850) = 1;
+            let pend_ptr = (sched.add(0x1870) as *mut u64).add(idx >> 6);
+            let pend_word = *pend_ptr;
+            let pend_bit = 1u64 << (63 - (idx & 63));
+            if (pend_word & pend_bit) != 0 {
+                *pend_ptr = pend_word & !pend_bit;
+                let cnt_ptr = sched.add(0x1a94) as *mut u16;
+                *cnt_ptr = (*cnt_ptr).wrapping_sub(1);
+            }
+
+            if *task.add(0xf8) == 1 {
+                notify_special(sched, task);
+            }
+            if (*(task.add(0xd8) as *const u32) & 6) == 2 {
+                task_propagate_flag2_cold(sched, task, fn_init, fn_exec, fn_done);
+            }
+        }
+    }
+}
+
+/// Replacement for `TASK_PropagateConflictGraph` (`+0x4e53ef0`, 2007 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_task_propagate_conflict_graph(
+    sched: *mut u8,
+    out_list: *mut u8,
+    out_first: *mut *mut u8,
+    min_prio: i32,
+    want_cat: i32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let notify_special: unsafe extern "win64" fn(*mut u8, *mut u8) =
+            std::mem::transmute(base + TASK_NOTIFY_SPECIAL_FN_RVA);
+        let fn_init: unsafe extern "win64" fn(*mut u8, *mut u8, u64) =
+            std::mem::transmute(base + TASK_FLAG2_INIT_FN_RVA);
+        let fn_exec: unsafe extern "win64" fn(*mut u8, u64, u32, u32) =
+            std::mem::transmute(base + TASK_FLAG2_EXEC_FN_RVA);
+        let fn_done: unsafe extern "win64" fn(*mut u8) =
+            std::mem::transmute(base + TASK_FLAG2_DONE_FN_RVA);
+        task_propagate_conflict_graph_avx2(
+            sched,
+            out_list,
+            out_first,
+            min_prio,
+            want_cat,
+            notify_special,
+            fn_init,
+            fn_exec,
+            fn_done,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (sched, out_list, out_first, min_prio, want_cat);
+}
+
+/// AVX2 7-bit vertical bit-sliced counter decrement over 544 bytes (`17 × 32 B`)
+/// for `TASK_ReleaseConflictBitSliced7` (`+0x4e53ad0`, 330 B, PURE LEAF).
+///
+/// Widens the title's 34 × 16-byte XMM full-subtractor loop to 17 × 32-byte
+/// AVX2 `ymm` and skips all 15 loads/stores on any 256-bit zero mask chunk.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn task_release_conflict_bitsliced7_avx2(sched: *mut u8, task_idx: i16) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256,
+        _mm256_testz_si256, _mm256_xor_si256,
+    };
+    unsafe {
+        // Exact title index sign-extend `i16 -> i32 -> u32 -> usize` (`movsx rax, dx; mov eax, eax`).
+        let idx = (task_idx as i32 as u32) as usize;
+        let matrix_base = *(sched.add(0x1aa0) as *const *const u8);
+        let row = matrix_base.add(idx * 0x220);
+
+        let mut off = 0usize;
+        while off < 0x220 {
+            let m = _mm256_loadu_si256(row.add(off) as *const __m256i);
+            if _mm256_testz_si256(m, m) != 0 {
+                off += 32;
+                continue;
+            }
+            // Plane 0: s0 = b0 ^ m; c = b0 & m (adding 0b1111111 mod 128 == subtracting 1)
+            let p0 = sched.add(0x310 + off) as *mut __m256i;
+            let b0 = _mm256_loadu_si256(p0);
+            let s0 = _mm256_xor_si256(b0, m);
+            let mut c = _mm256_and_si256(b0, m);
+            _mm256_storeu_si256(p0, s0);
+            let mut nz = s0;
+
+            // Planes 1..5: full adder with `m` + carry `c`
+            for plane_off in [0x530usize, 0x750, 0x970, 0xb90, 0xdb0] {
+                let pk = sched.add(plane_off + off) as *mut __m256i;
+                let bk = _mm256_loadu_si256(pk);
+                let t = _mm256_xor_si256(bk, m);
+                let g = _mm256_and_si256(bk, m);
+                let sk = _mm256_xor_si256(t, c);
+                c = _mm256_or_si256(_mm256_and_si256(t, c), g);
+                _mm256_storeu_si256(pk, sk);
+                nz = _mm256_or_si256(nz, sk);
+            }
+
+            // Plane 6: s6 = (b6 ^ c) ^ m
+            let p6 = sched.add(0xfd0 + off) as *mut __m256i;
+            let b6 = _mm256_loadu_si256(p6);
+            let s6 = _mm256_xor_si256(_mm256_xor_si256(b6, c), m);
+            _mm256_storeu_si256(p6, s6);
+            nz = _mm256_or_si256(nz, s6);
+
+            _mm256_storeu_si256(sched.add(0x11f0 + off) as *mut __m256i, nz);
+            off += 32;
+        }
+        *sched.add(0x1850) = 1;
+    }
+}
+
+/// Replacement for `TASK_ReleaseConflictBitSliced7` (`+0x4e53ad0`, 330 B, PURE LEAF).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_task_release_conflict_bitsliced7(sched: *mut u8, task_idx: i16) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        task_release_conflict_bitsliced7_avx2(sched, task_idx);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (sched, task_idx);
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -5755,6 +6757,30 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: ANIM_RESET_COMMAND_BUFFER_RVA,
             prologue: ANIM_RESET_COMMAND_BUFFER_PROLOGUE,
             replacement: recomp_anim_reset_command_buffer as *const () as usize,
+        },
+        FunctionTarget {
+            name: "AUDIO_VectorBiquad256",
+            offset: AUDIO_VECTOR_BIQUAD_256_RVA,
+            prologue: AUDIO_VECTOR_BIQUAD_256_PROLOGUE,
+            replacement: recomp_audio_vector_biquad_256 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_BuildBoneSkinningMatricesEx",
+            offset: ANIM_BUILD_BONE_SKINNING_MATRICES_EX_RVA,
+            prologue: ANIM_BUILD_BONE_SKINNING_MATRICES_EX_PROLOGUE,
+            replacement: recomp_anim_build_bone_skinning_matrices_ex as *const () as usize,
+        },
+        FunctionTarget {
+            name: "TASK_PropagateConflictGraph",
+            offset: TASK_PROPAGATE_CONFLICT_GRAPH_RVA,
+            prologue: TASK_PROPAGATE_CONFLICT_GRAPH_PROLOGUE,
+            replacement: recomp_task_propagate_conflict_graph as *const () as usize,
+        },
+        FunctionTarget {
+            name: "TASK_ReleaseConflictBitSliced7",
+            offset: TASK_RELEASE_CONFLICT_BITSLICED7_RVA,
+            prologue: TASK_RELEASE_CONFLICT_BITSLICED7_PROLOGUE,
+            replacement: recomp_task_release_conflict_bitsliced7 as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
@@ -7230,6 +8256,343 @@ mod tests {
             assert_eq!(*(buf.0.as_ptr() as *const u64), 0);
             assert_eq!(*(buf.0.as_ptr().add(0x2a) as *const u16), 0x4000);
             assert!(buf.0[0x10..0x28].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn audio_vector_biquad_256_matches_scalar_reference_and_state() {
+        if !std::is_x86_feature_detected!("avx") || !std::is_x86_feature_detected!("fma") {
+            return;
+        }
+        // Test both gentle lowpass and high-Q resonant filter across 256 samples.
+        for &(b0, b1, b2, a1, a2) in &[
+            (0.067455f32, 0.134911, 0.067455, -1.14298, 0.41280),
+            (0.020083f32, 0.040167, 0.020083, -1.561018, 0.641352),
+        ] {
+            let mut input = [0.0f32; 256];
+            for (i, x) in input.iter_mut().enumerate() {
+                *x = ((i as f32 * 0.37).sin() * 0.7) + ((i as f32 * 1.13).cos() * 0.25);
+            }
+            let mut ref_buf = input;
+            let mut simd_buf = input;
+            let mut ref_st = [0.15f32, -0.08, 0.22, -0.11];
+            let mut simd_st = ref_st;
+
+            let (mut y1, mut y2, mut x1, mut x2) = (ref_st[0], ref_st[1], ref_st[2], ref_st[3]);
+            for s in &mut ref_buf {
+                let x = *s;
+                let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                *s = y;
+                x2 = x1;
+                x1 = x;
+                y2 = y1;
+                y1 = y;
+            }
+            ref_st = [y1, y2, x1, x2];
+
+            unsafe {
+                audio_vector_biquad_256_simd(
+                    simd_buf.as_mut_ptr(),
+                    b0,
+                    b1,
+                    b2,
+                    a1,
+                    a2,
+                    &mut simd_st,
+                );
+            }
+
+            let max_diff = ref_buf
+                .iter()
+                .zip(simd_buf.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-5, "biquad max_diff={max_diff}");
+            for k in 0..4 {
+                assert!(
+                    (ref_st[k] - simd_st[k]).abs() < 1e-5,
+                    "state[{k}] mismatch: ref={} simd={}",
+                    ref_st[k],
+                    simd_st[k]
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn task_bitsliced7_add_and_release_are_bit_exact_across_all_128_values() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // Build a synthetic scheduler (`0x1b40` bytes) + 4-row conflict matrix (`4 * 0x220`).
+        #[repr(C, align(32))]
+        struct AlignedSched([u8; 0x1c00]);
+        #[repr(C, align(32))]
+        struct AlignedMatrix([u8; 4 * 0x220]);
+
+        let mut sched = AlignedSched([0u8; 0x1c00]);
+        let mut matrix = AlignedMatrix([0u8; 4 * 0x220]);
+        let mut ref_counters = [0u8; 4352];
+
+        // Seed counters with every possible value 0..128 across bit positions (including
+        // sparse zero 32-byte regions and dense wrap-around 127 -> 0 boundaries).
+        let set_counter = |buf: &mut [u8], bit: usize, val: u8| {
+            let byte = bit >> 3;
+            let mask = 1u8 << (bit & 7);
+            for p in 0..7 {
+                let off = 0x310 + p * 0x220 + byte;
+                if ((val >> p) & 1) != 0 {
+                    buf[off] |= mask;
+                } else {
+                    buf[off] &= !mask;
+                }
+            }
+            let nz_off = 0x11f0 + byte;
+            if (val & 0x7f) != 0 {
+                buf[nz_off] |= mask;
+            } else {
+                buf[nz_off] &= !mask;
+            }
+        };
+        let get_counter = |buf: &[u8], bit: usize| -> (u8, bool) {
+            let byte = bit >> 3;
+            let mask = 1u8 << (bit & 7);
+            let mut val = 0u8;
+            for p in 0..7 {
+                if (buf[0x310 + p * 0x220 + byte] & mask) != 0 {
+                    val |= 1u8 << p;
+                }
+            }
+            let nz = (buf[0x11f0 + byte] & mask) != 0;
+            (val, nz)
+        };
+
+        for bit in 0..512 {
+            let v = (bit % 128) as u8;
+            ref_counters[bit] = v;
+            set_counter(&mut sched.0, bit, v);
+        }
+        // Row 0: sparse (only bytes 0..32 and 320..352 non-zero -> tests zero-skip + carry stop + wrap)
+        for b in 0..32 {
+            matrix.0[b] = 0xa5;
+        }
+        matrix.0[15] = 0xff; // includes bit 127 (counter == 127 -> wraps to 0!)
+        for b in 320..352 {
+            matrix.0[b] = 0x3c;
+        }
+        // Row 1: dense all-ones across first 64 bytes
+        for b in 0..64 {
+            matrix.0[0x220 + b] = 0xff;
+        }
+
+        unsafe {
+            *(sched.0.as_mut_ptr().add(0x1aa0) as *mut *const u8) = matrix.0.as_ptr();
+
+            // Apply row 0 add twice, then row 1 add once, then row 0 release once, then row 1 release once.
+            for &(row_idx, is_add) in &[(0usize, true), (0, true), (1, true), (0, false), (1, false)] {
+                if is_add {
+                    task_bitsliced7_add_row_avx2(
+                        sched.0.as_mut_ptr(),
+                        matrix.0.as_ptr().add(row_idx * 0x220),
+                    );
+                } else {
+                    task_release_conflict_bitsliced7_avx2(sched.0.as_mut_ptr(), row_idx as i16);
+                }
+                for bit in 0..4352 {
+                    let m = (matrix.0[row_idx * 0x220 + (bit >> 3)] >> (bit & 7)) & 1;
+                    if m != 0 {
+                        ref_counters[bit] = if is_add {
+                            ref_counters[bit].wrapping_add(1) & 0x7f
+                        } else {
+                            ref_counters[bit].wrapping_sub(1) & 0x7f
+                        };
+                    }
+                    let (got, nz) = get_counter(&sched.0, bit);
+                    assert_eq!(got, ref_counters[bit], "bit {bit} counter mismatch");
+                    assert_eq!(nz, ref_counters[bit] != 0, "bit {bit} nz mismatch");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn task_propagate_conflict_graph_dispatches_in_msb_order_and_refreshes_mask() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        #[repr(C, align(32))]
+        struct AlignedSched([u8; 0x1c00]);
+        #[repr(C, align(32))]
+        struct AlignedMatrix([u8; 4 * 0x220]);
+
+        let mut sched = AlignedSched([0u8; 0x1c00]);
+        let mut matrix = AlignedMatrix([0u8; 4 * 0x220]);
+        let mut task0 = [0u8; 0x100];
+        let mut task1 = [0u8; 0x100];
+        task0[0x73] = 3; // want_cat match
+        task0[0xc8] = 5; // prio >= min_prio
+        task1[0x73] = 2; // goes to out_list
+        task1[0xc8] = 4;
+
+        let task_ptrs = [task0.as_mut_ptr(), task1.as_mut_ptr()];
+        let mut out_list = [0u8; 64];
+        let mut out_first: *mut u8 = std::ptr::null_mut();
+
+        // Task 0 conflicts with Task 1 (bit 1 -> MSB bit 62 of u64 word 0!).
+        // Set bit 62 in matrix row 0: byte 7 bit 6 in little-endian u64!
+        let bit_for = |idx: usize| -> u64 { 1u64 << (63 - (idx & 63)) };
+        unsafe {
+            *(matrix.0.as_mut_ptr() as *mut u64) = bit_for(1);
+            // Enable mask refresh mode (`+0x1851 = 1`, `+0x1850 = 1`) and pending bits 0 & 1.
+            sched.0[0x1851] = 1;
+            sched.0[0x1850] = 1;
+            sched.0[0x1b38] = 0xff; // negative -> read per-task prio from task[0xc8]
+            *(sched.0.as_mut_ptr().add(0x1870) as *mut u64) = bit_for(0) | bit_for(1);
+            *(sched.0.as_mut_ptr().add(0x1a90) as *mut u16) = 0;
+            *(sched.0.as_mut_ptr().add(0x1a92) as *mut u16) = 1;
+            *(sched.0.as_mut_ptr().add(0x1a94) as *mut u16) = 2;
+            *(sched.0.as_mut_ptr().add(0x1aa0) as *mut *const u8) = matrix.0.as_ptr();
+            *(sched.0.as_mut_ptr().add(0x1ab0) as *mut *const *mut u8) = task_ptrs.as_ptr();
+
+            extern "win64" fn noop_notify(_: *mut u8, _: *mut u8) {}
+            extern "win64" fn noop_init(_: *mut u8, _: *mut u8, _: u64) {}
+            extern "win64" fn noop_exec(_: *mut u8, _: u64, _: u32, _: u32) {}
+            extern "win64" fn noop_done(_: *mut u8) {}
+
+            // First propagate: dispatches task0 into out_first, adds row 0 -> blocks task1!
+            task_propagate_conflict_graph_avx2(
+                sched.0.as_mut_ptr(),
+                out_list.as_mut_ptr(),
+                &mut out_first,
+                3,
+                3,
+                noop_notify,
+                noop_init,
+                noop_exec,
+                noop_done,
+            );
+            assert_eq!(out_first, task0.as_mut_ptr());
+            assert_eq!(task0[0x74], 5);
+            assert_eq!(*(out_list.as_ptr().add(4) as *const u32), 0);
+            assert_eq!(*(sched.0.as_ptr().add(0x1a94) as *const u16), 1);
+
+            // Release task0 conflict -> task1 becomes unblocked, next propagate queues &task1[0x68].
+            task_release_conflict_bitsliced7_avx2(sched.0.as_mut_ptr(), 0);
+            out_first = std::ptr::null_mut();
+            task_propagate_conflict_graph_avx2(
+                sched.0.as_mut_ptr(),
+                out_list.as_mut_ptr(),
+                &mut out_first,
+                3,
+                3,
+                noop_notify,
+                noop_init,
+                noop_exec,
+                noop_done,
+            );
+            assert!(out_first.is_null());
+            assert_eq!(*(out_list.as_ptr().add(4) as *const u32), 1);
+            assert_eq!(
+                *(out_list.as_ptr().add(8) as *const *mut u8),
+                task1.as_mut_ptr().add(0x68)
+            );
+            assert_eq!(*(sched.0.as_ptr().add(0x1a94) as *const u16), 0);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn anim_build_bone_skinning_matrices_ex_matches_base_and_prepend_zero() {
+        if !std::is_x86_feature_detected!("avx") || !std::is_x86_feature_detected!("fma") {
+            return;
+        }
+        #[repr(C, align(16))]
+        struct Aligned<const N: usize>([u8; N]);
+
+        // 2 bones, split = 2, remap = [0, 1], bitmask = 0
+        let mut skel = Aligned([0u8; 0x200]);
+        let mut buf = Aligned([0u8; 4096]);
+        let mut first_group = Aligned([0u8; 0x40]);
+        let mut inv_binds = Aligned([0u8; 2 * 64]);
+        let mut out_base = Aligned([0u8; 2 * 48]);
+        let mut out_ex = Aligned([0xffu8; 3 * 48]);
+        let mut cfg = Aligned([0u8; 0x30]);
+
+        unsafe {
+            let total_bones = 2isize;
+            *(skel.0.as_mut_ptr() as *mut *mut u8) = buf.0.as_mut_ptr();
+            *(skel.0.as_mut_ptr().add(0x18) as *mut *mut u8) = first_group.0.as_mut_ptr();
+            *(skel.0.as_mut_ptr().add(0x1d0) as *mut i32) = 2; // split
+            *(skel.0.as_mut_ptr().add(0x1d4) as *mut u32) = 2; // remap_stride
+            *(skel.0.as_mut_ptr().add(0x1d8) as *mut i32) = total_bones as i32;
+            *(first_group.0.as_mut_ptr().add(0x30) as *mut *mut u8) = inv_binds.0.as_mut_ptr();
+
+            // Write 2 world QTS transforms at buf + total_bones*48 + 0x30
+            let w0 = buf.0.as_mut_ptr().offset(total_bones * 48 + 0x30) as *mut f32;
+            // Bone 0: 90 deg around Z, trans (1, 2, 3), scale (2, 2, 2)
+            let s45 = std::f32::consts::FRAC_1_SQRT_2;
+            for (k, v) in [0.0f32, 0.0, s45, s45, 1.0, 2.0, 3.0, 0.0, 2.0, 2.0, 2.0, 0.0]
+                .iter()
+                .enumerate()
+            {
+                *w0.add(k) = *v;
+            }
+            // Bone 1: identity quat, trans (-4, 5, -6), scale (1, 0.5, 3)
+            let w1 = w0.add(12);
+            for (k, v) in [0.0f32, 0.0, 0.0, 1.0, -4.0, 5.0, -6.0, 0.0, 1.0, 0.5, 3.0, 0.0]
+                .iter()
+                .enumerate()
+            {
+                *w1.add(k) = *v;
+            }
+
+            // Remap = [0, 1]
+            let remap = buf.0.as_mut_ptr().offset(total_bones * 96 + 0x30) as *mut i16;
+            *remap.add(0) = 0;
+            *remap.add(1) = 1;
+
+            // Identity inv-bind matrices with small translations
+            for b in 0..2 {
+                let m = inv_binds.0.as_mut_ptr().add(b * 64) as *mut f32;
+                *m.add(0) = 1.0;
+                *m.add(5) = 1.0;
+                *m.add(10) = 1.0;
+                *m.add(12) = (b as f32) + 0.5;
+                *m.add(13) = -0.25;
+                *m.add(14) = 0.75;
+                *m.add(15) = 1.0;
+            }
+
+            let indices = [0u16, 1u16];
+            anim_build_bone_skinning_matrices_simd(
+                skel.0.as_ptr(),
+                out_base.0.as_mut_ptr(),
+                2,
+                indices.as_ptr(),
+            );
+
+            // Configure Ex with bone_indices = NULL (iterate 0..remap_stride) + prepend_zero = 1
+            *(cfg.0.as_mut_ptr() as *mut *const u8) = skel.0.as_ptr();
+            *(cfg.0.as_mut_ptr().add(0x08) as *mut *mut u8) = out_ex.0.as_mut_ptr();
+            *(cfg.0.as_mut_ptr().add(0x10) as *mut u32) = 1;
+            *(cfg.0.as_mut_ptr().add(0x18) as *mut *const u16) = std::ptr::null();
+            *(cfg.0.as_mut_ptr().add(0x20) as *mut u16) = 0;
+            cfg.0[0x22] = 0;
+            cfg.0[0x23] = 1;
+
+            extern "win64" fn noop_attach(_: *const u8, _: i32, _: *mut i32) -> i32 {
+                0
+            }
+            extern "win64" fn noop_fallback(_: *const u8, _: i32, _: *mut u8) {}
+
+            anim_build_bone_skinning_matrices_ex_simd(cfg.0.as_ptr(), noop_attach, noop_fallback);
+
+            // First 48 bytes must be all zero; next 96 bytes must match `out_base` bit-for-bit!
+            assert!(out_ex.0[..48].iter().all(|&b| b == 0));
+            assert_eq!(&out_ex.0[48..144], &out_base.0[..96]);
         }
     }
 }
