@@ -2527,19 +2527,36 @@ fn check_barrier_support(query: windows::core::Result<bool>) -> Result<(), Devic
     })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 32;
-/// Places of a list's `used_lately` texture-use fast cache.
-const USED_LATELY: usize = 8;
+/// Places of a list's `held_lately` (256 × 8 B = 2 KiB, avoiding direct-mapped
+/// thrashing across 100–300 unique shadow copies per command list).
+const HELD_LATELY: usize = 256;
+/// Places of a list's `used_lately` texture-use fast cache (64 slots packed
+/// into single cache-line entries, avoiding 8-slot collisions across MRT/SRV sets).
+const USED_LATELY: usize = 64;
+
+#[repr(C)]
+struct UsedLately {
+    copy: std::sync::atomic::AtomicUsize,
+    wanted: std::sync::atomic::AtomicU32,
+}
+
+impl UsedLately {
+    const fn new() -> Self {
+        Self {
+            copy: std::sync::atomic::AtomicUsize::new(0),
+            wanted: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
 
 #[inline(always)]
 fn held_lately_slot(copy: usize) -> usize {
-    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
 }
 
 #[inline(always)]
 fn used_lately_slot(copy: usize) -> usize {
-    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
 }
 
 /// Dirty-field bitmask on [`HostList`] so [`HostList::clear`], submission
@@ -2590,9 +2607,8 @@ pub(crate) struct HostList {
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
     /// Direct-mapped recent `(copy_ptr, wanted)` cache for [`HostList::uses`]
     /// so repeat draws hitting the same MRTs/depth/SRV textures skip locking
-    /// `self.named` and hashing into `FastMap`.
-    used_lately_copy: [std::sync::atomic::AtomicUsize; USED_LATELY],
-    used_lately_wanted: [std::sync::atomic::AtomicU32; USED_LATELY],
+    /// `self.named` and hashing into `FastMap`, with both fields in one line.
+    used_lately: [UsedLately; USED_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7883,9 +7899,8 @@ impl Host {
                 list7,
                 compute: is_compute,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
-                used_lately_copy: Default::default(),
-                used_lately_wanted: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
+                used_lately: [const { UsedLately::new() }; USED_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -12699,8 +12714,8 @@ impl HostList {
         self.zones.reset();
         if dirty & DIRTY_NAMED != 0 {
             self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            for u in &self.used_lately_copy {
-                u.store(0, Ordering::Relaxed);
+            for u in &self.used_lately {
+                u.copy.store(0, Ordering::Relaxed);
             }
         }
         if dirty & DIRTY_ENTRIES != 0 {
@@ -12837,10 +12852,10 @@ impl HostList {
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
         let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
-        let slot = used_lately_slot(copy_ptr);
+        let used_entry = &self.used_lately[used_lately_slot(copy_ptr)];
         if cacheable
-            && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
-            && self.used_lately_wanted[slot].load(Ordering::Relaxed) == wanted
+            && used_entry.copy.load(Ordering::Relaxed) == copy_ptr
+            && used_entry.wanted.load(Ordering::Relaxed) == wanted
         {
             return false;
         }
@@ -12869,10 +12884,10 @@ impl HostList {
             n.seen |= wanted;
             n.write |= write;
             if cacheable {
-                self.used_lately_wanted[slot].store(wanted, Ordering::Relaxed);
-                self.used_lately_copy[slot].store(copy_ptr, Ordering::Relaxed);
+                used_entry.wanted.store(wanted, Ordering::Relaxed);
+                used_entry.copy.store(copy_ptr, Ordering::Relaxed);
             } else {
-                self.used_lately_copy[slot].store(0, Ordering::Relaxed);
+                used_entry.copy.store(0, Ordering::Relaxed);
             }
             (before, new)
         };
