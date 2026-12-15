@@ -1052,15 +1052,39 @@ struct Page {
 }
 
 /// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Page>; PAGES]);
+struct Table {
+    /// L1-compact lock-free fast-path pointers to each page's fixed `PAGE`-len
+    /// `slots` array (8 KiB total vs 48 KiB for `[OnceLock<Page>; PAGES]`),
+    /// published with `Release` once the page initializes and valid for `'static`.
+    fast_slots: [AtomicPtr<KeyView>; PAGES],
+    pages: [OnceLock<Page>; PAGES],
+}
 
 impl Table {
+    const fn new() -> Self {
+        Self {
+            fast_slots: [const { AtomicPtr::new(std::ptr::null_mut()) }; PAGES],
+            pages: [const { OnceLock::new() }; PAGES],
+        }
+    }
+
     /// Entry `i`, its hot slot and its page, made now if it is not yet; none past the table.
     fn entry_with_slot(&self, i: u32) -> Option<(&Page, &KeyView, &Entry)> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| Page {
-            live: AtomicU32::new(0),
-            slots: (0..PAGE).map(|_| KeyView::default()).collect(),
-            entries: (0..PAGE).map(|_| Entry::default()).collect(),
+        let page_idx = i as usize / PAGE;
+        let page = self.pages.get(page_idx)?.get_or_init(|| {
+            let entries: Box<[Entry]> = (0..PAGE).map(|_| Entry::default()).collect();
+            let slots: Box<[KeyView]> = (0..PAGE).map(|_| KeyView::default()).collect();
+            let slots_ptr = slots.as_ptr().cast_mut();
+            let page = Page {
+                live: AtomicU32::new(0),
+                slots,
+                entries,
+            };
+            // SAFETY: `slots` is a heap-allocated `Box<[KeyView]>` of length `PAGE`
+            // owned by this `'static` `OnceLock<Page>`; moving `Box` into `Page`
+            // keeps the heap address stable for the process lifetime.
+            self.fast_slots[page_idx].store(slots_ptr, Release);
+            page
         });
         let idx = i as usize % PAGE;
         Some((page, page.slots.get(idx)?, page.entries.get(idx)?))
@@ -1071,32 +1095,40 @@ impl Table {
         Some(self.entry_with_slot(i)?.2)
     }
 
-    /// Hot `(key, view)` slot for entry `i`, if its page is made (never touches `Entry`).
+    /// Hot `(key, view)` slot for entry `i`, if its page is made (never touches `Entry`
+    /// or `OnceLock<Page>`).
     #[inline(always)]
     fn slot_made(&self, i: u32) -> Option<&KeyView> {
-        let page = self.0.get(i as usize / PAGE)?.get()?;
-        page.slots.get(i as usize % PAGE)
+        let page_idx = i as usize / PAGE;
+        let ptr = self.fast_slots.get(page_idx)?.load(Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` points to a `'static` `Box<[KeyView]>` of length `PAGE`
+        // published with `Release` after initialization; `i as usize % PAGE < PAGE`.
+        Some(unsafe { &*ptr.add(i as usize % PAGE) })
     }
 
     /// Entry `i`, its hot slot and its page, if its page is made.
     #[inline]
     fn made_with_slot(&self, i: u32) -> Option<(&Page, &KeyView, &Entry)> {
-        let page = self.0.get(i as usize / PAGE)?.get()?;
+        let page = self.pages.get(i as usize / PAGE)?.get()?;
         let idx = i as usize % PAGE;
         Some((page, page.slots.get(idx)?, page.entries.get(idx)?))
     }
 }
 
-static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static TABLE: Table = Table::new();
 /// The entries of the views of placed memory whose end is told (shader
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
-static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static PLACED_TABLE: Table = Table::new();
 /// The flag of [`Page::keys`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
 
 /// Whether the entry key `key` answers for records of `generation`.
+#[inline(always)]
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
 }
@@ -1744,7 +1776,16 @@ fn kept_answering(slot: &KeyView, generation: u32, words: Option<u64>) -> Option
         return None;
     }
     let kept = slot.view.load(Acquire).cast_const();
-    (!kept.is_null() && kept_answers(live_ref(kept), key, generation, words)).then_some(kept)
+    if kept.is_null() {
+        return None;
+    }
+    let k = live_ref(kept);
+    let ok = k.index == key as u32
+        && match words {
+            Some(words) => k.key == words,
+            None => (k.key >> 32) as u32 == generation,
+        };
+    ok.then_some(kept)
 }
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
@@ -2553,7 +2594,7 @@ pub(crate) fn sweep() {
     let mut sweep_live = Live::default();
     sweep_live.begin();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
+        for (p, page) in table.pages.iter().enumerate() {
             let Some(page) = page.get() else { continue };
             if page.live.load(Acquire) == 0 {
                 continue;
@@ -2850,11 +2891,11 @@ pub(crate) fn line(frames: f64) {
     let changes = SEQ.load(Relaxed);
     let changes = changes - SEEN.swap(changes, Relaxed) + c[N::MipChanges as usize];
     let mut kept = 0;
-    for page in TABLE.0.iter().filter_map(OnceLock::get) {
+    for page in TABLE.pages.iter().filter_map(OnceLock::get) {
         kept += page.slots.iter().filter(|s| s.key.load(Relaxed) != 0).count();
     }
     let mut kept_named = 0;
-    for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
+    for page in PLACED_TABLE.pages.iter().filter_map(OnceLock::get) {
         kept_named += page.slots.iter().filter(|s| s.key.load(Relaxed) != 0).count();
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
