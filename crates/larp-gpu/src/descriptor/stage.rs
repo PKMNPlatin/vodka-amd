@@ -1407,9 +1407,10 @@ pub(crate) struct Quick {
 /// answers for it or it carries the slot of a view of per-frame memory
 /// whose set still has it: one load each. (A bind whose list named the
 /// slot already names it so; the first use in a list asks [`take`].)
-#[inline]
+#[inline(always)]
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
-    match r.generation >> KIND_SHIFT {
+    let kind = r.generation >> KIND_SHIFT;
+    match kind {
         0 => {
             let key = TABLE.slot_made(r.i)?.key.load(Acquire);
             let flags = (key >> 32) as u32;
@@ -1430,7 +1431,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
                     carried: false,
                 });
             }
-            if r.generation >> KIND_SHIFT == PLACED
+            if kind == PLACED
                 && let Some(c) = carried(r)
             {
                 return Some(Quick { index: c.index, texture: false, carried: true });
