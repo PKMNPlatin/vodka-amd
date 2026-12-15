@@ -93,6 +93,104 @@ struct Allocator {
     kind: u32,
 }
 
+/// Non-poisoning 4-byte mutex backed by `WaitOnAddress`/`WakeByAddressAll`.
+/// Eliminates `std::sync::MutexGuard::drop`'s per-release TLS `panicking()`
+/// check (`panic_count::count_is_zero`) on hot command-list state locks.
+pub(super) struct FastMutex<T> {
+    state: std::sync::atomic::AtomicU32,
+    data: std::cell::UnsafeCell<T>,
+}
+
+// SAFETY: mutual exclusion guarantees only one thread accesses `T` at a time.
+unsafe impl<T: Send> Send for FastMutex<T> {}
+unsafe impl<T: Send> Sync for FastMutex<T> {}
+
+pub(super) struct FastMutexGuard<'a, T> {
+    lock: &'a FastMutex<T>,
+}
+
+impl<T> FastMutex<T> {
+    pub(super) const fn new(value: T) -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU32::new(0),
+            data: std::cell::UnsafeCell::new(value),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn lock(&self) -> FastMutexGuard<'_, T> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.state.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
+            self.lock_contended();
+        }
+        FastMutexGuard { lock: self }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_contended(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let mut spins = 0u32;
+        loop {
+            let s = self.state.load(Relaxed);
+            if s == 0 {
+                if self.state.compare_exchange_weak(0, 1, Acquire, Relaxed).is_ok() {
+                    return;
+                }
+                continue;
+            }
+            if spins < 16 {
+                spins += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            if s == 1 && self.state.compare_exchange(1, 2, Relaxed, Relaxed).is_err() {
+                continue;
+            }
+            let expected: u32 = 2;
+            // SAFETY: both pointers refer to aligned live `u32` values.
+            unsafe {
+                crate::fence::wait_on_address(
+                    self.state.as_ptr().cast(),
+                    std::ptr::from_ref(&expected).cast(),
+                    4,
+                    1,
+                );
+            }
+            if self.state.swap(2, Acquire) == 0 {
+                return;
+            }
+        }
+    }
+}
+
+impl<T> std::ops::Deref for FastMutexGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: guard holds exclusive access.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for FastMutexGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: guard holds exclusive access.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for FastMutexGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Release;
+        if self.lock.state.swap(0, Release) == 2 {
+            crate::fence::wake_address(self.lock.state.as_ptr().cast());
+        }
+    }
+}
+
 /// The layout the title's inlined code reads.
 #[repr(C)]
 struct List {
@@ -116,7 +214,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: FastMutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -167,7 +265,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    f(list, &mut state.lock());
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -183,7 +281,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.lock().tables_done();
         }
     }
 }
@@ -259,7 +357,7 @@ pub(crate) fn with_recording<R>(
     let host = list.host.as_ref()?;
     host.note_gpu_work();
     host.bump_indirect_epoch();
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = list.state.lock();
     Some(f(host, &mut state))
 }
 
@@ -453,10 +551,7 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    list.state.lock().flush_kept(current);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -482,10 +577,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         if !open.is_empty() {
             host.note_gpu_work();
         }
@@ -549,10 +641,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    list.state.lock().flush_kept(current);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -592,10 +681,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         if !open.is_empty() {
             host.note_gpu_work();
         }
@@ -678,7 +764,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -776,7 +862,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock(), spare);
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -918,7 +1004,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         state: {
             let mut state = crate::draw::State::default();
             state.reset(pipeline);
-            std::sync::Mutex::new(state)
+            FastMutex::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -956,7 +1042,7 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+        state.lock().flush_kept(host);
         host.close_title();
     }
     S_OK

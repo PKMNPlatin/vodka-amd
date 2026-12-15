@@ -2003,12 +2003,12 @@ fn translate_with_mode(
     // lookups per frame; the guard is released only around cold structural ops
     // (`RESET`, `CLOSE`, `EXECUTE_INDIRECT`, copies, clears, waits).
     let back_ptr = list.cast_mut().cast::<List>();
-    let mut state_guard: Option<std::sync::MutexGuard<'_, crate::draw::State>> = None;
+    let mut state_guard: Option<super::FastMutexGuard<'_, crate::draw::State>> = None;
 
     macro_rules! state_mut {
         () => {{
             // SAFETY: `back_ptr` points to a live `List`; disjoint from `host`.
-            state_guard.get_or_insert_with(|| unsafe { (*back_ptr).state.lock().unwrap_or_else(|e| e.into_inner()) })
+            state_guard.get_or_insert_with(|| unsafe { (*back_ptr).state.lock() })
         }};
     }
 
