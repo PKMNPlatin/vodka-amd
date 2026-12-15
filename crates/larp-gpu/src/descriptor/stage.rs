@@ -918,24 +918,30 @@ fn long_history_bounds_single_view_checks_without_missing_overlaps() {
 pub(crate) struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.write_u64(u64::from(b));
         }
     }
+    #[inline(always)]
     fn write_u64(&mut self, x: u64) {
         let h = (self.0 ^ x ^ (x >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.0 = h ^ (h >> 29);
     }
+    #[inline(always)]
     fn write_usize(&mut self, x: usize) {
         self.write_u64(x as u64);
     }
+    #[inline(always)]
     fn write_u32(&mut self, x: u32) {
         self.write_u64(u64::from(x));
     }
+    #[inline(always)]
     fn write_u8(&mut self, x: u8) {
         self.write_u64(u64::from(x));
     }
@@ -1474,14 +1480,14 @@ const ENTRY: u32 = 0xFFFF_FE00;
 
 /// The words a record carries for entry `i` of [`PLACED_TABLE`] at
 /// `generation`, in the form of [`carried_words`].
-#[inline]
+#[inline(always)]
 fn entry_words(r: &Record, i: u32, generation: u32) -> [u32; 5] {
     carried_words(r, &Carried { index: 0, slot: i, serial: u64::from(generation), position: ENTRY })
 }
 
 /// The entry of [`PLACED_TABLE`] record `r` carries and its generation, if
 /// it carries one.
-#[inline]
+#[inline(always)]
 fn carried_entry(r: &Record) -> Option<(u32, u32)> {
     let [i, generation, hi, position, check] = r.carried;
     if check == 0 || position != ENTRY || hi != 0 {
@@ -1496,6 +1502,7 @@ const BYTES: u32 = 0xFFFF_FD00;
 
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
+#[inline(always)]
 fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
     carried_words(r, &Carried { index: 0, slot: len, serial: at, position: BYTES })
 }
@@ -1503,6 +1510,7 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).
+#[inline(always)]
 pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     let [len, lo, hi, position, check] = r.carried;
     if check == 0 || position != BYTES {
@@ -1513,7 +1521,7 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
 }
 
 /// The slot record `r` carries, if it carries one whose set has it still.
-#[inline]
+#[inline(always)]
 fn carried(r: &Record) -> Option<Carried> {
     let [slot, lo, hi, position, check] = r.carried;
     if check == 0 || (lo | hi) == 0 || position == ENTRY || position == BYTES {
