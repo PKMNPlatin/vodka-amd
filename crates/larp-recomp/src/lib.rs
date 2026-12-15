@@ -1129,6 +1129,8 @@ mod tests {
             ("OCCL_BinRasterTriangle", spatial::OCCL_BIN_RASTER_TRIANGLE_RVA, spatial::OCCL_BIN_RASTER_TRIANGLE_PROLOGUE),
             ("JOB_WorkStealEntityVFuncLoop", spatial::JOB_WORK_STEAL_ENTITY_VFUNC_RVA, spatial::JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE),
             ("ANIM_DecompressQuantizedChannels", spatial::ANIM_DECOMPRESS_QUANTIZED_CHANNELS_RVA, spatial::ANIM_DECOMPRESS_QUANTIZED_CHANNELS_PROLOGUE),
+            ("ANIM_PushCommandSlot", spatial::ANIM_PUSH_COMMAND_SLOT_RVA, spatial::ANIM_PUSH_COMMAND_SLOT_PROLOGUE),
+            ("ANIM_BuildBoneSkinningMatrices", spatial::ANIM_BUILD_BONE_SKINNING_MATRICES_RVA, spatial::ANIM_BUILD_BONE_SKINNING_MATRICES_PROLOGUE),
             ("RAGE_SetTlsBitsetPlaneFlags", core_rt::SET_TLS_BITSET_PLANE_FLAGS_RVA, core_rt::SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE),
             ("RAGE_PushAndCopyFivePlaneBitset", core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA, core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE),
             ("RAGE_ClearFivePlaneBitsetArray", core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA, core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_PROLOGUE),

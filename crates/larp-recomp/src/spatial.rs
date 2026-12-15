@@ -67,6 +67,12 @@ pub const OCCL_BIN_RASTER_TRIANGLE_RVA: usize = 0x4de_98b0;
 pub const JOB_WORK_STEAL_ENTITY_VFUNC_RVA: usize = 0x4ee_a9a0;
 /// Image RVA of `ANIM_DecompressQuantizedChannels` (`0x144f3c8c0 - 0x140000000`).
 pub const ANIM_DECOMPRESS_QUANTIZED_CHANNELS_RVA: usize = 0x4f3_c8c0;
+/// Image RVA of `ANIM_PushCommandSlot` (`0x144da2d90 - 0x140000000`).
+pub const ANIM_PUSH_COMMAND_SLOT_RVA: usize = 0x4da_2d90;
+/// Image RVA of `ANIM_BuildBoneSkinningMatrices` (`0x14534dba0 - 0x140000000`).
+pub const ANIM_BUILD_BONE_SKINNING_MATRICES_RVA: usize = 0x534_dba0;
+
+const ANIM_RESERVE_COMMAND_SLOT_FN_RVA: usize = 0x4da_2e30;
 
 const GFX_RING_ALLOC_FN_RVA: usize = 0x4d9_f3e0;
 const GFX_BIND_RING_SRV_FN_RVA: usize = 0x000_4430;
@@ -221,6 +227,16 @@ pub(crate) const JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE: &[u8] = &[
 pub(crate) const ANIM_DECOMPRESS_QUANTIZED_CHANNELS_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x83,
+];
+
+pub(crate) const ANIM_PUSH_COMMAND_SLOT_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x41, 0x80, 0xc1,
+    0x10, 0x89, 0xd7, 0x44,
+];
+
+pub(crate) const ANIM_BUILD_BONE_SKINNING_MATRICES_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0xd8,
 ];
 
 const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
@@ -4093,6 +4109,363 @@ extern "win64" fn recomp_anim_decompress_quantized_channels(
     }
 }
 
+// ----------------------------------------------------------------------------
+// `ANIM_PushCommandSlot` (`+0x4da2d90`, 150 B, 0.234% CPU).
+//
+// Original saves 4 callee-saved GPRs + allocates 40 B frame and unconditionally
+// calls `+0x4da2e30` (which saves 5 more callee-saved GPRs + 32 B frame) just
+// to bump `used += (payload_size + 16) as u8` when `used + total <= cap` (99.9%).
+// Fast path here is a 0-byte stack-frame leaf; rare buffer growth tail-jumps
+// into `anim_push_command_slot_slow_hook`.
+// ----------------------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn anim_write_command_slot(
+    buf: *mut u8,
+    a2: u32,
+    a3: u32,
+    total_size: u32,
+) -> *mut u8 {
+    unsafe {
+        *(buf.add(0x18) as *mut u64) |= 1u64 << (a3 & 63);
+        *(buf.add(0x20) as *mut u32) |= 1u32 << (a2 & 31);
+        let cnt_ptr = buf.add(0x24) as *mut u16;
+        *cnt_ptr = (*cnt_ptr).wrapping_add(1);
+        let cap = *(buf.add(0x28) as *const u16) as usize;
+        let used = *(buf.add(0x26) as *const u16) as usize;
+        let base = *(buf.add(0x08) as *const *mut u8);
+        let ptr = base.add(cap).sub(used);
+        let seq_ptr = buf.add(0x2a) as *mut u16;
+        let old_seq = *seq_ptr;
+        let seq12 = old_seq.wrapping_add(1) & 0x0fff;
+        *seq_ptr = (old_seq & 0xf000) | seq12;
+        let hdr_c = ptr.add(0x0c) as *mut u16;
+        let old_c = *hdr_c;
+        *(ptr.add(0x08) as *mut u32) = a2;
+        *ptr.add(0x0f) = a3 as u8;
+        *ptr.add(0x0e) = total_size as u8;
+        *hdr_c = (old_c & 0xe000) | seq12;
+        *(ptr as *mut u64) = 0;
+        ptr
+    }
+}
+
+/// Testable entry for `ANIM_PushCommandSlot` with an injectable grow callback.
+#[inline(always)]
+#[allow(dead_code)]
+unsafe fn anim_push_command_slot_inner(
+    buf: *mut u8,
+    a2: u32,
+    a3: u32,
+    payload_size: u8,
+    reserve_cb: unsafe extern "win64" fn(*mut u8, u32),
+) -> *mut u8 {
+    unsafe {
+        let total_size = payload_size.wrapping_add(0x10) as u32;
+        let cur = *(buf.add(0x26) as *const u16) as u32;
+        let cap = *(buf.add(0x28) as *const u16) as u32;
+        let new_used = cur.wrapping_add(total_size);
+        if new_used <= cap {
+            *(buf.add(0x26) as *mut u16) = new_used as u16;
+        } else {
+            reserve_cb(buf, total_size);
+        }
+        anim_write_command_slot(buf, a2, a3, total_size)
+    }
+}
+
+/// Exact 4-arg Win64 slow-path trampoline for `recomp_anim_push_command_slot`
+/// so the 99.9% non-growing fast path stays a 0-byte leaf and tail-jumps here
+/// only when `used + total_size > cap`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn anim_push_command_slot_slow_hook(
+    buf: *mut u8,
+    a2: u32,
+    a3: u32,
+    payload_size: u8,
+) -> *mut u8 {
+    unsafe {
+        let total_size = payload_size.wrapping_add(0x10) as u32;
+        let base = IMAGE_BASE.load(Relaxed);
+        let reserve_cb: unsafe extern "win64" fn(*mut u8, u32) =
+            std::mem::transmute(base + ANIM_RESERVE_COMMAND_SLOT_FN_RVA);
+        reserve_cb(buf, total_size);
+        anim_write_command_slot(buf, a2, a3, total_size)
+    }
+}
+
+/// Replacement for `ANIM_PushCommandSlot` (`+0x4da2d90`, 150 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_push_command_slot(
+    buf: *mut u8,
+    a2: u32,
+    a3: u32,
+    payload_size: u8,
+) -> *mut u8 {
+    unsafe {
+        let total_size = payload_size.wrapping_add(0x10) as u32;
+        let cur = *(buf.add(0x26) as *const u16) as u32;
+        let cap = *(buf.add(0x28) as *const u16) as u32;
+        let new_used = cur.wrapping_add(total_size);
+        if new_used > cap {
+            return anim_push_command_slot_slow_hook(buf, a2, a3, payload_size);
+        }
+        *(buf.add(0x26) as *mut u16) = new_used as u16;
+        anim_write_command_slot(buf, a2, a3, total_size)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// `ANIM_BuildBoneSkinningMatrices` (`+0x534dba0`, 1104 B, 0.287% CPU).
+//
+// Converts each palette bone's world QTS `(q, t, s)` into a scaled 3×4 matrix,
+// multiplies by its inverse bind-pose 4×4 matrix, transposes to 3 rows (48 B),
+// and streams out via `vmovntps`. Hoists group/inv-bind pointers out of the
+// loop, prefetches remap/inv-bind 4 ahead and world QTS 2 ahead, and isolates
+// the rare collapsed-bone bitmask walk into a `#[cold]` helper that calls our
+// `compose_relative_bone_qts_cold` directly.
+// ----------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn anim_build_skinning_collapsed_bone_cold(
+    skel: *const u8,
+    buf_base: *const u8,
+    world_base: *const u8,
+    total_bones: isize,
+    remap_base: *const i16,
+    parent_table: *const i16,
+    bitmask: *const u32,
+    split: i32,
+    mut bone: i32,
+    out_qt: *mut u8,
+) {
+    unsafe {
+        loop {
+            if bone == 0 {
+                let slot0 = *remap_base as isize;
+                if slot0 == -1 {
+                    compose_relative_bone_qts_cold(
+                        skel,
+                        buf_base,
+                        total_bones,
+                        remap_base,
+                        parent_table,
+                        split,
+                        0,
+                        out_qt,
+                    );
+                } else {
+                    store_qts_simd(out_qt, load_qts_simd(world_base.offset(slot0 * 48)));
+                }
+                return;
+            }
+            let prev = bone;
+            bone = skel_direct_parent(skel, split, bone);
+            if bone >= 0 {
+                let word = *bitmask.add((bone as u32 >> 5) as usize);
+                if (word & (1u32 << (bone & 31))) != 0 {
+                    continue;
+                }
+            }
+            if prev == -1 {
+                store_qts_simd(out_qt, load_qts_simd(buf_base.offset(total_bones * 48)));
+            } else {
+                let slot = *remap_base.offset(prev as isize) as isize;
+                if slot == -1 {
+                    compose_relative_bone_qts_cold(
+                        skel,
+                        buf_base,
+                        total_bones,
+                        remap_base,
+                        parent_table,
+                        split,
+                        prev,
+                        out_qt,
+                    );
+                } else {
+                    store_qts_simd(out_qt, load_qts_simd(world_base.offset(slot * 48)));
+                }
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn anim_build_bone_skinning_matrices_simd(
+    skel: *const u8,
+    out_mats: *mut u8,
+    count: u32,
+    bone_indices: *const u16,
+) {
+    use std::arch::x86_64::{
+        _MM_HINT_T0, _mm_add_ps, _mm_blend_ps, _mm_fmadd_ps, _mm_fmsub_ps, _mm_fnmadd_ps,
+        _mm_fnmsub_ps, _mm_loadu_ps, _mm_mul_ps, _mm_prefetch, _mm_set1_ps, _mm_setzero_ps,
+        _mm_sfence, _mm_shuffle_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
+    };
+    if count == 0 {
+        return;
+    }
+    unsafe {
+        let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
+        let buf_base = *(skel as *const *const u8);
+        let world_base = buf_base.offset(total_bones * 48 + 0x30);
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let parent_table = remap_base.add(remap_stride);
+        let bitmask = parent_table.add(remap_stride) as *const u32;
+        let split = *(skel.add(0x1d0) as *const i32);
+        let first_group = *(skel.add(0x18) as *const *const u8);
+        let inv_bind_lo = if !first_group.is_null() {
+            *(first_group.add(0x30) as *const *const u8)
+        } else {
+            std::ptr::null()
+        };
+        let inv_bind_hi = *(skel.add(0x1a0) as *const *const u8);
+        let one = _mm_set1_ps(1.0);
+        let n = count as usize;
+
+        for i in 0..n {
+            // Two-stage indirect gather prefetch:
+            //   +4 ahead: prefetch `remap_base[b4]` and `inv_bind[b4]`
+            //   +2 ahead: read warmed `remap_base[b2]` and prefetch `world_base[slot2]`
+            if i + 4 < n {
+                let b4 = *bone_indices.add(i + 4) as i32;
+                _mm_prefetch(remap_base.offset(b4 as isize) as *const i8, _MM_HINT_T0);
+                let m4 = if b4 < split {
+                    inv_bind_lo.offset((b4 as isize) * 64)
+                } else {
+                    inv_bind_hi.offset(((b4 - split) as isize) * 64)
+                };
+                _mm_prefetch(m4 as *const i8, _MM_HINT_T0);
+            }
+            if i + 2 < n {
+                let b2 = *bone_indices.add(i + 2) as isize;
+                let s2 = *remap_base.offset(b2) as isize;
+                if s2 != -1 {
+                    _mm_prefetch(world_base.offset(s2 * 48) as *const i8, _MM_HINT_T0);
+                }
+            }
+
+            let mut bone = *bone_indices.add(i) as i32;
+            let mut slot = *remap_base.offset(bone as isize);
+            if slot == -1 {
+                bone = *parent_table.offset(bone as isize) as i32;
+                slot = *remap_base.offset(bone as isize);
+            }
+
+            let bm_word = *bitmask.add((bone as u32 >> 5) as usize);
+            let (q, t, s) = if (bm_word & (1u32 << (bone & 31))) != 0 {
+                #[repr(C, align(16))]
+                struct AlignedQts([u8; 48]);
+                let mut tmp = std::mem::MaybeUninit::<AlignedQts>::uninit();
+                anim_build_skinning_collapsed_bone_cold(
+                    skel,
+                    buf_base,
+                    world_base,
+                    total_bones,
+                    remap_base,
+                    parent_table,
+                    bitmask,
+                    split,
+                    bone,
+                    tmp.as_mut_ptr() as *mut u8,
+                );
+                let p = tmp.as_ptr() as *const f32;
+                (_mm_loadu_ps(p), _mm_loadu_ps(p.add(4)), _mm_setzero_ps())
+            } else {
+                let qts = load_qts_simd(world_base.offset((slot as isize) * 48));
+                (qts.q, qts.t, qts.s)
+            };
+
+            let m = if bone < split {
+                inv_bind_lo.offset((bone as isize) * 64) as *const f32
+            } else {
+                inv_bind_hi.offset(((bone - split) as isize) * 64) as *const f32
+            };
+
+            // Exact quaternion-to-3×3 rotation matrix matching `+0x534dba0` FMA order:
+            let q2 = _mm_add_ps(q, q);
+            let q_w = _mm_shuffle_ps::<0xff>(q, q);
+            let q_yzx = _mm_shuffle_ps::<0xc9>(q, q);
+            let q_zxy = _mm_shuffle_ps::<0xd2>(q, q);
+            let q2_yzx = _mm_shuffle_ps::<0xc9>(q2, q2);
+            let q2_zxy = _mm_shuffle_ps::<0xd2>(q2, q2);
+
+            let v9 = _mm_fmadd_ps(q_zxy, q2, _mm_mul_ps(q2_yzx, q_w));
+            let v7 = _mm_fnmsub_ps(q2_zxy, q_zxy, _mm_fmsub_ps(q2_yzx, q_yzx, one));
+            let v5 = _mm_fnmadd_ps(q_w, q2_zxy, _mm_mul_ps(q_yzx, q2));
+
+            let r2 = _mm_blend_ps::<0x3>(v7, _mm_blend_ps::<0x2>(v9, v5));
+            let r0 = _mm_blend_ps::<0x3>(v5, _mm_blend_ps::<0x2>(v7, v9));
+            let r1 = _mm_blend_ps::<0x3>(v9, _mm_blend_ps::<0x2>(v5, v7));
+
+            let c0 = _mm_mul_ps(r0, _mm_shuffle_ps::<0x00>(s, s));
+            let c1 = _mm_mul_ps(r1, _mm_shuffle_ps::<0x55>(s, s));
+            let c2 = _mm_mul_ps(r2, _mm_shuffle_ps::<0xaa>(s, s));
+
+            let m0 = _mm_fmadd_ps(
+                c2,
+                _mm_set1_ps(*m.add(2)),
+                _mm_fmadd_ps(c1, _mm_set1_ps(*m.add(1)), _mm_mul_ps(c0, _mm_set1_ps(*m))),
+            );
+            let m1 = _mm_fmadd_ps(
+                c2,
+                _mm_set1_ps(*m.add(6)),
+                _mm_fmadd_ps(c1, _mm_set1_ps(*m.add(5)), _mm_mul_ps(c0, _mm_set1_ps(*m.add(4)))),
+            );
+            let m2 = _mm_fmadd_ps(
+                c2,
+                _mm_set1_ps(*m.add(10)),
+                _mm_fmadd_ps(c1, _mm_set1_ps(*m.add(9)), _mm_mul_ps(c0, _mm_set1_ps(*m.add(8)))),
+            );
+            let m3 = _mm_fmadd_ps(
+                c2,
+                _mm_set1_ps(*m.add(14)),
+                _mm_fmadd_ps(
+                    c1,
+                    _mm_set1_ps(*m.add(13)),
+                    _mm_fmadd_ps(c0, _mm_set1_ps(*m.add(12)), t),
+                ),
+            );
+
+            let t0 = _mm_unpacklo_ps(m0, m2);
+            let t2 = _mm_unpackhi_ps(m0, m2);
+            let t1 = _mm_unpacklo_ps(m1, m3);
+            let t3 = _mm_unpackhi_ps(m1, m3);
+            let row0 = _mm_unpacklo_ps(t0, t1);
+            let row1 = _mm_unpackhi_ps(t0, t1);
+            let row2 = _mm_unpacklo_ps(t2, t3);
+
+            stream_store_qts_simd(out_mats.add(i * 48), QtsSimd { q: row0, t: row1, s: row2 });
+        }
+        _mm_sfence();
+    }
+}
+
+/// Replacement for `ANIM_BuildBoneSkinningMatrices` (`+0x534dba0`, 1104 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_build_bone_skinning_matrices(
+    skel: *const u8,
+    out_mats: *mut u8,
+    count: u32,
+    bone_indices: *const u16,
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        anim_build_bone_skinning_matrices_simd(skel, out_mats, count, bone_indices);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (skel, out_mats, count, bone_indices);
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -4234,6 +4607,18 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: ANIM_DECOMPRESS_QUANTIZED_CHANNELS_RVA,
             prologue: ANIM_DECOMPRESS_QUANTIZED_CHANNELS_PROLOGUE,
             replacement: recomp_anim_decompress_quantized_channels as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_PushCommandSlot",
+            offset: ANIM_PUSH_COMMAND_SLOT_RVA,
+            prologue: ANIM_PUSH_COMMAND_SLOT_PROLOGUE,
+            replacement: recomp_anim_push_command_slot as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_BuildBoneSkinningMatrices",
+            offset: ANIM_BUILD_BONE_SKINNING_MATRICES_RVA,
+            prologue: ANIM_BUILD_BONE_SKINNING_MATRICES_PROLOGUE,
+            replacement: recomp_anim_build_bone_skinning_matrices as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
@@ -5290,6 +5675,183 @@ mod tests {
             }
             // Verify constant channel 1 output: 42 * 0.5 + 1.25 = 22.25 at slot 4 + 2 = 6.
             assert_eq!(out_avx2[6], 22.25);
+        }
+    }
+
+    #[test]
+    fn anim_push_command_slot_fast_and_grow_paths_match_bit_layout() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static GROW_CALLS: AtomicU32 = AtomicU32::new(0);
+        static mut GROW_BUF: [u8; 256] = [0u8; 256];
+
+        unsafe extern "win64" fn mock_reserve(buf: *mut u8, total_size: u32) {
+            GROW_CALLS.fetch_add(1, SeqCst);
+            unsafe {
+                let cur = *(buf.add(0x26) as *const u16) as u32;
+                *(buf.add(0x08) as *mut *mut u8) = std::ptr::addr_of_mut!(GROW_BUF) as *mut u8;
+                *(buf.add(0x28) as *mut u16) = 256;
+                *(buf.add(0x26) as *mut u16) = (cur + total_size) as u16;
+            }
+        }
+
+        #[repr(C, align(16))]
+        struct Aligned<const N: usize>([u8; N]);
+        let mut arena = Aligned([0u8; 64]);
+        // Pre-seed upper bits in slot header +0x0c to verify `0xe000` mask preserves bits 13..15 & clears bit 12.
+        arena.0[64 - 24 + 0x0c] = 0xff;
+        arena.0[64 - 24 + 0x0d] = 0xff;
+
+        let mut header = Aligned([0u8; 0x30]);
+        unsafe {
+            *(header.0.as_mut_ptr().add(0x08) as *mut *mut u8) = arena.0.as_mut_ptr();
+            *(header.0.as_mut_ptr().add(0x26) as *mut u16) = 0; // used
+            *(header.0.as_mut_ptr().add(0x28) as *mut u16) = 64; // cap
+            *(header.0.as_mut_ptr().add(0x2a) as *mut u16) = 0xa000 | 0x0fff; // wrap seq12 -> 0, keep top nibble 0xa
+        }
+
+        GROW_CALLS.store(0, SeqCst);
+        // Fast path: payload_size = 8 -> total_size = 24 <= 64.
+        let p0 = unsafe { anim_push_command_slot_inner(header.0.as_mut_ptr(), 5, 37, 8, mock_reserve) };
+        assert_eq!(GROW_CALLS.load(SeqCst), 0);
+        assert_eq!(p0, unsafe { arena.0.as_mut_ptr().add(64 - 24) });
+        unsafe {
+            assert_eq!(*(header.0.as_ptr().add(0x18) as *const u64), 1u64 << 37);
+            assert_eq!(*(header.0.as_ptr().add(0x20) as *const u32), 1u32 << 5);
+            assert_eq!(*(header.0.as_ptr().add(0x24) as *const u16), 1);
+            assert_eq!(*(header.0.as_ptr().add(0x26) as *const u16), 24);
+            assert_eq!(*(header.0.as_ptr().add(0x2a) as *const u16), 0xa000); // wrapped 0xfff -> 0x000
+            assert_eq!(*(p0 as *const u64), 0);
+            assert_eq!(*(p0.add(0x08) as *const u32), 5);
+            assert_eq!(*(p0.add(0x0c) as *const u16), 0xe000); // bits 13..15 kept, bit 12 cleared, seq12=0
+            assert_eq!(*p0.add(0x0e), 24);
+            assert_eq!(*p0.add(0x0f), 37);
+        }
+
+        // Slow grow path: used=24, payload_size=32 -> total=48, 24+48=72 > 64.
+        let p1 = unsafe { anim_push_command_slot_inner(header.0.as_mut_ptr(), 3, 2, 32, mock_reserve) };
+        assert_eq!(GROW_CALLS.load(SeqCst), 1);
+        assert_eq!(p1, unsafe { (std::ptr::addr_of_mut!(GROW_BUF) as *mut u8).add(256 - 72) });
+        unsafe {
+            assert_eq!(*(header.0.as_ptr().add(0x2a) as *const u16), 0xa001);
+            assert_eq!(*(p1.add(0x0c) as *const u16) & 0x1fff, 1);
+            assert_eq!(*p1.add(0x0e), 48);
+            assert_eq!(*p1.add(0x0f), 2);
+        }
+    }
+
+    #[test]
+    fn anim_build_bone_skinning_matrices_matches_scalar_and_collapsed_zero_scale() {
+        // 3 bones total (`total_bones = 3`, `split = 3`, `remap_stride = 4`):
+        //   bone 0: root (slot 0), identity rot, t=(1,2,3), s=(1,1,1)
+        //   bone 1: child of 0 (slot 1), 90 deg around Z, t=(4,5,6), s=(2,3,4)
+        //   bone 2: child of 1 (slot 2), bitmask bit SET -> collapsed to bone 2's (q, t) with s=0!
+        #[repr(C, align(16))]
+        struct Aligned<const N: usize>([u8; N]);
+
+        let total_bones = 3usize;
+        let remap_stride = 4usize;
+        // Layout inside `buf_base`:
+        //   [0 .. 144): local QTS (3*48)
+        //   [144 .. 192): root QTS (48)
+        //   [192 .. 336): world QTS (3*48) -> world_base = 192 = total_bones*48 + 0x30
+        //   [336 .. 344): remap_base (4*i16) -> total_bones*96 + 0x30 = 288+48 = 336
+        //   [344 .. 352): parent_table (4*i16)
+        //   [352 .. 368): bitmask (u32s)
+        let mut buf = Aligned([0u8; 512]);
+        let buf_ptr = buf.0.as_mut_ptr();
+        let world_base = unsafe { buf_ptr.add(total_bones * 48 + 0x30) };
+        let remap_base = unsafe { buf_ptr.add(total_bones * 96 + 0x30) as *mut i16 };
+        let parent_table = unsafe { remap_base.add(remap_stride) };
+        let bitmask = unsafe { parent_table.add(remap_stride) as *mut u32 };
+
+        let s2 = std::f32::consts::FRAC_1_SQRT_2;
+        let qts0 = Qts { q: [0.0, 0.0, 0.0, 1.0], t: [1.0, 2.0, 3.0, 0.0], s: [1.0, 1.0, 1.0, 0.0] };
+        let qts1 = Qts { q: [0.0, 0.0, s2, s2], t: [4.0, 5.0, 6.0, 0.0], s: [2.0, 3.0, 4.0, 0.0] };
+        let qts2 = Qts { q: [0.0, 0.0, 0.0, 1.0], t: [7.0, 8.0, 9.0, 0.0], s: [1.0, 1.0, 1.0, 0.0] };
+        unsafe {
+            store_qts(world_base, qts0);
+            store_qts(world_base.add(48), qts1);
+            store_qts(world_base.add(96), qts2);
+            *remap_base = 0;
+            *remap_base.add(1) = 1;
+            *remap_base.add(2) = 2;
+            *parent_table = -1;
+            *parent_table.add(1) = 0;
+            *parent_table.add(2) = 1;
+            *bitmask = 1u32 << 2; // collapse bone 2
+        }
+
+        // Inverse bind-pose matrices (4x4 column-major, 64 B each).
+        let mut inv_binds = Aligned([0u8; 3 * 64]);
+        let mats_f32 = inv_binds.0.as_mut_ptr() as *mut f32;
+        let m0: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            -1.0, -2.0, -3.0, 1.0,
+        ];
+        let m1: [f32; 16] = [
+            0.5, 0.25, -0.5, 0.0,
+            -0.25, 1.0, 0.5, 0.0,
+            0.5, -0.5, 0.75, 0.0,
+            1.0, -2.0, 0.5, 1.0,
+        ];
+        let m2 = m0;
+        unsafe {
+            std::ptr::copy_nonoverlapping(m0.as_ptr(), mats_f32, 16);
+            std::ptr::copy_nonoverlapping(m1.as_ptr(), mats_f32.add(16), 16);
+            std::ptr::copy_nonoverlapping(m2.as_ptr(), mats_f32.add(32), 16);
+        }
+
+        // Direct parents array (`group + 0x40`) and inv_bind_lo (`group + 0x30`).
+        let direct_parents: [i16; 3] = [-1, 0, 1];
+        let mut group = Aligned([0u8; 0x80]);
+        let mut skel = Aligned([0u8; 0x200]);
+        unsafe {
+            *(group.0.as_mut_ptr().add(0x30) as *mut *const u8) = inv_binds.0.as_ptr();
+            *(group.0.as_mut_ptr().add(0x40) as *mut *const i16) = direct_parents.as_ptr();
+            *(skel.0.as_mut_ptr() as *mut *const u8) = buf_ptr;
+            *(skel.0.as_mut_ptr().add(0x18) as *mut *const u8) = group.0.as_ptr();
+            *(skel.0.as_mut_ptr().add(0x1d0) as *mut i32) = 3; // split
+            *(skel.0.as_mut_ptr().add(0x1d4) as *mut u32) = remap_stride as u32;
+            *(skel.0.as_mut_ptr().add(0x1d8) as *mut i32) = total_bones as i32;
+        }
+
+        let indices: [u16; 3] = [0, 1, 2];
+        let mut out = Aligned([0u8; 3 * 48]);
+        recomp_anim_build_bone_skinning_matrices(
+            skel.0.as_ptr(),
+            out.0.as_mut_ptr(),
+            3,
+            indices.as_ptr(),
+        );
+
+        let out_f32 = unsafe { std::slice::from_raw_parts(out.0.as_ptr() as *const f32, 3 * 12) };
+        // Bone 0: world = T(1,2,3), inv_bind = T(-1,-2,-3) -> identity 3x4!
+        let exp0 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        for k in 0..12 {
+            assert!((out_f32[k] - exp0[k]).abs() < 1e-5, "bone 0[{k}]: got {} exp {}", out_f32[k], exp0[k]);
+        }
+        // Bone 1: world rot90Z * diag(2,3,4) -> col0=(0,2,0), col1=(-3,0,0), col2=(0,0,4), t=(4,5,6).
+        // Column j of W*M1: col_j = M1[4j]*c0 + M1[4j+1]*c1 + M1[4j+2]*c2 (+ t for j=3).
+        let c0 = [0.0f32, 2.0, 0.0];
+        let c1 = [-3.0f32, 0.0, 0.0];
+        let c2 = [0.0f32, 0.0, 4.0];
+        let t1 = [4.0f32, 5.0, 6.0];
+        for row in 0..3 {
+            for col in 0..4 {
+                let mut exp = m1[col * 4] * c0[row] + m1[col * 4 + 1] * c1[row] + m1[col * 4 + 2] * c2[row];
+                if col == 3 {
+                    exp += t1[row];
+                }
+                let got = out_f32[12 + row * 4 + col];
+                assert!((got - exp).abs() < 1e-4, "bone 1 r{row}c{col}: got {got} exp {exp}");
+            }
+        }
+        // Bone 2: collapsed (bit 2 set, parent 1 clear -> uses bone 2's t=(7,8,9) with scale=0!).
+        let exp2 = [0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 9.0];
+        for k in 0..12 {
+            assert!((out_f32[24 + k] - exp2[k]).abs() < 1e-5, "bone 2[{k}]: got {} exp {}", out_f32[24 + k], exp2[k]);
         }
     }
 }
