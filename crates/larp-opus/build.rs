@@ -55,6 +55,12 @@ fn main() {
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let x86 = arch == "x86_64";
+    let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let presume_avx2 = x86 && features.split(',').any(|f| f == "avx2");
+    let presume_sse41 = presume_avx2 || (x86 && features.split(',').any(|f| f == "sse4.1"));
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
+    println!("cargo:rerun-if-env-changed=PROFILE");
 
     let mut common: Vec<PathBuf> = Vec::new();
     common.extend(listed(&root, "celt_sources.mk", "CELT_SOURCES"));
@@ -69,11 +75,22 @@ fn main() {
         common.extend(listed(&root, "celt_sources.mk", "CELT_SOURCES_SSE"));
         common.extend(listed(&root, "celt_sources.mk", "CELT_SOURCES_SSE2"));
         common.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_X86_RTCD"));
-        sse41.extend(listed(&root, "celt_sources.mk", "CELT_SOURCES_SSE4_1"));
-        sse41.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_SSE4_1"));
-        avx2.extend(listed(&root, "celt_sources.mk", "CELT_SOURCES_AVX2"));
-        avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_AVX2"));
-        avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_FLOAT_AVX2"));
+        if presume_avx2 {
+            // When building for an AVX2+FMA target (e.g. -C target-cpu=znver3),
+            // compile all Opus sources in one -O3 AVX2/FMA unit with zero RTCD
+            // indirection so silk_decode_core, resamplers, and CELT auto-vectorize.
+            common.extend(listed(&root, "celt_sources.mk", "CELT_SOURCES_SSE4_1"));
+            common.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_SSE4_1"));
+            common.extend(listed(&root, "celt_sources.mk", "CELT_SOURCES_AVX2"));
+            common.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_AVX2"));
+            common.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_FLOAT_AVX2"));
+        } else {
+            sse41.extend(listed(&root, "celt_sources.mk", "CELT_SOURCES_SSE4_1"));
+            sse41.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_SSE4_1"));
+            avx2.extend(listed(&root, "celt_sources.mk", "CELT_SOURCES_AVX2"));
+            avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_AVX2"));
+            avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_FLOAT_AVX2"));
+        }
     }
     let setup = |b: &mut cc::Build| {
         b.include(root.join("include"))
@@ -86,9 +103,11 @@ fn main() {
             .define("USE_ALLOCA", None)
             .define("HAVE_LRINTF", None)
             .define("HAVE_LRINT", None)
-            .define("ENABLE_HARDENING", None)
             .warnings(false)
-            .opt_level(2);
+            .opt_level(if release { 3 } else { 2 });
+        if !release {
+            b.define("ENABLE_HARDENING", None);
+        }
         if x86 {
             b.define("OPUS_HAVE_RTCD", None)
                 .define("CPU_INFO_BY_C", None)
@@ -98,6 +117,12 @@ fn main() {
                 .define("OPUS_X86_PRESUME_SSE2", None)
                 .define("OPUS_X86_MAY_HAVE_SSE4_1", None)
                 .define("OPUS_X86_MAY_HAVE_AVX2", None);
+            if presume_sse41 {
+                b.define("OPUS_X86_PRESUME_SSE4_1", None);
+            }
+            if presume_avx2 {
+                b.define("OPUS_X86_PRESUME_AVX2", None);
+            }
         }
     };
     // MSVC accepts these intrinsics directly. clang-cl (including cargo-xwin)
@@ -123,5 +148,15 @@ fn main() {
     }
     let mut b = cc::Build::new();
     setup(&mut b);
+    if presume_avx2 {
+        if msvc {
+            b.flag("/arch:AVX2");
+            if b.get_compiler().is_like_clang_cl() {
+                b.flag("-mfma");
+            }
+        } else {
+            b.flag("-mavx2").flag("-mfma").flag("-msse4.1");
+        }
+    }
     b.files(&common).compile("larp_opus");
 }
