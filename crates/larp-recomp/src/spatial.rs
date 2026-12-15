@@ -71,8 +71,35 @@ pub const ANIM_DECOMPRESS_QUANTIZED_CHANNELS_RVA: usize = 0x4f3_c8c0;
 pub const ANIM_PUSH_COMMAND_SLOT_RVA: usize = 0x4da_2d90;
 /// Image RVA of `ANIM_BuildBoneSkinningMatrices` (`0x14534dba0 - 0x140000000`).
 pub const ANIM_BUILD_BONE_SKINNING_MATRICES_RVA: usize = 0x534_dba0;
+/// Image RVA of `ANIM_EvaluateMotionTree` (`0x140110ed0 - 0x140000000`).
+pub const ANIM_EVALUATE_MOTION_TREE_RVA: usize = 0x011_0ed0;
+/// Image RVA of `ANIM_InitMotionTreeNodeFrameData` (`0x144da2720 - 0x140000000`).
+pub const ANIM_INIT_MT_NODE_FRAME_DATA_RVA: usize = 0x4da_2720;
+/// Image RVA of `ANIM_AllocMotionTreeFrameData` (`0x144da2740 - 0x140000000`).
+pub const ANIM_ALLOC_MT_FRAME_DATA_RVA: usize = 0x4da_2740;
+/// Image RVA of `ANIM_LookupBoneChannelParams` (`0x144da33f0 - 0x140000000`).
+pub const ANIM_LOOKUP_BONE_CHANNEL_PARAMS_RVA: usize = 0x4da_33f0;
+/// Image RVA of `ANIM_ResetCommandBuffer` (`0x144dd1b90 - 0x140000000`).
+pub const ANIM_RESET_COMMAND_BUFFER_RVA: usize = 0x4dd_1b90;
 
 const ANIM_RESERVE_COMMAND_SLOT_FN_RVA: usize = 0x4da_2e30;
+const ANIM_MT_POOL0_RVA: usize = 0x9fe_5f78;
+const ANIM_MT_POOL1_RVA: usize = 0x9fe_64f0;
+const ANIM_MT_EVAL_WEIGHTS_FN_RVA: usize = 0x4e4_8ed0;
+const ANIM_MT_NODE26_PRE_FN_RVA: usize = 0x000_5030;
+const ANIM_MT_NODE26_POST_FN_RVA: usize = 0x000_60a0;
+const ANIM_MT_POST_FINALIZE_FN_RVA: usize = 0x4da_6fa0;
+const ANIM_MT_CHUNK_ALLOC_FN_RVA: usize = 0x4dd_5cf0;
+const ANIM_MT_TLS_LOCK_GLOBAL_RVA: usize = 0x9e4_6720;
+const ANIM_MT_TLS_TABLE_BASE_RVA: usize = 0x9e4_6518;
+const ANIM_MT_TLS_COUNT_RVA: usize = 0x9e4_651c;
+const ANIM_MT_CS_LOCK_FN_RVA: usize = 0x000_4b40;
+const ANIM_MT_CS_UNLOCK_FN_RVA: usize = 0x4d9_dab0;
+const ANIM_BONE_CHAN_COUNT_RVA: usize = 0x752_89ac;
+const ANIM_BONE_CHAN_TBL_RVA: usize = 0x752_89b0;
+const ANIM_BONE_CHAN_BASE0_RVA: usize = 0x752_89a0;
+const ANIM_CMD_FREE_HEAD_FN_RVA: usize = 0x4dd_1c20;
+const ANIM_CMD_CLEANUP_SLOT_FN_RVA: usize = 0x4dd_1ca0;
 
 const GFX_RING_ALLOC_FN_RVA: usize = 0x4d9_f3e0;
 const GFX_BIND_RING_SRV_FN_RVA: usize = 0x000_4430;
@@ -239,10 +266,37 @@ pub(crate) const ANIM_BUILD_BONE_SKINNING_MATRICES_PROLOGUE: &[u8] = &[
     0x48, 0x81, 0xec, 0xd8,
 ];
 
+pub(crate) const ANIM_EVALUATE_MOTION_TREE_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xec, 0x78,
+];
+
+pub(crate) const ANIM_INIT_MT_NODE_FRAME_DATA_PROLOGUE: &[u8] = &[
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0xe8, 0x13, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0x46,
+];
+
+/// Stops at 6 bytes right before `mov rax, gs:[0x58]` at `+0x4da2746` so
+/// prologue verification passes both before and after `tls::redirect`.
+pub(crate) const ANIM_ALLOC_MT_FRAME_DATA_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x28,
+];
+
+pub(crate) const ANIM_LOOKUP_BONE_CHANNEL_PARAMS_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x4c, 0x8b, 0x5c, 0x24, 0x58, 0x48,
+    0x8b, 0x44, 0x24, 0x50,
+];
+
+pub(crate) const ANIM_RESET_COMMAND_BUFFER_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8b,
+    0x09, 0xe8, 0x7e, 0x00,
+];
+
 const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
 const BITSET_VTABLE_FN_B_RVA: usize = 0x23c_73d0;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static MT_TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Verified 24-byte prologue of `vic_SpatialRadiusCullAvx2` (`0x1454c03e0..0x1454c03f8`).
 pub(crate) const SPATIAL_RADIUS_CULL_PROLOGUE: &[u8] = &[
@@ -4466,9 +4520,1061 @@ extern "win64" fn recomp_anim_build_bone_skinning_matrices(
     let _ = (skel, out_mats, count, bone_indices);
 }
 
+// ----------------------------------------------------------------------------
+// Batch 6 — RAGE Motion-Tree & Crowd Animation Cluster:
+//   - `ANIM_AllocMotionTreeFrameData` (`+0x4da2740`, 236 B, 0.113% CPU)
+//   - `ANIM_InitMotionTreeNodeFrameData` (`+0x4da2720`, 27 B, 0.135% CPU)
+//   - `ANIM_LookupBoneChannelParams` (`+0x4da33f0`, 312 B, 0.222%–0.324% CPU)
+//   - `ANIM_EvaluateMotionTree` (`+0x110ed0`, 1217 B, 0.670%–1.289% CPU, #1!)
+//   - `ANIM_ResetCommandBuffer` (`+0x4dd1b90`, 129 B, 0.175% CPU)
+// ----------------------------------------------------------------------------
+
+/// Per-thread motion-tree frame-data bump pool (`tls + 0x1240`).
+#[repr(C)]
+struct MtFramePool {
+    ptr: *mut u8,
+    used: u32,
+    cap: u32,
+}
+
+/// Zeroes the exact 51 bytes cleared by `+0x4da2740` (`[0x00..0x19)`,
+/// `[0x20..0x39)`, and `[0x80]`) without unaligned overlapping stores.
+#[inline(always)]
+unsafe fn anim_zero_mt_frame_slot(slot: *mut u8) {
+    unsafe {
+        std::ptr::write_unaligned(slot as *mut u128, 0);
+        std::ptr::write_unaligned(slot.add(0x10) as *mut u64, 0);
+        *slot.add(0x18) = 0;
+        std::ptr::write_unaligned(slot.add(0x20) as *mut u128, 0);
+        std::ptr::write_unaligned(slot.add(0x30) as *mut u64, 0);
+        *slot.add(0x38) = 0;
+        *slot.add(0x80) = 0;
+    }
+}
+
+/// Testable core for `ANIM_AllocMotionTreeFrameData` (`+0x4da2740`).
+#[inline(always)]
+#[allow(dead_code)]
+unsafe fn anim_alloc_mt_frame_data_fast(
+    tls_slot: *mut *mut MtFramePool,
+    slow: unsafe fn(*mut *mut MtFramePool) -> *mut u8,
+) -> *mut u8 {
+    unsafe {
+        let pool = *tls_slot;
+        if pool.is_null() {
+            return slow(tls_slot);
+        }
+        let used = (*pool).used;
+        if used == (*pool).cap {
+            return slow(tls_slot);
+        }
+        let base = (*pool).ptr;
+        let slot = base.wrapping_add((used as usize) * 0x88);
+        if !base.is_null() {
+            anim_zero_mt_frame_slot(slot);
+        }
+        (*pool).used = used.wrapping_add(1);
+        slot
+    }
+}
+
+/// Reads `tls + 0x1240` (`*mut *mut MtFramePool`) without any function call or
+/// unwindable fallback so callers stay 0-byte stack frame leaves.
+#[inline(always)]
+unsafe fn mt_tls_slot_cached() -> Option<*mut *mut MtFramePool> {
+    let idx = MT_TLS_INDEX.load(Relaxed);
+    if idx == usize::MAX {
+        return None;
+    }
+    let tls_array: *const *mut u8;
+    // SAFETY: Windows x64 TEB `gs:[0x58]` always holds `ThreadLocalStoragePointer`.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) tls_array,
+            options(nostack, pure, readonly),
+        );
+        let tls = *tls_array.add(idx);
+        Some(tls.add(0x1240) as *mut *mut MtFramePool)
+    }
+}
+
+/// Rare 1-per-thread TLS registration or 1-in-100 chunk refill for `+0x4da2740`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(windows), allow(dead_code))]
+unsafe fn anim_alloc_mt_frame_data_slow_live(tls_slot: *mut *mut MtFramePool) -> *mut u8 {
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let mut pool = *tls_slot;
+        if pool.is_null() {
+            let cs = (base + ANIM_MT_TLS_LOCK_GLOBAL_RVA) as *mut u8;
+            let lock_fn: unsafe extern "win64" fn(*mut u8) =
+                std::mem::transmute(base + ANIM_MT_CS_LOCK_FN_RVA);
+            let unlock_fn: unsafe extern "win64" fn(*mut u8) =
+                std::mem::transmute(base + ANIM_MT_CS_UNLOCK_FN_RVA);
+            lock_fn(cs);
+            let cnt_ptr = (base + ANIM_MT_TLS_COUNT_RVA) as *mut u32;
+            let idx = *cnt_ptr;
+            *cnt_ptr = idx.wrapping_add(1);
+            let entry = (base + ANIM_MT_TLS_TABLE_BASE_RVA + 8 + (idx as usize) * 16) as *mut u8;
+            std::ptr::write_unaligned(entry as *mut u128, 0);
+            *tls_slot = entry as *mut MtFramePool;
+            unlock_fn(cs);
+            pool = *tls_slot;
+        }
+        let mut used = (*pool).used;
+        let chunk_base = if used == (*pool).cap {
+            let alloc_fn: unsafe extern "win64" fn(u32, u32) -> *mut u8 =
+                std::mem::transmute(base + ANIM_MT_CHUNK_ALLOC_FN_RVA);
+            let mem = alloc_fn(0x3520, 0x10);
+            pool = *tls_slot;
+            (*pool).ptr = mem;
+            (*pool).used = 0;
+            (*pool).cap = 0x64;
+            used = 0;
+            mem
+        } else {
+            (*pool).ptr
+        };
+        let slot = chunk_base.wrapping_add((used as usize) * 0x88);
+        if !chunk_base.is_null() {
+            anim_zero_mt_frame_slot(slot);
+        }
+        (*pool).used = used.wrapping_add(1);
+        slot
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn anim_alloc_mt_frame_data_slow_hook() -> *mut u8 {
+    unsafe {
+        let tls = crate::sync::current_title_tls_block();
+        let tls_slot = tls.add(0x1240) as *mut *mut MtFramePool;
+        anim_alloc_mt_frame_data_slow_live(tls_slot)
+    }
+}
+
+/// Replacement for `ANIM_AllocMotionTreeFrameData` (`+0x4da2740`, 236 B):
+/// 0-push, 0-byte stack frame leaf on the 99% bump-alloc fast path; eliminates
+/// the `tls::redirect` thunk call and redundant reload of `pool.used`.
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_alloc_mt_frame_data() -> *mut u8 {
+    unsafe {
+        let Some(tls_slot) = mt_tls_slot_cached() else {
+            return anim_alloc_mt_frame_data_slow_hook();
+        };
+        let pool = *tls_slot;
+        if pool.is_null() {
+            return anim_alloc_mt_frame_data_slow_hook();
+        }
+        let used = (*pool).used;
+        if used == (*pool).cap {
+            return anim_alloc_mt_frame_data_slow_hook();
+        }
+        let base = (*pool).ptr;
+        let slot = base.wrapping_add((used as usize) * 0x88);
+        if !base.is_null() {
+            anim_zero_mt_frame_slot(slot);
+        }
+        (*pool).used = used.wrapping_add(1);
+        slot
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn anim_init_mt_node_frame_data_slow_hook(node_data: *mut u8) {
+    unsafe {
+        let tls = crate::sync::current_title_tls_block();
+        let tls_slot = tls.add(0x1240) as *mut *mut MtFramePool;
+        let slot = anim_alloc_mt_frame_data_slow_live(tls_slot);
+        *(node_data.add(0x10) as *mut *mut u8) = slot;
+        *node_data.add(0x18) = 2;
+    }
+}
+
+/// Replacement for `ANIM_InitMotionTreeNodeFrameData` (`+0x4da2720`, 27 B):
+/// 0-push, 0-byte stack frame leaf inlining the TLS bump allocator directly.
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_init_mt_node_frame_data(node_data: *mut u8) {
+    unsafe {
+        let Some(tls_slot) = mt_tls_slot_cached() else {
+            anim_init_mt_node_frame_data_slow_hook(node_data);
+            return;
+        };
+        let pool = *tls_slot;
+        if pool.is_null() {
+            anim_init_mt_node_frame_data_slow_hook(node_data);
+            return;
+        }
+        let used = (*pool).used;
+        if used == (*pool).cap {
+            anim_init_mt_node_frame_data_slow_hook(node_data);
+            return;
+        }
+        let base = (*pool).ptr;
+        let slot = base.wrapping_add((used as usize) * 0x88);
+        if !base.is_null() {
+            anim_zero_mt_frame_slot(slot);
+        }
+        (*pool).used = used.wrapping_add(1);
+        *(node_data.add(0x10) as *mut *mut u8) = slot;
+        *node_data.add(0x18) = 2;
+    }
+}
+
+/// Testable core for `ANIM_LookupBoneChannelParams` (`+0x4da33f0`, 312 B, PURE LEAF).
+#[inline(always)]
+#[allow(dead_code, clippy::too_many_arguments)]
+unsafe fn anim_lookup_bone_channel_params_inner(
+    count: u32,
+    tbl: *const u8,
+    base0: *const u8,
+    idx: u32,
+    out_a: *mut u32,
+    out_b: *mut u32,
+    out_c: *mut u32,
+    out_d: *mut u32,
+    out_e: *mut u32,
+    out_f: *mut u32,
+) {
+    unsafe {
+        if count <= idx {
+            const ONE_F32_BITS: u32 = 0x3f80_0000;
+            *out_a = ONE_F32_BITS;
+            *out_b = ONE_F32_BITS;
+            *out_c = 0;
+            *out_d = 0;
+            *out_e = 0;
+            return;
+        }
+        let entry = tbl.add((idx as usize) * 24);
+        let flags = *entry.add(0x14);
+        if (flags & 1) == 0 {
+            *out_a = 0;
+            *out_b = 0;
+            *out_c = 0;
+            *out_d = 0;
+            *out_e = 0;
+            *out_f = 0;
+            return;
+        }
+        let g0 = *(entry as *const u32) as usize;
+        let g1 = *(entry.add(0x04) as *const u32) as usize;
+        let g3 = *(entry.add(0x0c) as *const u32) as usize;
+        let group_ptr = *(base0.add((g0 << 5) + 8) as *const *const u8);
+        let node = group_ptr.add(g1 << 6);
+        if (flags & 6) == 2 {
+            let p = (*(node.add(0x08) as *const *const u8)).add(g3 << 4);
+            let v4 = *(p.add(0x04) as *const u32);
+            let v8 = *(p.add(0x08) as *const u32);
+            *out_a = v4;
+            *out_b = v4;
+            *out_c = 0;
+            *out_d = 0;
+            *out_e = v8;
+            *out_f = v8;
+            return;
+        }
+        let p = (*(node.add(0x18) as *const *const u8)).add(g3 << 5);
+        if (flags & 2) != 0 {
+            let v4 = *(p.add(0x04) as *const u32);
+            let vc = *(p.add(0x0c) as *const u32);
+            *out_a = v4;
+            *out_b = v4;
+            *out_e = vc;
+            *out_f = vc;
+            *out_c = *(p.add(0x14) as *const u32);
+            *out_d = 0;
+        } else if (flags & 8) != 0 {
+            const ONE_F32_BITS: u32 = 0x3f80_0000;
+            let vc = *(p.add(0x0c) as *const u32);
+            *out_a = ONE_F32_BITS;
+            *out_b = ONE_F32_BITS;
+            *out_e = vc;
+            *out_f = vc;
+            *out_c = *(p.add(0x14) as *const u32);
+            *out_d = *(p.add(0x1c) as *const u32);
+        } else {
+            *out_a = *(p.add(0x04) as *const u32);
+            *out_b = *(p.add(0x08) as *const u32);
+            *out_e = *(p.add(0x0c) as *const u32);
+            *out_f = *(p.add(0x10) as *const u32);
+            *out_c = *(p.add(0x14) as *const u32);
+            *out_d = *(p.add(0x1c) as *const u32);
+        }
+    }
+}
+
+/// Replacement for `ANIM_LookupBoneChannelParams` (`+0x4da33f0`, 312 B, PURE LEAF):
+/// zero-push, zero-pop volatile-only x86_64 Win64 leaf (eliminates all 5 callee-saved
+/// pushes/pops and cross-domain `vmovss` float round-trips from the original).
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_lookup_bone_channel_params(
+    _idx: u32,
+    _out_a: *mut u32,
+    _out_b: *mut u32,
+    _out_c: *mut u32,
+    _out_d: *mut u32,
+    _out_e: *mut u32,
+    _out_f: *mut u32,
+) {
+    // Win64 entry (0 pushes -> rsp points to return address):
+    //   ecx       = idx
+    //   rdx       = out_a
+    //   r8        = out_b
+    //   r9        = out_c
+    //   [rsp+0x28]= out_d
+    //   [rsp+0x30]= out_e
+    //   [rsp+0x38]= out_f
+    // Clobbers only volatile regs: rax, rcx, r10, r11 (0 stack ops!).
+    core::arch::naked_asm!(
+        "mov rax, qword ptr [rip + {img_base}]",
+        "cmp dword ptr [rax + {count_rva}], ecx",
+        "jbe 2f",
+        "mov r10, qword ptr [rax + {tbl_rva}]",
+        "mov ecx, ecx",
+        "lea r11, [rcx + rcx*2]",
+        "lea r10, [r10 + r11*8]",
+        "movzx r11d, byte ptr [r10 + 0x14]",
+        "test r11b, 1",
+        "jz 3f",
+        "mov ecx, dword ptr [r10]",
+        "mov rax, qword ptr [rax + {base0_rva}]",
+        "shl rcx, 5",
+        "mov rax, qword ptr [rax + rcx + 8]",
+        "mov ecx, dword ptr [r10 + 4]",
+        "shl rcx, 6",
+        "add rax, rcx",
+        "mov ecx, dword ptr [r10 + 0x0c]",
+        "mov r10d, r11d",
+        "and r10b, 6",
+        "cmp r10b, 2",
+        "je 4f",
+        // Full 32-byte entry path (`p = *(node + 0x18) + g3 * 32`)
+        "shl rcx, 5",
+        "add rax, 0x18",
+        "mov rax, qword ptr [rax]",
+        "add rax, rcx",
+        "test r11b, 2",
+        "jnz 5f",
+        "test r11b, 8",
+        "jnz 6f",
+        // Default: all 6 distinct fields from 32-byte entry
+        "mov ecx, dword ptr [rax + 0x04]",
+        "mov dword ptr [rdx], ecx",
+        "mov ecx, dword ptr [rax + 0x08]",
+        "mov dword ptr [r8], ecx",
+        "mov ecx, dword ptr [rax + 0x14]",
+        "mov dword ptr [r9], ecx",
+        "mov r10, qword ptr [rsp + 0x28]",
+        "mov ecx, dword ptr [rax + 0x1c]",
+        "mov dword ptr [r10], ecx",
+        "mov r10, qword ptr [rsp + 0x30]",
+        "mov ecx, dword ptr [rax + 0x0c]",
+        "mov dword ptr [r10], ecx",
+        "mov r10, qword ptr [rsp + 0x38]",
+        "mov ecx, dword ptr [rax + 0x10]",
+        "mov dword ptr [r10], ecx",
+        "ret",
+        // Branch 2: idx >= count (out_f intentionally untouched!)
+        "2:",
+        "mov eax, 0x3f800000",
+        "mov dword ptr [rdx], eax",
+        "mov dword ptr [r8], eax",
+        "xor eax, eax",
+        "mov dword ptr [r9], eax",
+        "mov r10, qword ptr [rsp + 0x28]",
+        "mov dword ptr [r10], eax",
+        "mov r10, qword ptr [rsp + 0x30]",
+        "mov dword ptr [r10], eax",
+        "ret",
+        // Branch 3: (flags & 1) == 0 -> all 6 zero
+        "3:",
+        "xor eax, eax",
+        "mov dword ptr [rdx], eax",
+        "mov dword ptr [r8], eax",
+        "mov dword ptr [r9], eax",
+        "mov r10, qword ptr [rsp + 0x28]",
+        "mov dword ptr [r10], eax",
+        "mov r10, qword ptr [rsp + 0x30]",
+        "mov dword ptr [r10], eax",
+        "mov r10, qword ptr [rsp + 0x38]",
+        "mov dword ptr [r10], eax",
+        "ret",
+        // Branch 4: (flags & 6) == 2 -> 16-byte entry path
+        "4:",
+        "shl rcx, 4",
+        "mov rax, qword ptr [rax + 8]",
+        "add rax, rcx",
+        "mov ecx, dword ptr [rax + 4]",
+        "mov dword ptr [rdx], ecx",
+        "mov dword ptr [r8], ecx",
+        "xor ecx, ecx",
+        "mov dword ptr [r9], ecx",
+        "mov r10, qword ptr [rsp + 0x28]",
+        "mov dword ptr [r10], ecx",
+        "mov ecx, dword ptr [rax + 8]",
+        "mov r10, qword ptr [rsp + 0x30]",
+        "mov dword ptr [r10], ecx",
+        "mov r10, qword ptr [rsp + 0x38]",
+        "mov dword ptr [r10], ecx",
+        "ret",
+        // Branch 5: (flags & 6) != 2 && (flags & 2) != 0
+        "5:",
+        "mov ecx, dword ptr [rax + 0x04]",
+        "mov dword ptr [rdx], ecx",
+        "mov dword ptr [r8], ecx",
+        "mov ecx, dword ptr [rax + 0x14]",
+        "mov dword ptr [r9], ecx",
+        "mov r10, qword ptr [rsp + 0x28]",
+        "mov dword ptr [r10], 0",
+        "mov ecx, dword ptr [rax + 0x0c]",
+        "mov r10, qword ptr [rsp + 0x30]",
+        "mov dword ptr [r10], ecx",
+        "mov r10, qword ptr [rsp + 0x38]",
+        "mov dword ptr [r10], ecx",
+        "ret",
+        // Branch 6: (flags & 2) == 0 && (flags & 8) != 0
+        "6:",
+        "mov ecx, 0x3f800000",
+        "mov dword ptr [rdx], ecx",
+        "mov dword ptr [r8], ecx",
+        "mov ecx, dword ptr [rax + 0x14]",
+        "mov dword ptr [r9], ecx",
+        "mov r10, qword ptr [rsp + 0x28]",
+        "mov ecx, dword ptr [rax + 0x1c]",
+        "mov dword ptr [r10], ecx",
+        "mov ecx, dword ptr [rax + 0x0c]",
+        "mov r10, qword ptr [rsp + 0x30]",
+        "mov dword ptr [r10], ecx",
+        "mov r10, qword ptr [rsp + 0x38]",
+        "mov dword ptr [r10], ecx",
+        "ret",
+        img_base = sym IMAGE_BASE,
+        count_rva = const ANIM_BONE_CHAN_COUNT_RVA,
+        tbl_rva = const ANIM_BONE_CHAN_TBL_RVA,
+        base0_rva = const ANIM_BONE_CHAN_BASE0_RVA,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_lookup_bone_channel_params(
+    idx: u32,
+    out_a: *mut u32,
+    out_b: *mut u32,
+    out_c: *mut u32,
+    out_d: *mut u32,
+    out_e: *mut u32,
+    out_f: *mut u32,
+) {
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let count = *(base.wrapping_add(ANIM_BONE_CHAN_COUNT_RVA) as *const u32);
+        let tbl = *(base.wrapping_add(ANIM_BONE_CHAN_TBL_RVA) as *const *const u8);
+        let base0 = *(base.wrapping_add(ANIM_BONE_CHAN_BASE0_RVA) as *const *const u8);
+        anim_lookup_bone_channel_params_inner(count, tbl, base0, idx, out_a, out_b, out_c, out_d, out_e, out_f);
+    }
+}
+
+/// Observer message struct layout passed on stack to `crmtObserver` callbacks.
+#[repr(C)]
+struct AnimMtMsg {
+    iter_slot: *mut *mut u8,
+    id: u32,
+    _pad: u32,
+}
+
+#[inline(always)]
+fn mt_decode_node(raw: u32, pool0: usize, pool1: usize) -> *mut u8 {
+    let off = (raw & 0x7fff_ffff) as usize;
+    if off == 0 {
+        return std::ptr::null_mut();
+    }
+    let pool = if (raw as i32) < 0 { pool1 } else { pool0 };
+    pool.wrapping_add(off) as *mut u8
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn anim_mt_dispatch_observers(node: *mut u8, msg: *const AnimMtMsg) {
+    unsafe {
+        let id = (*msg).id;
+        let hi = (id >> 16) & 0xff;
+        if hi == 1 || *node.add(0x14) == (hi as u8) {
+            let lo = id & 0xffff;
+            if lo <= 0x0f {
+                let mask = *(node.add(0x16) as *const u16) as u32;
+                if (mask & (1u32 << lo)) == 0 {
+                    return;
+                }
+            }
+        }
+        let mut obs = *(node.add(0x30) as *const *mut u8);
+        while !obs.is_null() {
+            let vtbl = *(obs as *const *const usize);
+            let next = *(obs.add(0x10) as *const *mut u8);
+            let cb: unsafe extern "win64" fn(*mut u8, *const AnimMtMsg) =
+                std::mem::transmute(*vtbl.add(2));
+            cb(obs, msg);
+            obs = next;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn anim_mt_destroy_node(node: *mut u8) {
+    unsafe {
+        let vtbl = *(node as *const *const usize);
+        let dtor: unsafe extern "win64" fn(*mut u8, u32) = std::mem::transmute(*vtbl);
+        dtor(node, 1);
+    }
+}
+
+/// Inlined replacement for `+0x4da2990` -> `+0x4da29d0`/`+0x4da2a00`/`+0x4da2be0`
+/// -> `+0x4da2a30`/`+0x4da2af0`/`+0x4da2c10`, reusing already-loaded `pool0`/`pool1`.
+#[inline(always)]
+unsafe fn anim_mt_collect_children(
+    node_type: u8,
+    node_data: *mut u8,
+    pool0: usize,
+    pool1: usize,
+) {
+    const MASK_A: u64 = 0x6840_0880_0000;
+    const MASK_B: u64 = 0x5000_0000;
+    unsafe {
+        let node = *(node_data.add(0x08) as *const *const u8);
+        let fslot = *(node_data.add(0x10) as *const *mut u8);
+        let first_raw = *(node.add(0x18) as *const u32);
+        if node_type <= 0x2e && ((MASK_A >> node_type) & 1) != 0 {
+            // `+0x4da2a00` -> `+0x4da2af0`
+            *node_data.add(0x18) = 6;
+            let mut cur = mt_decode_node(first_raw, pool0, pool1);
+            if cur.is_null() {
+                return;
+            }
+            let skip_steps = *node.add(0x15);
+            let mut skip_node = cur;
+            for _ in 0..skip_steps {
+                skip_node = mt_decode_node(*(skip_node.add(0x1c) as *const u32), pool0, pool1);
+                if skip_node.is_null() {
+                    break;
+                }
+            }
+            let mut cnt = *fslot.add(0x80) as i8;
+            let mut before_skip = true;
+            let dst = fslot.add(0x40) as *mut *mut u8;
+            while !cur.is_null() {
+                let idx = cnt as isize;
+                before_skip &= cur != skip_node;
+                cnt = cnt.wrapping_add(1);
+                *fslot.add(0x80) = cnt as u8;
+                let val = if before_skip {
+                    std::ptr::null_mut()
+                } else {
+                    let cdata = *(cur.add(0x28) as *const *const u8);
+                    let cslot = *(cdata.add(0x10) as *const *mut u8);
+                    if (*(cslot.add(0x14) as *const u32) & 0x7fff) != 0 {
+                        cslot
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                };
+                *dst.offset(idx) = val;
+                cur = mt_decode_node(*(cur.add(0x1c) as *const u32), pool0, pool1);
+            }
+        } else if node_type <= 0x2e && ((MASK_B >> node_type) & 1) != 0 {
+            // `+0x4da2be0` -> `+0x4da2c10`
+            *node_data.add(0x18) = 2;
+            let limit_steps = *node.add(0x15);
+            let mut cur = mt_decode_node(first_raw, pool0, pool1);
+            if cur.is_null() || limit_steps == 0 {
+                return;
+            }
+            let mut stop_node = cur;
+            for _ in 0..limit_steps {
+                stop_node = mt_decode_node(*(stop_node.add(0x1c) as *const u32), pool0, pool1);
+                if stop_node.is_null() {
+                    break;
+                }
+            }
+            if cur == stop_node {
+                return;
+            }
+            let mut cnt = *fslot.add(0x80) as i8;
+            let dst = fslot.add(0x40) as *mut *mut u8;
+            loop {
+                let idx = cnt as isize;
+                cnt = cnt.wrapping_add(1);
+                *fslot.add(0x80) = cnt as u8;
+                let cdata = *(cur.add(0x28) as *const *const u8);
+                let cslot = *(cdata.add(0x10) as *const *mut u8);
+                let val = if (*(cslot.add(0x14) as *const u32) & 0x7fff) != 0 {
+                    cslot
+                } else {
+                    std::ptr::null_mut()
+                };
+                *dst.offset(idx) = val;
+                cur = mt_decode_node(*(cur.add(0x1c) as *const u32), pool0, pool1);
+                if cur.is_null() || cur == stop_node {
+                    break;
+                }
+            }
+        } else {
+            // `+0x4da29d0` -> `+0x4da2a30` (default / hottest case)
+            *node_data.add(0x18) = 6;
+            let mut cur = mt_decode_node(first_raw, pool0, pool1);
+            if cur.is_null() {
+                return;
+            }
+            let mut cnt = *fslot.add(0x80) as i8;
+            let dst = fslot.add(0x40) as *mut *mut u8;
+            loop {
+                let idx = cnt as isize;
+                cnt = cnt.wrapping_add(1);
+                *fslot.add(0x80) = cnt as u8;
+                let cdata = *(cur.add(0x28) as *const *const u8);
+                let cslot = *(cdata.add(0x10) as *const *mut u8);
+                let val = if (*(cslot.add(0x14) as *const u32) & 0x7fff) != 0 {
+                    cslot
+                } else {
+                    std::ptr::null_mut()
+                };
+                *dst.offset(idx) = val;
+                cur = mt_decode_node(*(cur.add(0x1c) as *const u32), pool0, pool1);
+                if cur.is_null() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Callbacks injected into `anim_evaluate_motion_tree_inner` for live hooks & unit tests.
+struct MtEvalCallbacks {
+    pool0_ptr: *const usize,
+    pool1_ptr: *const usize,
+    tls_slot: *mut *mut MtFramePool,
+    alloc_slow: unsafe fn(*mut *mut MtFramePool) -> *mut u8,
+    eval_weights: unsafe extern "win64" fn(*mut u8, *mut u8),
+    node26_pre: unsafe extern "win64" fn(*mut u8, *mut u8),
+    node26_post: unsafe extern "win64" fn(*mut u8, *mut u8),
+    post_finalize: unsafe extern "win64" fn(*mut u8, *const u8, u8),
+}
+
+/// Core traversal state machine for `ANIM_EvaluateMotionTree` (`+0x110ed0`, 1217 B):
+/// - Hoists `tls_slot` + `pool0`/`pool1` base pointers once per evaluation.
+/// - Inlines `+0x4da26c0` -> `+0x4da2720` -> `+0x4da2740` (TLS bump alloc),
+///   `+0x4da6f80` (stack top read), `+0x4da2990` (4-hop child collector thunks),
+///   and `+0x4da6f10` -> `+0x4da6fa0` (99% fast-path check).
+/// - Moves rare observer dispatch & node destructors into `#[cold]` out-of-line
+///   helpers and prefetches both `sib` and `sib->m_pData` into L1/L2 (`T0`).
+#[inline(always)]
+unsafe fn anim_evaluate_motion_tree_inner(
+    iter: *mut u8,
+    desc: *mut u8,
+    out_complete: *mut u8,
+    cb: &MtEvalCallbacks,
+) -> u32 {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        PreVisit,
+        DescendChildren,
+        AfterChildren,
+        PostVisit,
+    }
+
+    unsafe {
+        *(iter.add(0x08) as *mut u32) = 1;
+        *(iter.add(0x0c) as *mut u32) = *(desc as *const u32);
+        let stack_base = *(desc.add(0x08) as *const *mut u8);
+        *(iter.add(0x10) as *mut *mut u8) = stack_base;
+        let top_idx = *(desc.add(0x10) as *const u32) as usize;
+        let stack_top = stack_base.add(top_idx << 4);
+        *(iter.add(0x18) as *mut *mut u8) = stack_top;
+        *(iter.add(0x20) as *mut u64) = *(desc.add(0x18) as *const u64);
+        *(iter.add(0x28) as *mut u16) = *(desc.add(0x20) as *const u16);
+        *out_complete = 1;
+
+        let mut node = *(stack_top as *const *mut u8);
+        let mut flag_bp = *stack_top.add(8);
+        let frame_tag = *desc.add(0x22);
+
+        let mut iter_slot = iter;
+        let msg_pre = AnimMtMsg { iter_slot: &mut iter_slot, id: 0x0001_0003, _pad: 0 };
+        let msg_mid = AnimMtMsg { iter_slot: &mut iter_slot, id: 0x0001_0004, _pad: 0 };
+        let msg_post = AnimMtMsg { iter_slot: &mut iter_slot, id: 0x0001_0005, _pad: 0 };
+
+        let mut pool0 = *cb.pool0_ptr;
+        let mut pool1 = *cb.pool1_ptr;
+
+        let mut node_flags: u16 = 0;
+        let mut obs_mask: u16 = 0;
+        let mut node_type: u8 = 0;
+        let mut sib: *mut u8 = std::ptr::null_mut();
+
+        let init_state = *(desc.add(0x04) as *const u32);
+        let mut phase = if init_state == 0 {
+            Phase::PreVisit
+        } else {
+            let rc = node.add(0x0a) as *mut u16;
+            *rc = (*rc).wrapping_add(1);
+            node_flags = *(node.add(0x08) as *const u16);
+            obs_mask = *(node.add(0x16) as *const u16);
+            if init_state == 1 {
+                node_type = *node.add(0x14);
+                Phase::DescendChildren
+            } else {
+                sib = if flag_bp != 0 {
+                    std::ptr::null_mut()
+                } else {
+                    let mut s = mt_decode_node(*(node.add(0x1c) as *const u32), pool0, pool1);
+                    while !s.is_null() && *s.add(0x10) == frame_tag {
+                        s = mt_decode_node(*(s.add(0x1c) as *const u32), pool0, pool1);
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if !s.is_null() {
+                        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                        _mm_prefetch(s as *const i8, _MM_HINT_T0);
+                    }
+                    s
+                };
+                Phase::PostVisit
+            }
+        };
+
+        let save_and_yield = |ret_code: u32, cur_node: *mut u8, cur_bp: u8| -> u32 {
+            let rc = cur_node.add(0x0a) as *mut u16;
+            let new_rc = (*rc).wrapping_sub(1);
+            *rc = new_rc;
+            if new_rc == 0 {
+                anim_mt_destroy_node(cur_node);
+            }
+            let top = *(iter.add(0x18) as *const *mut u8);
+            *(top as *mut *mut u8) = cur_node;
+            *top.add(8) = cur_bp;
+            let base_p = *(iter.add(0x10) as *const *mut u8);
+            *(desc.add(0x10) as *mut u32) = ((top as usize - base_p as usize) >> 4) as u32;
+            *(desc.add(0x20) as *mut u16) = *(iter.add(0x28) as *const u16);
+            *(iter.add(0x08) as *mut u32) = 0;
+            ret_code
+        };
+
+        loop {
+            match phase {
+                Phase::PreVisit => {
+                    let rc = node.add(0x0a) as *mut u16;
+                    *rc = (*rc).wrapping_add(1);
+                    node_flags = *(node.add(0x08) as *const u16);
+                    obs_mask = *(node.add(0x16) as *const u16);
+                    node_type = *node.add(0x14);
+
+                    // Inlined `+0x4da26c0(iter, node)` -> `+0x4da2720` -> `+0x4da2740` + `+0x4da6f80`
+                    let data = *(node.add(0x28) as *const *mut u8);
+                    let fslot = anim_alloc_mt_frame_data_fast(cb.tls_slot, cb.alloc_slow);
+                    *(data.add(0x10) as *mut *mut u8) = fslot;
+                    *data.add(0x18) = 2;
+                    if node_type == 0x26 && *(node.add(0x54) as *const u32) != 0 {
+                        (cb.node26_pre)(iter, node);
+                    }
+                    let w_cnt = *(iter.add(0x28) as *const u16);
+                    if w_cnt != 0 {
+                        let w_arr = *(iter.add(0x20) as *const *const u64);
+                        std::ptr::write_unaligned(
+                            data.add(0x1c) as *mut u64,
+                            *w_arr.add((w_cnt as usize) - 1),
+                        );
+                    }
+
+                    if (obs_mask & 0x08) != 0 {
+                        anim_mt_dispatch_observers(node, &msg_pre);
+                        pool0 = *cb.pool0_ptr;
+                        pool1 = *cb.pool1_ptr;
+                    }
+                    phase = Phase::DescendChildren;
+                }
+
+                Phase::DescendChildren => {
+                    if (node_flags & 1) != 0 {
+                        let vtbl = *(node as *const *const usize);
+                        let cb_pre: unsafe extern "win64" fn(*mut u8, *mut u8) -> u8 =
+                            std::mem::transmute(*vtbl.add(3)); // [vtbl + 0x18]
+                        if cb_pre(node, iter) == 0 {
+                            return save_and_yield(1, node, flag_bp);
+                        }
+                        pool0 = *cb.pool0_ptr;
+                        pool1 = *cb.pool1_ptr;
+                    }
+
+                    *node.add(0x10) = frame_tag;
+
+                    // First unvisited child
+                    let mut child = mt_decode_node(*(node.add(0x18) as *const u32), pool0, pool1);
+                    while !child.is_null() && *child.add(0x10) == frame_tag {
+                        child = mt_decode_node(*(child.add(0x1c) as *const u32), pool0, pool1);
+                    }
+                    if !child.is_null() {
+                        let limit = (*(iter.add(0x10) as *const *mut u8)).add(0x1310);
+                        let top = *(iter.add(0x18) as *const *mut u8);
+                        if top < limit {
+                            *(top as *mut *mut u8) = node;
+                            *top.add(8) = flag_bp;
+                            *(iter.add(0x18) as *mut *mut u8) = top.add(0x10);
+                            flag_bp = 0;
+                            node = child;
+                            phase = Phase::PreVisit;
+                            continue;
+                        }
+                        *out_complete = 0;
+                    }
+
+                    // Special node_type == 0x11 proxy child
+                    if node_type == 0x11 {
+                        let proxy = *(node.add(0x48) as *const *mut u8);
+                        if !proxy.is_null() && *proxy.add(0x11) != frame_tag {
+                            let limit = (*(iter.add(0x10) as *const *mut u8)).add(0x1310);
+                            let top = *(iter.add(0x18) as *const *mut u8);
+                            if top < limit {
+                                *(top as *mut *mut u8) = node;
+                                *top.add(8) = flag_bp;
+                                *(iter.add(0x18) as *mut *mut u8) = top.add(0x10);
+                                flag_bp = 1;
+                                node = proxy;
+                                phase = Phase::PreVisit;
+                                continue;
+                            }
+                            *out_complete = 0;
+                        }
+                    }
+
+                    phase = Phase::AfterChildren;
+                }
+
+                Phase::AfterChildren => {
+                    sib = if (flag_bp & 1) != 0 {
+                        std::ptr::null_mut()
+                    } else {
+                        let mut s = mt_decode_node(*(node.add(0x1c) as *const u32), pool0, pool1);
+                        while !s.is_null() && *s.add(0x10) == frame_tag {
+                            s = mt_decode_node(*(s.add(0x1c) as *const u32), pool0, pool1);
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        if !s.is_null() {
+                            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                            _mm_prefetch(s as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(*(s.add(0x28) as *const *const i8), _MM_HINT_T0);
+                        }
+                        s
+                    };
+
+                    // Inlined `+0x4da2990(node_type, *(node+0x28))`
+                    anim_mt_collect_children(*node.add(0x14), *(node.add(0x28) as *const *mut u8), pool0, pool1);
+
+                    if (obs_mask & 0x10) != 0 {
+                        anim_mt_dispatch_observers(node, &msg_mid);
+                        pool0 = *cb.pool0_ptr;
+                        pool1 = *cb.pool1_ptr;
+                    }
+
+                    phase = Phase::PostVisit;
+                }
+
+                Phase::PostVisit => {
+                    *node.add(0x08) &= 0xc7;
+
+                    if (node_flags & 2) != 0 {
+                        let vtbl = *(node as *const *const usize);
+                        let cb_mid: unsafe extern "win64" fn(*mut u8, *mut u8) -> u8 =
+                            std::mem::transmute(*vtbl.add(2)); // [vtbl + 0x10]
+                        if cb_mid(node, iter) == 0 {
+                            return save_and_yield(2, node, flag_bp);
+                        }
+                        pool0 = *cb.pool0_ptr;
+                        pool1 = *cb.pool1_ptr;
+                    }
+
+                    if (obs_mask & 0x20) != 0 {
+                        anim_mt_dispatch_observers(node, &msg_post);
+                        pool0 = *cb.pool0_ptr;
+                        pool1 = *cb.pool1_ptr;
+                    }
+
+                    (cb.eval_weights)(iter, node);
+                    *node.add(0x11) = frame_tag;
+
+                    if (node_flags & 4) != 0 {
+                        let vtbl = *(node as *const *const usize);
+                        let cb_post: unsafe extern "win64" fn(*mut u8, *mut u8) =
+                            std::mem::transmute(*vtbl.add(4)); // [vtbl + 0x20]
+                        cb_post(node, iter);
+                        pool0 = *cb.pool0_ptr;
+                        pool1 = *cb.pool1_ptr;
+                    }
+
+                    // Inlined `+0x4da6f10(iter, node)` -> `+0x4da6fa0` (99% fast guard) + `+0x4da6f80`
+                    let data = *(node.add(0x28) as *const *mut u8);
+                    let owner = *(data.add(0x08) as *const *const u8);
+                    if *owner.add(0x13) >= 2 || (*(owner.add(0x16) as *const i16)) < 0 {
+                        (cb.post_finalize)(*(data.add(0x10) as *const *mut u8), owner, 0);
+                    }
+                    *data.add(0x18) = 1;
+                    if *node.add(0x14) == 0x26 && *(node.add(0x54) as *const u32) != 0 {
+                        (cb.node26_post)(iter, node);
+                    }
+                    let w_cnt = *(iter.add(0x28) as *const u16);
+                    let w_val = if w_cnt == 0 {
+                        0u64
+                    } else {
+                        let w_arr = *(iter.add(0x20) as *const *const u64);
+                        *w_arr.add((w_cnt as usize) - 1)
+                    };
+                    std::ptr::write_unaligned(data.add(0x1c) as *mut u64, w_val);
+
+                    let rc = node.add(0x0a) as *mut u16;
+                    let new_rc = (*rc).wrapping_sub(1);
+                    *rc = new_rc;
+                    if new_rc == 0 {
+                        anim_mt_destroy_node(node);
+                        pool0 = *cb.pool0_ptr;
+                        pool1 = *cb.pool1_ptr;
+                    }
+
+                    if !sib.is_null() {
+                        node = sib;
+                        phase = Phase::PreVisit;
+                        continue;
+                    }
+
+                    let top = *(iter.add(0x18) as *const *mut u8);
+                    let base_p = *(iter.add(0x10) as *const *mut u8);
+                    if top <= base_p {
+                        *(iter.add(0x08) as *mut u32) = 0;
+                        return 0;
+                    }
+                    let new_top = top.sub(0x10);
+                    *(iter.add(0x18) as *mut *mut u8) = new_top;
+                    node = *(new_top as *const *mut u8);
+                    flag_bp = *new_top.add(8);
+                    node_flags = *(node.add(0x08) as *const u16);
+                    obs_mask = *(node.add(0x16) as *const u16);
+                    phase = Phase::AfterChildren;
+                }
+            }
+        }
+    }
+}
+
+/// Replacement for `ANIM_EvaluateMotionTree` (`+0x110ed0`, 1217 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_evaluate_motion_tree(
+    iter: *mut u8,
+    desc: *mut u8,
+    out_complete: *mut u8,
+) -> u32 {
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let tls = crate::sync::current_title_tls_block();
+        let cb = MtEvalCallbacks {
+            pool0_ptr: (base + ANIM_MT_POOL0_RVA) as *const usize,
+            pool1_ptr: (base + ANIM_MT_POOL1_RVA) as *const usize,
+            tls_slot: tls.add(0x1240) as *mut *mut MtFramePool,
+            alloc_slow: anim_alloc_mt_frame_data_slow_live,
+            eval_weights: std::mem::transmute(base + ANIM_MT_EVAL_WEIGHTS_FN_RVA),
+            node26_pre: std::mem::transmute(base + ANIM_MT_NODE26_PRE_FN_RVA),
+            node26_post: std::mem::transmute(base + ANIM_MT_NODE26_POST_FN_RVA),
+            post_finalize: std::mem::transmute(base + ANIM_MT_POST_FINALIZE_FN_RVA),
+        };
+        anim_evaluate_motion_tree_inner(iter, desc, out_complete, &cb)
+    }
+}
+
+/// Testable core for `ANIM_ResetCommandBuffer` (`+0x4dd1b90`, 129 B).
+#[inline(always)]
+#[allow(dead_code)]
+unsafe fn anim_reset_command_buffer_inner(
+    buf: *mut u8,
+    free_head: unsafe extern "win64" fn(*mut u8),
+    cleanup_slot: unsafe extern "win64" fn(*mut u8),
+) {
+    unsafe {
+        let head = *(buf as *const *mut u8);
+        if !head.is_null() {
+            free_head(head);
+            *(buf as *mut u64) = 0;
+        }
+        let mut flags = *(buf.add(0x2a) as *const u16);
+        if (flags & 0x1000) != 0 {
+            let mut count = *(buf.add(0x24) as *const u16) as u32;
+            if count != 0 {
+                let cap = *(buf.add(0x28) as *const u16) as usize;
+                let used = *(buf.add(0x26) as *const u16) as usize;
+                let mut cur = (*(buf.add(0x08) as *const *mut u8)).add(cap).sub(used);
+                loop {
+                    if (*cur.add(0x0d) & 0x10) != 0 {
+                        cleanup_slot(cur);
+                    }
+                    count -= 1;
+                    if count == 0 {
+                        break;
+                    }
+                    cur = cur.add(*cur.add(0x0e) as usize);
+                }
+                flags = *(buf.add(0x2a) as *const u16);
+            }
+        }
+        *(buf.add(0x2a) as *mut u16) = flags & 0x4000;
+        std::ptr::write_unaligned(buf.add(0x10) as *mut u128, 0);
+        *(buf.add(0x20) as *mut u64) = 0;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn anim_reset_command_buffer_slow_hook(buf: *mut u8) {
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let free_head: unsafe extern "win64" fn(*mut u8) =
+            std::mem::transmute(base + ANIM_CMD_FREE_HEAD_FN_RVA);
+        let cleanup_slot: unsafe extern "win64" fn(*mut u8) =
+            std::mem::transmute(base + ANIM_CMD_CLEANUP_SLOT_FN_RVA);
+        anim_reset_command_buffer_inner(buf, free_head, cleanup_slot);
+    }
+}
+
+/// Replacement for `ANIM_ResetCommandBuffer` (`+0x4dd1b90`, 129 B):
+/// 0-byte stack frame leaf when `head == null` and no slot cleanup is needed
+/// (`(flags & 0x1000) == 0 || count == 0`), avoiding the unconditional call to
+/// `+0x4dd1c20` and 3 callee-saved register pushes.
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_reset_command_buffer(buf: *mut u8) {
+    unsafe {
+        let head = *(buf as *const *mut u8);
+        let flags = *(buf.add(0x2a) as *const u16);
+        if !head.is_null() || ((flags & 0x1000) != 0 && *(buf.add(0x24) as *const u16) != 0) {
+            anim_reset_command_buffer_slow_hook(buf);
+            return;
+        }
+        *(buf.add(0x2a) as *mut u16) = flags & 0x4000;
+        std::ptr::write_unaligned(buf.add(0x10) as *mut u128, 0);
+        *(buf.add(0x20) as *mut u64) = 0;
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
+    if let Some(tls_idx) = larp_loader::title_tls_index() {
+        MT_TLS_INDEX.store(tls_idx as usize, Relaxed);
+    }
     let targets = [
         FunctionTarget {
             name: "vic_SpatialRadiusCullAvx2",
@@ -4619,6 +5725,36 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: ANIM_BUILD_BONE_SKINNING_MATRICES_RVA,
             prologue: ANIM_BUILD_BONE_SKINNING_MATRICES_PROLOGUE,
             replacement: recomp_anim_build_bone_skinning_matrices as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_EvaluateMotionTree",
+            offset: ANIM_EVALUATE_MOTION_TREE_RVA,
+            prologue: ANIM_EVALUATE_MOTION_TREE_PROLOGUE,
+            replacement: recomp_anim_evaluate_motion_tree as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_InitMotionTreeNodeFrameData",
+            offset: ANIM_INIT_MT_NODE_FRAME_DATA_RVA,
+            prologue: ANIM_INIT_MT_NODE_FRAME_DATA_PROLOGUE,
+            replacement: recomp_anim_init_mt_node_frame_data as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_AllocMotionTreeFrameData",
+            offset: ANIM_ALLOC_MT_FRAME_DATA_RVA,
+            prologue: ANIM_ALLOC_MT_FRAME_DATA_PROLOGUE,
+            replacement: recomp_anim_alloc_mt_frame_data as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_LookupBoneChannelParams",
+            offset: ANIM_LOOKUP_BONE_CHANNEL_PARAMS_RVA,
+            prologue: ANIM_LOOKUP_BONE_CHANNEL_PARAMS_PROLOGUE,
+            replacement: recomp_anim_lookup_bone_channel_params as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_ResetCommandBuffer",
+            offset: ANIM_RESET_COMMAND_BUFFER_RVA,
+            prologue: ANIM_RESET_COMMAND_BUFFER_PROLOGUE,
+            replacement: recomp_anim_reset_command_buffer as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
@@ -5852,6 +6988,248 @@ mod tests {
         let exp2 = [0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 9.0];
         for k in 0..12 {
             assert!((out_f32[24 + k] - exp2[k]).abs() < 1e-5, "bone 2[{k}]: got {} exp {}", out_f32[24 + k], exp2[k]);
+        }
+    }
+
+    #[test]
+    fn anim_alloc_mt_frame_data_zeroes_exact_51_bytes_and_refills() {
+        let mut chunk = vec![0xaau8; 0x88 * 4];
+        let mut pool = MtFramePool { ptr: chunk.as_mut_ptr(), used: 0, cap: 2 };
+        let mut tls_slot: *mut MtFramePool = &mut pool;
+        static SLOW_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        unsafe fn fake_slow(slot: *mut *mut MtFramePool) -> *mut u8 {
+            SLOW_HITS.fetch_add(1, Relaxed);
+            unsafe {
+                let p = *slot;
+                (*p).cap = 4;
+                let s = (*p).ptr.add((*p).used as usize * 0x88);
+                anim_zero_mt_frame_slot(s);
+                (*p).used += 1;
+                s
+            }
+        }
+        unsafe {
+            let s0 = anim_alloc_mt_frame_data_fast(&mut tls_slot, fake_slow);
+            assert_eq!(s0, chunk.as_mut_ptr());
+            assert_eq!(pool.used, 1);
+            assert_eq!(SLOW_HITS.load(Relaxed), 0);
+            // Exact bytes zeroed: [0x00..0x19), [0x20..0x39), [0x80]; all others stay 0xaa.
+            for i in 0..0x88 {
+                let expect = if i < 0x19 || (0x20..0x39).contains(&i) || i == 0x80 { 0x00 } else { 0xaa };
+                assert_eq!(chunk[i], expect, "byte {i:#x}");
+            }
+            let s1 = anim_alloc_mt_frame_data_fast(&mut tls_slot, fake_slow);
+            assert_eq!(s1, chunk.as_mut_ptr().add(0x88));
+            assert_eq!(SLOW_HITS.load(Relaxed), 0);
+            // 3rd alloc hits cap == 2 -> invokes slow path.
+            let s2 = anim_alloc_mt_frame_data_fast(&mut tls_slot, fake_slow);
+            assert_eq!(s2, chunk.as_mut_ptr().add(0x88 * 2));
+            assert_eq!(SLOW_HITS.load(Relaxed), 1);
+            assert_eq!(pool.used, 3);
+        }
+    }
+
+    #[test]
+    fn anim_lookup_bone_channel_params_covers_all_six_branches() {
+        // Set up synthetic table for indices 0..5.
+        let mut tbl = vec![0u8; 5 * 24];
+        let mut group = vec![0u8; 128];
+        let mut base0 = vec![0u8; 64];
+        let mut arr16 = [0u32; 8];
+        let mut arr32 = [0u32; 16];
+        arr16[1] = 0x1111_0004;
+        arr16[2] = 0x2222_0008;
+        arr32[1] = 0x3333_0004;
+        arr32[2] = 0x4444_0008;
+        arr32[3] = 0x5555_000c;
+        arr32[4] = 0x6666_0010;
+        arr32[5] = 0x7777_0014;
+        arr32[7] = 0x8888_001c;
+        unsafe {
+            *(group.as_mut_ptr().add(0x08) as *mut *const u8) = arr16.as_ptr() as *const u8;
+            *(group.as_mut_ptr().add(0x18) as *mut *const u8) = arr32.as_ptr() as *const u8;
+            *(base0.as_mut_ptr().add(0x08) as *mut *const u8) = group.as_ptr();
+        }
+        // idx 0: flags = 0 (inactive)
+        tbl[0x14] = 0x00;
+        // idx 1: flags = 0x03 ((flags & 6) == 2 -> arr16 path)
+        tbl[24 + 0x14] = 0x03;
+        // idx 2: flags = 0x07 (flags & 6 == 6 != 2, flags & 2 != 0 -> arr32 v4/vc, out_d=0)
+        tbl[48 + 0x14] = 0x07;
+        // idx 3: flags = 0x09 (flags & 2 == 0, flags & 8 != 0 -> 1.0f, vc/vc, v14, v1c)
+        tbl[72 + 0x14] = 0x09;
+        // idx 4: flags = 0x01 (full 6 fields from arr32)
+        tbl[96 + 0x14] = 0x01;
+
+        let run = |idx: u32| -> [u32; 6] {
+            let mut o = [0xdead_beefu32; 6];
+            unsafe {
+                anim_lookup_bone_channel_params_inner(
+                    5,
+                    tbl.as_ptr(),
+                    base0.as_ptr(),
+                    idx,
+                    &mut o[0],
+                    &mut o[1],
+                    &mut o[2],
+                    &mut o[3],
+                    &mut o[4],
+                    &mut o[5],
+                );
+            }
+            o
+        };
+        // Out of range: out_f untouched!
+        assert_eq!(run(5), [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0xdead_beef]);
+        // Inactive
+        assert_eq!(run(0), [0, 0, 0, 0, 0, 0]);
+        // (flags & 6) == 2
+        assert_eq!(run(1), [0x1111_0004, 0x1111_0004, 0, 0, 0x2222_0008, 0x2222_0008]);
+        // flags & 6 == 6, flags & 2 != 0
+        assert_eq!(run(2), [0x3333_0004, 0x3333_0004, 0x7777_0014, 0, 0x5555_000c, 0x5555_000c]);
+        // flags & 8 != 0
+        assert_eq!(run(3), [0x3f80_0000, 0x3f80_0000, 0x7777_0014, 0x8888_001c, 0x5555_000c, 0x5555_000c]);
+        // Default full 6-field read
+        assert_eq!(run(4), [0x3333_0004, 0x4444_0008, 0x7777_0014, 0x8888_001c, 0x5555_000c, 0x6666_0010]);
+    }
+
+    #[test]
+    fn anim_evaluate_motion_tree_traverses_children_siblings_and_collects() {
+        // Node pool: 3 nodes at offsets 0x80 (root), 0x100 (child0), 0x180 (child1).
+        let mut pool0_mem = vec![0u8; 0x300];
+        let pool0_base = pool0_mem.as_mut_ptr() as usize;
+        let pool1_base = pool0_base;
+        #[repr(C, align(16))]
+        struct Aligned<const N: usize>([u8; N]);
+        let mut node_data = [Aligned([0u8; 0x40]), Aligned([0u8; 0x40]), Aligned([0u8; 0x40])];
+        let mut fchunk = vec![0u8; 0x88 * 8];
+        let mut fpool = MtFramePool { ptr: fchunk.as_mut_ptr(), used: 0, cap: 8 };
+        let mut tls_slot: *mut MtFramePool = &mut fpool;
+
+        static EVAL_ORDER: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        extern "win64" fn fake_eval(_iter: *mut u8, node: *mut u8) {
+            unsafe {
+                let tag = *node.add(0x15);
+                EVAL_ORDER.lock().unwrap().push(tag);
+                // Mark child frame slot active (`[fslot+0x14] & 0x7fff != 0`) for child0, inactive for child1.
+                let data = *(node.add(0x28) as *const *mut u8);
+                let fslot = *(data.add(0x10) as *const *mut u8);
+                if tag == 1 {
+                    *(fslot.add(0x14) as *mut u32) = 1;
+                }
+            }
+        }
+        extern "win64" fn noop2(_a: *mut u8, _b: *mut u8) {}
+        extern "win64" fn noop3(_a: *mut u8, _b: *const u8, _c: u8) {}
+        unsafe fn panic_slow(_: *mut *mut MtFramePool) -> *mut u8 {
+            panic!("unexpected refill")
+        }
+
+        let r = unsafe { pool0_mem.as_mut_ptr().add(0x80) };
+        let c0 = unsafe { pool0_mem.as_mut_ptr().add(0x100) };
+        let c1 = unsafe { pool0_mem.as_mut_ptr().add(0x180) };
+        unsafe {
+            for (i, n) in [r, c0, c1].iter().enumerate() {
+                *(n.add(0x0a) as *mut u16) = 1; // keep refcount > 0 so dtor not called
+                *n.add(0x14) = 0x05; // default child collector
+                *n.add(0x15) = i as u8; // test identifier
+                *(n.add(0x28) as *mut *mut u8) = node_data[i].0.as_mut_ptr();
+                *(node_data[i].0.as_mut_ptr().add(0x08) as *mut *mut u8) = *n;
+            }
+            // root -> child0 -> sibling child1
+            *(r.add(0x18) as *mut u32) = 0x100;
+            *(c0.add(0x1c) as *mut u32) = 0x180;
+        }
+
+        let mut stack = vec![0u8; 0x200];
+        let weights: [u64; 1] = [0x1234_5678_9abc_def0];
+        let mut iter = Aligned([0u8; 0x40]);
+        let mut desc = Aligned([0u8; 0x40]);
+        let mut complete = 0u8;
+        unsafe {
+            *(stack.as_mut_ptr() as *mut *mut u8) = r;
+            *(desc.0.as_mut_ptr().add(0x08) as *mut *mut u8) = stack.as_mut_ptr();
+            *(desc.0.as_mut_ptr().add(0x18) as *mut *const u64) = weights.as_ptr();
+            *(desc.0.as_mut_ptr().add(0x20) as *mut u16) = 1;
+            *desc.0.as_mut_ptr().add(0x22) = 0x77; // frame_tag
+        }
+        EVAL_ORDER.lock().unwrap().clear();
+        let cb = MtEvalCallbacks {
+            pool0_ptr: &pool0_base,
+            pool1_ptr: &pool1_base,
+            tls_slot: &mut tls_slot,
+            alloc_slow: panic_slow,
+            eval_weights: fake_eval,
+            node26_pre: noop2,
+            node26_post: noop2,
+            post_finalize: noop3,
+        };
+        let ret = unsafe {
+            anim_evaluate_motion_tree_inner(iter.0.as_mut_ptr(), desc.0.as_mut_ptr(), &mut complete, &cb)
+        };
+        assert_eq!(ret, 0);
+        assert_eq!(complete, 1);
+        assert_eq!(*EVAL_ORDER.lock().unwrap(), vec![1, 2, 0]);
+        assert_eq!(fpool.used, 3);
+        // Root's frame slot should have collected 2 children: [child0_slot, null]
+        unsafe {
+            let root_slot = *(node_data[0].0.as_ptr().add(0x10) as *const *const u8);
+            let c0_slot = *(node_data[1].0.as_ptr().add(0x10) as *const *const u8);
+            assert_eq!(*root_slot.add(0x80), 2);
+            let collected = root_slot.add(0x40) as *const *const u8;
+            assert_eq!(*collected, c0_slot);
+            assert!((*collected.add(1)).is_null());
+            // Weights top propagated into node_data[i]+0x1c, state finished == 1.
+            assert_eq!(std::ptr::read_unaligned(node_data[0].0.as_ptr().add(0x1c) as *const u64), weights[0]);
+            assert_eq!(node_data[0].0[0x18], 1);
+        }
+    }
+
+    #[test]
+    fn anim_reset_command_buffer_handles_fast_and_cleanup_paths() {
+        static FREED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static CLEANED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        extern "win64" fn fake_free(_: *mut u8) {
+            FREED.fetch_add(1, Relaxed);
+        }
+        extern "win64" fn fake_cleanup(_: *mut u8) {
+            CLEANED.fetch_add(1, Relaxed);
+        }
+
+        // Fast path: head == null, flags = 0x4123 (no 0x1000 bit)
+        #[repr(C, align(16))]
+        struct AlignedBuf([u8; 0x30]);
+        let mut buf = AlignedBuf([0xffu8; 0x30]);
+        unsafe {
+            *(buf.0.as_mut_ptr() as *mut u64) = 0;
+            *(buf.0.as_mut_ptr().add(0x2a) as *mut u16) = 0x4123;
+            anim_reset_command_buffer_inner(buf.0.as_mut_ptr(), fake_free, fake_cleanup);
+            assert_eq!(FREED.load(Relaxed), 0);
+            assert_eq!(CLEANED.load(Relaxed), 0);
+            assert_eq!(*(buf.0.as_ptr().add(0x2a) as *const u16), 0x4000);
+            assert!(buf.0[0x10..0x28].iter().all(|&b| b == 0));
+        }
+
+        // Slow path: non-null head + 2 slots (1 with 0x10 bit set)
+        let mut backing = [0u8; 64];
+        backing[16 + 0x0d] = 0x10;
+        backing[16 + 0x0e] = 24;
+        backing[40 + 0x0d] = 0x00;
+        backing[40 + 0x0e] = 24;
+        let mut dummy_head = 0u8;
+        unsafe {
+            *(buf.0.as_mut_ptr() as *mut *mut u8) = &mut dummy_head;
+            *(buf.0.as_mut_ptr().add(0x08) as *mut *mut u8) = backing.as_mut_ptr();
+            *(buf.0.as_mut_ptr().add(0x24) as *mut u16) = 2; // count
+            *(buf.0.as_mut_ptr().add(0x26) as *mut u16) = 48; // used
+            *(buf.0.as_mut_ptr().add(0x28) as *mut u16) = 64; // cap -> start = 64 - 48 = 16
+            *(buf.0.as_mut_ptr().add(0x2a) as *mut u16) = 0x5fff;
+            anim_reset_command_buffer_inner(buf.0.as_mut_ptr(), fake_free, fake_cleanup);
+            assert_eq!(FREED.load(Relaxed), 1);
+            assert_eq!(CLEANED.load(Relaxed), 1);
+            assert_eq!(*(buf.0.as_ptr() as *const u64), 0);
+            assert_eq!(*(buf.0.as_ptr().add(0x2a) as *const u16), 0x4000);
+            assert!(buf.0[0x10..0x28].iter().all(|&b| b == 0));
         }
     }
 }
