@@ -566,6 +566,20 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
     true
 }
 
+/// Pre-classified host root SRV binding computed once at pipeline creation so
+/// `State::bind` dispatches directly without checking 6 synthetic slot ranges
+/// or chasing `Plan::direct_by_slot` / `Plan::biased` per draw.
+#[derive(Clone, Copy)]
+pub(crate) enum RootSrv {
+    Memory { param: u32 },
+    Rtas { param: u32, k: u32 },
+    Tables { param: u32 },
+    Direct { param: u32, direct: Option<larp_shader::emit::DirectConstant> },
+    Strides { param: u32 },
+    Shifts { param: u32 },
+    Title { slot: u8, param: u32, biased: bool },
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -574,6 +588,8 @@ pub(crate) struct Stage {
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
+    /// Pre-classified root SRV operations mirroring `root_srvs` for `State::bind`.
+    pub(crate) root_srv_ops: Vec<RootSrv>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
@@ -623,8 +639,6 @@ pub(crate) struct Plan {
     /// The table constant views it reads through root SRVs of their own
     /// (`direct_constants`): their entries are in no list of `tables`.
     pub(crate) direct: Vec<larp_shader::emit::DirectConstant>,
-    /// O(1) lookup table for [`Self::direct`] indexed by `root_slot - SLOT_DIRECT_BASE`.
-    pub(crate) direct_by_slot: [Option<larp_shader::emit::DirectConstant>; larp_shader::emit::MAX_DIRECT_SLOTS as usize],
 }
 
 /// One table of a [`Plan`].
@@ -746,12 +760,6 @@ impl Plan {
                 }
             })
             .collect();
-        let mut direct_by_slot = [None; larp_shader::emit::MAX_DIRECT_SLOTS as usize];
-        for &d in &host.direct_constants {
-            if larp_shader::emit::is_direct_constant_slot(d.root_slot) {
-                direct_by_slot[usize::from(d.root_slot - larp_shader::emit::SLOT_DIRECT_BASE)] = Some(d);
-            }
-        }
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -761,7 +769,6 @@ impl Plan {
             table_used,
             tables,
             direct: host.direct_constants.clone(),
-            direct_by_slot,
         }
     }
 
@@ -889,6 +896,12 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// Precomputed `stages.iter().any(|s| s.plan.lists)` so `State::bind` avoids
+    /// walking stages per draw.
+    pub(crate) has_lists: bool,
+    /// Precomputed check for the full-resolution water resolve compute shader
+    /// so `State::water_arguments` avoids per-dispatch `eq_ignore_ascii_case`.
+    pub(crate) is_water_resolve: bool,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1033,6 +1046,7 @@ impl HostPipeline {
                     user_data: hoisted_user_data[k],
                     root_cbvs: Vec::new(),
                     root_srvs: Vec::new(),
+                    root_srv_ops: Vec::new(),
                     root_uavs: Vec::new(),
                     walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
@@ -1149,6 +1163,31 @@ impl HostPipeline {
                         });
                     }
                 }
+                stage.root_srv_ops = stage
+                    .root_srvs
+                    .iter()
+                    .map(|&(slot, param)| {
+                        if slot == larp_shader::emit::SLOT_MEMORY {
+                            RootSrv::Memory { param }
+                        } else if larp_shader::emit::sites::is_rtas_slot(slot) {
+                            RootSrv::Rtas {
+                                param,
+                                k: u32::from(slot - larp_shader::emit::sites::SLOT_RTAS),
+                            }
+                        } else if slot == larp_shader::emit::SLOT_TABLES {
+                            RootSrv::Tables { param }
+                        } else if larp_shader::emit::is_direct_constant_slot(slot) {
+                            let direct = stage.plan.direct.iter().copied().find(|d| d.root_slot == slot);
+                            RootSrv::Direct { param, direct }
+                        } else if slot == larp_shader::emit::SLOT_STRIDES {
+                            RootSrv::Strides { param }
+                        } else if slot == larp_shader::emit::SLOT_SHIFTS {
+                            RootSrv::Shifts { param }
+                        } else {
+                            RootSrv::Title { slot, param, biased: stage.plan.biased(slot) }
+                        }
+                    })
+                    .collect();
                 places.extend(super::samplers::places(&host.device, &t.static_samplers));
                 for (n, s) in t.static_samplers.iter().enumerate() {
                     samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -1285,6 +1324,10 @@ impl HostPipeline {
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let has_lists = bound.iter().any(|s| s.plan.lists);
+            let is_water_resolve = bound
+                .first()
+                .is_some_and(|s| s.shader.hash.eq_ignore_ascii_case(crate::draw::water::RESOLVE));
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
@@ -1305,6 +1348,8 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                has_lists,
+                is_water_resolve,
             });
         }
         let Some(g) = g else {
@@ -1367,6 +1412,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let has_lists = bound.iter().any(|s| s.plan.lists);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -1387,6 +1433,8 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                has_lists,
+                is_water_resolve: false,
             });
         }
 
@@ -1528,6 +1576,7 @@ impl HostPipeline {
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
+        let has_lists = bound.iter().any(|s| s.plan.lists);
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
@@ -1553,6 +1602,8 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            has_lists,
+            is_water_resolve: false,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
