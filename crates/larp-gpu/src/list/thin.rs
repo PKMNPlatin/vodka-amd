@@ -2123,6 +2123,29 @@ fn translate_with_mode(
                     state_mut!().dispatch_mesh(host, x);
                 }
             }
+            op if op == Plain::EXECUTE_INDIRECT as u64 => {
+                if let Some(host) = unsafe { (*back_ptr).host.as_ref() } {
+                    let signature: This = Word::unword(w.first().copied().unwrap_or(0));
+                    let max: u32 = Word::unword(w.get(1).copied().unwrap_or(0));
+                    let arguments: This = Word::unword(w.get(2).copied().unwrap_or(0));
+                    let offset: u64 = Word::unword(w.get(3).copied().unwrap_or(0));
+                    let count: This = Word::unword(w.get(4).copied().unwrap_or(0));
+                    let count_offset: u64 = Word::unword(w.get(5).copied().unwrap_or(0));
+                    super::execute_indirect_locked(
+                        host,
+                        state_mut!(),
+                        signature,
+                        max,
+                        arguments,
+                        offset,
+                        count,
+                        count_offset,
+                    );
+                } else {
+                    state_guard = None;
+                    run_plain(op, list, w);
+                }
+            }
             op if op == Plain::TOPOLOGY as u64 => {
                 if let Some(host) = unsafe { (*back_ptr).host.as_ref() } {
                     state_mut!().set_topology(host, w.first().copied().unwrap_or(0) as u32);

@@ -2521,6 +2521,40 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    execute_indirect_with(signature, max, arguments, offset, count, count_offset, |run| {
+        with_state(this, run);
+    });
+}
+
+/// Executes an indirect draw/dispatch directly on an already-locked
+/// `(HostList, draw::State)` pair, avoiding `Mutex::lock`/`unlock` churn inside
+/// `thin::translate_with_mode`.
+#[inline]
+pub(super) fn execute_indirect_locked(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    execute_indirect_with(signature, max, arguments, offset, count, count_offset, |run| {
+        run(list, state);
+    });
+}
+
+#[inline]
+fn execute_indirect_with(
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+    with: impl FnOnce(&mut dyn FnMut(&crate::host::HostList, &mut crate::draw::State)),
+) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -2541,7 +2575,7 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         let spec = (kind, stride, max);
-        let records = source
+        let mut records = source
             .filter(|_| count.is_null() || counter.is_some())
             .and_then(|src| crate::indirect::records(spec, src, counter));
         // A valid zero-count command reads no argument records and cannot
@@ -2557,16 +2591,32 @@ extern "system" fn execute_indirect(
                 counter.map(|b| b.width),
             ));
         }
-        with_state(this, |list, s| {
-            ran = records.is_some_and(|r| s.execute_indirect(list, spec, r));
+        let mut run = |list: &crate::host::HostList, s: &mut crate::draw::State| {
+            ran = records.take().is_some_and(|r| s.execute_indirect(list, spec, r));
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
-        });
+        };
+        with(&mut run);
     }
     if ran {
         return;
     }
+    execute_indirect_dropped(signature, stride, args, max, source, count, offset);
+}
+
+#[cold]
+#[inline(never)]
+fn execute_indirect_dropped(
+    signature: This,
+    stride: u32,
+    args: &[[u32; 4]],
+    max: u32,
+    source: Option<crate::indirect::Buffer>,
+    count: This,
+    offset: u64,
+) {
+    let _ = offset;
     #[cfg(feature = "diagnostics")]
     if !matches!(args, [[_, ..]]) {
         crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
