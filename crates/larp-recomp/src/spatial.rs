@@ -152,7 +152,8 @@ unsafe fn spatial_radius_cull_avx2(
     use std::arch::x86_64::{
         _CMP_LE_OQ, _mm256_add_epi32, _mm256_and_ps, _mm256_castsi256_ps, _mm256_cmp_ps,
         _mm256_cmpgt_epi32, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_movemask_ps, _mm256_mul_ps,
-        _mm256_set_epi32, _mm256_set1_epi32, _mm256_set1_ps, _mm256_storeu_ps, _mm256_sub_ps,
+        _mm256_or_ps, _mm256_set_epi32, _mm256_set1_epi32, _mm256_set1_ps, _mm256_storeu_ps,
+        _mm256_sub_ps,
     };
 
     let xs = grid.xs;
@@ -163,17 +164,78 @@ unsafe fn spatial_radius_cull_avx2(
     let cx = _mm256_set1_ps(center[0]);
     let cy = _mm256_set1_ps(center[1]);
     let cz = _mm256_set1_ps(center[2]);
-    let v_count = _mm256_set1_epi32(grid.count);
-    let step8 = _mm256_set1_epi32(8);
 
-    let mut elem_off = (start_chunk as usize) << 3;
-    let mut v_idx = _mm256_add_epi32(
-        _mm256_set1_epi32((start_chunk.wrapping_mul(8)) as i32),
-        _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0),
-    );
+    let mut chunk = start_chunk;
+    let mut elem_off = (chunk as usize) << 3;
 
-    let mut rem = end_chunk - start_chunk;
-    while rem != 0 {
+    // Fast path for interior full chunks where all 8 lanes are strictly < grid.count:
+    // skip per-chunk `v_count`/`v_idx` vector comparisons and unroll 2× (16 entities
+    // per iteration) with a combined `_mm256_or_ps` non-zero check.
+    let full_chunks = (grid.count.max(0) as u32) >> 3;
+    let full_end = end_chunk.min(full_chunks);
+
+    while chunk + 2 <= full_end {
+        let vx0 = unsafe { _mm256_loadu_ps(xs.add(elem_off)) };
+        let vy0 = unsafe { _mm256_loadu_ps(ys.add(elem_off)) };
+        let vz0 = unsafe { _mm256_loadu_ps(zs.add(elem_off)) };
+        let vr0 = unsafe { _mm256_loadu_ps(r_sq_ptr.add(elem_off)) };
+
+        let vx1 = unsafe { _mm256_loadu_ps(xs.add(elem_off + 8)) };
+        let vy1 = unsafe { _mm256_loadu_ps(ys.add(elem_off + 8)) };
+        let vz1 = unsafe { _mm256_loadu_ps(zs.add(elem_off + 8)) };
+        let vr1 = unsafe { _mm256_loadu_ps(r_sq_ptr.add(elem_off + 8)) };
+
+        let dx0 = _mm256_sub_ps(vx0, cx);
+        let dy0 = _mm256_sub_ps(vy0, cy);
+        let dz0 = _mm256_sub_ps(vz0, cz);
+        let d2_0 = _mm256_fmadd_ps(dz0, dz0, _mm256_fmadd_ps(dy0, dy0, _mm256_mul_ps(dx0, dx0)));
+
+        let dx1 = _mm256_sub_ps(vx1, cx);
+        let dy1 = _mm256_sub_ps(vy1, cy);
+        let dz1 = _mm256_sub_ps(vz1, cz);
+        let d2_1 = _mm256_fmadd_ps(dz1, dz1, _mm256_fmadd_ps(dy1, dy1, _mm256_mul_ps(dx1, dx1)));
+
+        let m0 = _mm256_cmp_ps::<_CMP_LE_OQ>(d2_0, vr0);
+        let m1 = _mm256_cmp_ps::<_CMP_LE_OQ>(d2_1, vr1);
+
+        if _mm256_movemask_ps(_mm256_or_ps(m0, m1)) != 0 {
+            let mut mask0 = _mm256_movemask_ps(m0) as u32;
+            if mask0 != 0 {
+                let mut d2_arr = [0.0f32; 8];
+                unsafe { _mm256_storeu_ps(d2_arr.as_mut_ptr(), d2_0) };
+                let base_idx = elem_off as u32;
+                while mask0 != 0 {
+                    let lane = mask0.trailing_zeros() as usize;
+                    mask0 &= mask0 - 1;
+                    unsafe {
+                        *out_indices.add(out_pos as usize) = base_idx.wrapping_add(lane as u32);
+                        *out_dist_sq.add(out_pos as usize) = *d2_arr.get_unchecked(lane);
+                    }
+                    out_pos = out_pos.wrapping_add(1);
+                }
+            }
+            let mut mask1 = _mm256_movemask_ps(m1) as u32;
+            if mask1 != 0 {
+                let mut d2_arr = [0.0f32; 8];
+                unsafe { _mm256_storeu_ps(d2_arr.as_mut_ptr(), d2_1) };
+                let base_idx = (elem_off + 8) as u32;
+                while mask1 != 0 {
+                    let lane = mask1.trailing_zeros() as usize;
+                    mask1 &= mask1 - 1;
+                    unsafe {
+                        *out_indices.add(out_pos as usize) = base_idx.wrapping_add(lane as u32);
+                        *out_dist_sq.add(out_pos as usize) = *d2_arr.get_unchecked(lane);
+                    }
+                    out_pos = out_pos.wrapping_add(1);
+                }
+            }
+        }
+
+        chunk += 2;
+        elem_off += 16;
+    }
+
+    if chunk < full_end {
         let vx = unsafe { _mm256_loadu_ps(xs.add(elem_off)) };
         let vy = unsafe { _mm256_loadu_ps(ys.add(elem_off)) };
         let vz = unsafe { _mm256_loadu_ps(zs.add(elem_off)) };
@@ -182,13 +244,9 @@ unsafe fn spatial_radius_cull_avx2(
         let dx = _mm256_sub_ps(vx, cx);
         let dy = _mm256_sub_ps(vy, cy);
         let dz = _mm256_sub_ps(vz, cz);
-
         let d2 = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
 
-        let m_rad = _mm256_cmp_ps::<_CMP_LE_OQ>(d2, vr);
-        let m_cnt = _mm256_castsi256_ps(_mm256_cmpgt_epi32(v_count, v_idx));
-        let mut mask = _mm256_movemask_ps(_mm256_and_ps(m_cnt, m_rad)) as u32;
-
+        let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(d2, vr)) as u32;
         if mask != 0 {
             let mut d2_arr = [0.0f32; 8];
             unsafe { _mm256_storeu_ps(d2_arr.as_mut_ptr(), d2) };
@@ -203,10 +261,53 @@ unsafe fn spatial_radius_cull_avx2(
                 out_pos = out_pos.wrapping_add(1);
             }
         }
-
+        chunk += 1;
         elem_off += 8;
-        v_idx = _mm256_add_epi32(v_idx, step8);
-        rem -= 1;
+    }
+
+    if chunk < end_chunk {
+        let v_count = _mm256_set1_epi32(grid.count);
+        let step8 = _mm256_set1_epi32(8);
+        let mut v_idx = _mm256_add_epi32(
+            _mm256_set1_epi32((chunk.wrapping_mul(8)) as i32),
+            _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0),
+        );
+        let mut rem = end_chunk - chunk;
+        while rem != 0 {
+            let vx = unsafe { _mm256_loadu_ps(xs.add(elem_off)) };
+            let vy = unsafe { _mm256_loadu_ps(ys.add(elem_off)) };
+            let vz = unsafe { _mm256_loadu_ps(zs.add(elem_off)) };
+            let vr = unsafe { _mm256_loadu_ps(r_sq_ptr.add(elem_off)) };
+
+            let dx = _mm256_sub_ps(vx, cx);
+            let dy = _mm256_sub_ps(vy, cy);
+            let dz = _mm256_sub_ps(vz, cz);
+
+            let d2 = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
+
+            let m_rad = _mm256_cmp_ps::<_CMP_LE_OQ>(d2, vr);
+            let m_cnt = _mm256_castsi256_ps(_mm256_cmpgt_epi32(v_count, v_idx));
+            let mut mask = _mm256_movemask_ps(_mm256_and_ps(m_cnt, m_rad)) as u32;
+
+            if mask != 0 {
+                let mut d2_arr = [0.0f32; 8];
+                unsafe { _mm256_storeu_ps(d2_arr.as_mut_ptr(), d2) };
+                let base_idx = elem_off as u32;
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    unsafe {
+                        *out_indices.add(out_pos as usize) = base_idx.wrapping_add(lane as u32);
+                        *out_dist_sq.add(out_pos as usize) = *d2_arr.get_unchecked(lane);
+                    }
+                    out_pos = out_pos.wrapping_add(1);
+                }
+            }
+
+            elem_off += 8;
+            v_idx = _mm256_add_epi32(v_idx, step8);
+            rem -= 1;
+        }
     }
 
     out_pos
@@ -259,7 +360,11 @@ pub extern "win64" fn recomp_spatial_radius_cull(
     unsafe {
         let g = &*grid;
         let c = *center;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f")))]
+        {
+            return spatial_radius_cull_avx2(out_indices, out_dist_sq, dst_base_idx, g, start_chunk, end_chunk, c);
+        }
+        #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f")))))]
         {
             if std::arch::is_x86_feature_detected!("avx512f") {
                 return spatial_radius_cull_avx512(
@@ -286,6 +391,7 @@ pub extern "win64" fn recomp_spatial_radius_cull(
                 );
             }
         }
+        #[allow(unreachable_code)]
         spatial_radius_cull_scalar(out_indices, out_dist_sq, dst_base_idx, g, start_chunk, end_chunk, c)
     }
 }
