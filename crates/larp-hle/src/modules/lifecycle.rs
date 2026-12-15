@@ -332,8 +332,14 @@ pub fn flush_pgo() {
         }
         unsafe extern "C" {
             fn __llvm_profile_write_file() -> i32;
+            fn __llvm_profile_reset_counters();
         }
         let rc = unsafe { __llvm_profile_write_file() };
+        if rc == 0 {
+            // Online `%m` merge mode adds in-memory counters to the on-disk
+            // file on every write; resetting avoids compounding earlier ticks.
+            unsafe { __llvm_profile_reset_counters() };
+        }
         tracing::info!(rc, "pgo: flushed LLVM profile counters");
     }
 }
