@@ -142,6 +142,7 @@ std::arch::global_asm!(
     "larp_read_in_place_avx2_at:",
     "4:",
     "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 320]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
