@@ -324,7 +324,7 @@ pub struct Applied {
     pub alloc_replaced: usize,
     /// LOD scale & multiplier functions replaced (out of 2).
     pub lod_replaced: usize,
-    /// Spatial/crowd/visibility/math/audio kernels replaced (out of 15).
+    /// Spatial/crowd/visibility/math/audio/anim/occl kernels replaced (out of 23).
     pub spatial_replaced: usize,
     /// Core RAGE runtime helpers replaced (out of 11).
     pub core_rt_replaced: usize,
@@ -820,7 +820,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { spatial::apply(base, size, &mut pool) };
         applied.spatial_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [spatial]: {replaced} of 15 SIMD spatial/crowd/visibility/math/audio functions replaced in Rust");
+            println!("surgical recomp [spatial]: {replaced} of 23 SIMD spatial/crowd/anim/occl/audio functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [spatial]: active");
         }
     }
@@ -1108,6 +1108,27 @@ mod tests {
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
             ("vic_SpatialRadiusCullAvx2", spatial::SPATIAL_RADIUS_CULL_RVA, spatial::SPATIAL_RADIUS_CULL_PROLOGUE),
             ("CULL_AdvanceSpatialGridIterator", spatial::ADVANCE_SPATIAL_GRID_ITER_RVA, spatial::ADVANCE_SPATIAL_GRID_ITER_PROLOGUE),
+            ("MATH_BarycentricBasisSearch", spatial::BARYCENTRIC_BASIS_SEARCH_RVA, spatial::BARYCENTRIC_BASIS_SEARCH_PROLOGUE),
+            ("MATH_AccumBarycentricWeights", spatial::ACCUM_BARYCENTRIC_WEIGHTS_RVA, spatial::ACCUM_BARYCENTRIC_WEIGHTS_PROLOGUE),
+            ("OBJ_DispatchMaskedChildren", spatial::DISPATCH_MASKED_CHILDREN_RVA, spatial::DISPATCH_MASKED_CHILDREN_PROLOGUE),
+            ("CROWD_CollectVisBuckets", spatial::COLLECT_CROWD_VIS_BUCKETS_RVA, spatial::COLLECT_CROWD_VIS_BUCKETS_PROLOGUE),
+            ("HASH_ClearBucketTable", spatial::HASH_CLEAR_BUCKET_TABLE_RVA, spatial::HASH_CLEAR_BUCKET_TABLE_PROLOGUE),
+            ("MATH_EvalQuadBezierCurve", spatial::EVAL_QUAD_BEZIER_CURVE_RVA, spatial::EVAL_QUAD_BEZIER_CURVE_PROLOGUE),
+            ("POOL_FreeHandleChain", spatial::POOL_FREE_HANDLE_CHAIN_RVA, spatial::POOL_FREE_HANDLE_CHAIN_PROLOGUE),
+            ("AUDIO_EnvelopeFollow256", spatial::AUDIO_ENVELOPE_FOLLOW_256_RVA, spatial::AUDIO_ENVELOPE_FOLLOW_256_PROLOGUE),
+            ("VIS_MarkEntityVisBitflags", spatial::VIS_MARK_ENTITY_BITFLAGS_RVA, spatial::VIS_MARK_ENTITY_BITFLAGS_PROLOGUE),
+            ("SPATIAL_GridSphereSlabTest", spatial::SPATIAL_GRID_SPHERE_SLAB_TEST_RVA, spatial::SPATIAL_GRID_SPHERE_SLAB_TEST_PROLOGUE),
+            ("STREAM_FindSlotInBucket28", spatial::STREAM_FIND_SLOT_BUCKET28_RVA, spatial::STREAM_FIND_SLOT_BUCKET28_PROLOGUE),
+            ("AUDIO_BiquadCascade256", spatial::AUDIO_BIQUAD_CASCADE_256_RVA, spatial::AUDIO_BIQUAD_CASCADE_256_PROLOGUE),
+            ("VIS_CheckEntityConeVis", spatial::VIS_CHECK_ENTITY_CONE_RVA, spatial::VIS_CHECK_ENTITY_CONE_PROLOGUE),
+            ("GFX_UploadDynamicSrvBuffer", spatial::GFX_UPLOAD_DYNAMIC_SRV_RVA, spatial::GFX_UPLOAD_DYNAMIC_SRV_PROLOGUE),
+            ("ANIM_UpdateSingleBoneWorldTransform", spatial::ANIM_UPDATE_SINGLE_BONE_WORLD_RVA, spatial::ANIM_UPDATE_SINGLE_BONE_WORLD_PROLOGUE),
+            ("ANIM_ComputeBoneDeltaQuatTransform", spatial::ANIM_COMPUTE_BONE_DELTA_QTS_RVA, spatial::ANIM_COMPUTE_BONE_DELTA_QTS_PROLOGUE),
+            ("ANIM_UpdateBoneChainTransforms", spatial::ANIM_UPDATE_BONE_CHAIN_RVA, spatial::ANIM_UPDATE_BONE_CHAIN_PROLOGUE),
+            ("ANIM_ComposeRelativeBoneQuatTransform", spatial::ANIM_COMPOSE_RELATIVE_BONE_QTS_RVA, spatial::ANIM_COMPOSE_RELATIVE_BONE_QTS_PROLOGUE),
+            ("OCCL_BinRasterTriangle", spatial::OCCL_BIN_RASTER_TRIANGLE_RVA, spatial::OCCL_BIN_RASTER_TRIANGLE_PROLOGUE),
+            ("JOB_WorkStealEntityVFuncLoop", spatial::JOB_WORK_STEAL_ENTITY_VFUNC_RVA, spatial::JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE),
+            ("ANIM_DecompressQuantizedChannels", spatial::ANIM_DECOMPRESS_QUANTIZED_CHANNELS_RVA, spatial::ANIM_DECOMPRESS_QUANTIZED_CHANNELS_PROLOGUE),
             ("RAGE_SetTlsBitsetPlaneFlags", core_rt::SET_TLS_BITSET_PLANE_FLAGS_RVA, core_rt::SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE),
             ("RAGE_PushAndCopyFivePlaneBitset", core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA, core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE),
             ("RAGE_ClearFivePlaneBitsetArray", core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA, core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_PROLOGUE),

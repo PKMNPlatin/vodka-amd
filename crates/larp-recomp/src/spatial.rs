@@ -51,6 +51,37 @@ pub const STREAM_FIND_SLOT_BUCKET28_RVA: usize = 0x4e4_f4f0;
 pub const AUDIO_BIQUAD_CASCADE_256_RVA: usize = 0x4dc_cdd0;
 /// Image RVA of `VIS_CheckEntityConeVis` (`0x144e7d1b0 - 0x140000000`).
 pub const VIS_CHECK_ENTITY_CONE_RVA: usize = 0x4e7_d1b0;
+/// Image RVA of `GFX_UploadDynamicSrvBuffer` (`0x144d9f200 - 0x140000000`).
+pub const GFX_UPLOAD_DYNAMIC_SRV_RVA: usize = 0x4d9_f200;
+/// Image RVA of `ANIM_UpdateSingleBoneWorldTransform` (`0x144da4e20 - 0x140000000`).
+pub const ANIM_UPDATE_SINGLE_BONE_WORLD_RVA: usize = 0x4da_4e20;
+/// Image RVA of `ANIM_ComputeBoneDeltaQuatTransform` (`0x144da50b0 - 0x140000000`).
+pub const ANIM_COMPUTE_BONE_DELTA_QTS_RVA: usize = 0x4da_50b0;
+/// Image RVA of `ANIM_UpdateBoneChainTransforms` (`0x144da5740 - 0x140000000`).
+pub const ANIM_UPDATE_BONE_CHAIN_RVA: usize = 0x4da_5740;
+/// Image RVA of `ANIM_ComposeRelativeBoneQuatTransform` (`0x144da5ae0 - 0x140000000`).
+pub const ANIM_COMPOSE_RELATIVE_BONE_QTS_RVA: usize = 0x4da_5ae0;
+/// Image RVA of `OCCL_BinRasterTriangle` (`0x144de98b0 - 0x140000000`).
+pub const OCCL_BIN_RASTER_TRIANGLE_RVA: usize = 0x4de_98b0;
+/// Image RVA of `JOB_WorkStealEntityVFuncLoop` (`0x144eea9a0 - 0x140000000`).
+pub const JOB_WORK_STEAL_ENTITY_VFUNC_RVA: usize = 0x4ee_a9a0;
+/// Image RVA of `ANIM_DecompressQuantizedChannels` (`0x144f3c8c0 - 0x140000000`).
+pub const ANIM_DECOMPRESS_QUANTIZED_CHANNELS_RVA: usize = 0x4f3_c8c0;
+
+const GFX_RING_ALLOC_FN_RVA: usize = 0x4d9_f3e0;
+const GFX_BIND_RING_SRV_FN_RVA: usize = 0x000_4430;
+const GFX_GPU_VA_BASE_RVA: usize = 0x9e1_dac0;
+const GFX_GPU_VA_SIZE_RVA: usize = 0x9e1_dac8;
+const GFX_GPU_VA_MAP_RVA: usize = 0x9e1_dad0;
+const GFX_D3D12_DEVICE_RVA: usize = 0x875_9d00;
+
+const OCCL_SMALL_TRI_COVERAGE_FN_RVA: usize = 0x4de_9f00;
+
+const JOB_WS_PARAM_U32_RVA: usize = 0x77a_e494;
+const JOB_WS_ENTRIES_PTR_RVA: usize = 0x77a_e168;
+const JOB_WS_FAST_FN_A_RVA: usize = 0x007_92d0;
+const JOB_WS_FAST_FN_B_RVA: usize = 0x008_eee0;
+const JOB_WS_FAST_FN_C_RVA: usize = 0x4ee_aa70;
 
 const GRID_SPHERE_INNER_FN_RVA: usize = 0x4e9_a6d0;
 const VIS_CONE_DEFAULT_SPHERE_FN_RVA: usize = 0x4e7_d3e0;
@@ -150,6 +181,46 @@ pub(crate) const AUDIO_BIQUAD_CASCADE_256_PROLOGUE: &[u8] = &[
 pub(crate) const VIS_CHECK_ENTITY_CONE_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60, 0xc5, 0x78, 0x29, 0x44, 0x24,
     0x50, 0xc5, 0xf8, 0x29, 0x7c, 0x24, 0x40, 0xc5,
+];
+
+pub(crate) const GFX_UPLOAD_DYNAMIC_SRV_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec,
+    0x98, 0x00,
+];
+
+pub(crate) const ANIM_UPDATE_SINGLE_BONE_WORLD_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec,
+    0xd8, 0x00, 0x00, 0x00,
+];
+
+pub(crate) const ANIM_COMPUTE_BONE_DELTA_QTS_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00, 0xc5,
+    0x78, 0x29, 0xbc, 0x24,
+];
+
+pub(crate) const ANIM_UPDATE_BONE_CHAIN_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81,
+];
+
+pub(crate) const ANIM_COMPOSE_RELATIVE_BONE_QTS_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x81, 0xec, 0xa8, 0x00, 0x00, 0x00, 0xc5, 0x78, 0x29,
+    0xbc, 0x24,
+];
+
+pub(crate) const OCCL_BIN_RASTER_TRIANGLE_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x81, 0xec, 0x38, 0x01, 0x00, 0x00, 0xc5, 0x78, 0x29,
+    0xbc, 0x24,
+];
+
+pub(crate) const JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec,
+    0x28, 0xb8,
+];
+
+pub(crate) const ANIM_DECOMPRESS_QUANTIZED_CHANNELS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83,
 ];
 
 const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
@@ -2004,6 +2075,1451 @@ pub extern "win64" fn recomp_vis_check_entity_cone(
     }
 }
 
+// ============================================================================
+// Batch 4 — 3-minute 2.17M-sample dense-crowd simulation & graphics kernels
+// ============================================================================
+
+/// Helper for `GFX_UploadDynamicSrvBuffer`: builds the 52-byte D3D12 resource
+/// desc and 64-byte Scarlett extended SRV desc using the compile-time constants
+/// for format `0x27` (`32 bits / 8 = 4` bytes/elem -> `size >> 2`, format-id
+/// `22`), eliminating two `.rdata` table-lookup calls and a 64-bit `div rcx`
+/// that accounted for 49.5% of the function's samples.
+#[inline(always)]
+fn build_dynamic_srv_descs(byte_size: usize, gpu_va: u64) -> ([u32; 13], [u32; 16]) {
+    let w_lo = byte_size as u32;
+    let w_hi = (byte_size as u64 >> 32) as u32;
+    // D3D12_RESOURCE_DESC (52 bytes): Dimension=1 (BUFFER), Alignment=0, Width=byte_size,
+    // Height=1, DepthOrArraySize=1, MipLevels=1, Format=0, SampleDesc=(1,0), Layout=1, Flags=0.
+    let res_desc: [u32; 13] = [
+        1,
+        0,
+        0,
+        0,
+        w_lo,
+        w_hi,
+        1,
+        0x0001_0001,
+        0,
+        1,
+        0,
+        1,
+        0,
+    ];
+    // Scarlett extended SRV desc (64 bytes): Format=0x27, ViewDimension=1,
+    // Shader4ComponentMapping=0x1688, FirstElement=0, NumElements=byte_size/4,
+    // StructureByteStride=0, Flags=1, GpuVA=gpu_va, FormatId=22 (0x16).
+    let srv_desc: [u32; 16] = [
+        0x27,
+        1,
+        0x1688,
+        0,
+        0,
+        0,
+        (byte_size >> 2) as u32,
+        0,
+        1,
+        0,
+        gpu_va as u32,
+        (gpu_va >> 32) as u32,
+        22,
+        0,
+        0,
+        0,
+    ];
+    (res_desc, srv_desc)
+}
+
+/// Replacement for `GFX_UploadDynamicSrvBuffer` (`+0x4d9f200`, 434 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_gfx_upload_dynamic_srv_buffer(
+    ctx_plus: *mut u8,
+    slot_idx: usize,
+    src_ptr: *const u8,
+    byte_size: usize,
+) -> *mut u8 {
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let ctx = ctx_plus.sub(0x12780);
+
+        let ring_alloc: unsafe extern "win64" fn(*mut u8, u32, u32) -> *mut u8 =
+            std::mem::transmute(base + GFX_RING_ALLOC_FN_RVA);
+        let dst = ring_alloc(ctx, byte_size as u32, 16);
+
+        if byte_size == 0x80 {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use std::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256};
+                let s = src_ptr as *const std::arch::x86_64::__m256i;
+                let d = dst as *mut std::arch::x86_64::__m256i;
+                let v0 = _mm256_loadu_si256(s);
+                let v1 = _mm256_loadu_si256(s.add(1));
+                let v2 = _mm256_loadu_si256(s.add(2));
+                let v3 = _mm256_loadu_si256(s.add(3));
+                _mm256_storeu_si256(d.add(3), v3);
+                _mm256_storeu_si256(d.add(2), v2);
+                _mm256_storeu_si256(d.add(1), v1);
+                _mm256_storeu_si256(d, v0);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            std::ptr::copy_nonoverlapping(src_ptr, dst, 0x80);
+        } else {
+            std::ptr::copy_nonoverlapping(src_ptr, dst, byte_size);
+        }
+
+        let bind_srv: unsafe extern "win64" fn(*mut u8, usize, *mut u8, u64) =
+            std::mem::transmute(base + GFX_BIND_RING_SRV_FN_RVA);
+        bind_srv(ctx, slot_idx, dst, 0);
+
+        let base_va = *((base + GFX_GPU_VA_BASE_RVA) as *const usize);
+        let dst_addr = dst as usize;
+        let gpu_va = if base_va <= dst_addr {
+            let size_va = *((base + GFX_GPU_VA_SIZE_RVA) as *const usize);
+            if dst_addr < base_va.wrapping_add(size_va) {
+                let map_base = *((base + GFX_GPU_VA_MAP_RVA) as *const usize);
+                dst_addr.wrapping_sub(base_va).wrapping_add(map_base) as u64
+            } else {
+                dst_addr as u64
+            }
+        } else {
+            dst_addr as u64
+        };
+
+        let (res_desc, srv_desc) = build_dynamic_srv_descs(byte_size, gpu_va);
+        let slot_ptr = ctx_plus.add((slot_idx << 5) + 0x1fa20);
+        let dest_handle = *(slot_ptr.add(0x18) as *const u64);
+
+        let device = *((base + GFX_D3D12_DEVICE_RVA) as *const *mut u8);
+        let vtable = *(device as *const *const usize);
+        let create_srv: unsafe extern "win64" fn(*mut u8, *const u32, *const u32, u64) =
+            std::mem::transmute(*vtable.add(0x230 / 8));
+        create_srv(device, res_desc.as_ptr(), srv_desc.as_ptr(), dest_handle);
+
+        slot_ptr
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Animation skeleton transform cluster (`+0x4da5740`, `+0x4da5ae0`,
+// `+0x4da4e20`, `+0x4da50b0` — 0.923% combined CPU in dense crowds).
+// ----------------------------------------------------------------------------
+
+/// Packed quaternion + translation + scale transform (48 bytes, 16-byte aligned).
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Qts {
+    q: [f32; 4],
+    t: [f32; 4],
+    s: [f32; 4],
+}
+
+impl Qts {
+    const IDENTITY: Self = Self {
+        q: [0.0, 0.0, 0.0, 1.0],
+        t: [0.0, 0.0, 0.0, 0.0],
+        s: [1.0, 1.0, 1.0, 1.0],
+    };
+}
+
+/// Hamilton quaternion product `a * b` (`[x, y, z, w]`).
+#[inline(always)]
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// Rotates 3D vector `v` by unit quaternion `q` (`v + 2*qw*(q.xyz x v) + q.xyz x (2*(q.xyz x v))`).
+/// Preserves lane 3 (`v[3]`) identically to the game's `vshufps` cross-product path.
+#[inline(always)]
+fn quat_rotate_vec(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
+    let cx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+    let cy = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+    let cz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+    [
+        v[0] + q[3] * cx + (q[1] * cz - q[2] * cy),
+        v[1] + q[3] * cy + (q[2] * cx - q[0] * cz),
+        v[2] + q[3] * cz + (q[0] * cy - q[1] * cx),
+        v[3],
+    ]
+}
+
+/// Composes `parent * local` in QTS representation, matching `+0x4da5879`,
+/// `+0x4da5eb4`, and `+0x4da4ef5`.
+#[inline(always)]
+fn compose_qts(parent: Qts, local: Qts) -> Qts {
+    let scaled_t = [
+        parent.s[0] * local.t[0],
+        parent.s[1] * local.t[1],
+        parent.s[2] * local.t[2],
+        parent.s[3] * local.t[3],
+    ];
+    let rot_t = quat_rotate_vec(parent.q, scaled_t);
+    let out_t = [
+        rot_t[0] + parent.t[0],
+        rot_t[1] + parent.t[1],
+        rot_t[2] + parent.t[2],
+        rot_t[3] + parent.t[3],
+    ];
+    let out_s = [
+        parent.s[0] * local.s[0],
+        parent.s[1] * local.s[1],
+        parent.s[2] * local.s[2],
+        parent.s[3] * local.s[3],
+    ];
+    let out_q = quat_mul(parent.q, local.q);
+    Qts { q: out_q, t: out_t, s: out_s }
+}
+
+/// Loads a 48-byte aligned QTS transform directly into registers.
+#[inline(always)]
+unsafe fn load_qts(ptr: *const u8) -> Qts {
+    unsafe {
+        let p = ptr as *const [f32; 4];
+        Qts { q: *p, t: *p.add(1), s: *p.add(2) }
+    }
+}
+
+/// Stores a 48-byte aligned QTS transform.
+#[inline(always)]
+unsafe fn store_qts(ptr: *mut u8, v: Qts) {
+    unsafe {
+        let p = ptr as *mut [f32; 4];
+        *p = v.q;
+        *p.add(1) = v.t;
+        *p.add(2) = v.s;
+    }
+}
+
+/// Returns pointer to bone `idx`'s 64-byte bind/rest 4×4 matrix in `skel`.
+#[inline(always)]
+unsafe fn skel_bone_mat4(skel: *const u8, split: i32, idx: i32) -> *const [f32; 4] {
+    unsafe {
+        if idx < split {
+            let sub = *(skel.add(0x18) as *const *const u8);
+            let base = *(sub.add(0x30) as *const *const u8);
+            base.offset((idx as isize) << 6) as *const [f32; 4]
+        } else {
+            let base = *(skel.add(0x1a0) as *const *const u8);
+            base.offset(((idx - split) as isize) << 6) as *const [f32; 4]
+        }
+    }
+}
+
+/// Inlined `sub_144DA5A50`: returns direct parent bone index for `bone_idx`.
+#[inline(always)]
+unsafe fn skel_direct_parent(skel: *const u8, split: i32, bone_idx: i32) -> i32 {
+    unsafe {
+        if bone_idx < split {
+            let sub = *(skel.add(0x18) as *const *const u8);
+            let tbl = *(sub.add(0x40) as *const *const i16);
+            *tbl.offset(bone_idx as isize) as i32
+        } else {
+            let tbl = *(skel.add(0x198) as *const *const i16);
+            *tbl.offset((bone_idx - split) as isize) as i32
+        }
+    }
+}
+
+/// Converts relative rigid+scale matrix `M_a_inv * M_b` into QTS (`+0x4da5b7d..+0x4da5e61`
+/// and `+0x4da51ef..+0x4da54c9`).
+///
+/// Improvements over the original binary:
+/// 1. Replaces 4× `vhaddps`, 3× `vrsqrtps+NR`, and a redundant `vrcpps+NR`
+///    (which literally computed `1 / (1 / sqrt(sq))` to recover `scale`!) with
+///    direct `sqrt` + single scalar branch-selected Shepperd quaternion extraction
+///    (zero speculative NaNs, one normalization instead of two).
+/// 2. Avoids spilling all 10 callee-saved XMM registers (`160 B`).
+#[inline(always)]
+unsafe fn mat4_relative_to_qts(m_a: *const [f32; 4], m_b: *const [f32; 4]) -> Qts {
+    unsafe {
+        let a0 = *m_a;
+        let a1 = *m_a.add(1);
+        let a2 = *m_a.add(2);
+        let a3 = *m_a.add(3);
+
+        let b0 = *m_b;
+        let b1 = *m_b.add(1);
+        let b2 = *m_b.add(2);
+        let b3 = *m_b.add(3);
+
+        // neg_t_a = -A^T * a3
+        let ntx = -(a0[0] * a3[0] + a0[1] * a3[1] + a0[2] * a3[2]);
+        let nty = -(a1[0] * a3[0] + a1[1] * a3[1] + a1[2] * a3[2]);
+        let ntz = -(a2[0] * a3[0] + a2[1] * a3[1] + a2[2] * a3[2]);
+
+        // M_rel rows = A^T * B
+        let m0 = [
+            a0[0] * b0[0] + a1[0] * b1[0] + a2[0] * b2[0],
+            a0[0] * b0[1] + a1[0] * b1[1] + a2[0] * b2[1],
+            a0[0] * b0[2] + a1[0] * b1[2] + a2[0] * b2[2],
+            a0[0] * b0[3] + a1[0] * b1[3] + a2[0] * b2[3],
+        ];
+        let m1 = [
+            a0[1] * b0[0] + a1[1] * b1[0] + a2[1] * b2[0],
+            a0[1] * b0[1] + a1[1] * b1[1] + a2[1] * b2[1],
+            a0[1] * b0[2] + a1[1] * b1[2] + a2[1] * b2[2],
+            a0[1] * b0[3] + a1[1] * b1[3] + a2[1] * b2[3],
+        ];
+        let m2 = [
+            a0[2] * b0[0] + a1[2] * b1[0] + a2[2] * b2[0],
+            a0[2] * b0[1] + a1[2] * b1[1] + a2[2] * b2[1],
+            a0[2] * b0[2] + a1[2] * b1[2] + a2[2] * b2[2],
+            a0[2] * b0[3] + a1[2] * b1[3] + a2[2] * b2[3],
+        ];
+        let t_rel = [
+            b3[0] + ntx * b0[0] + nty * b1[0] + ntz * b2[0],
+            b3[1] + ntx * b0[1] + nty * b1[1] + ntz * b2[1],
+            b3[2] + ntx * b0[2] + nty * b1[2] + ntz * b2[2],
+            b3[3] + ntx * b0[3] + nty * b1[3] + ntz * b2[3],
+        ];
+
+        let sq0 = m0[0] * m0[0] + m0[1] * m0[1] + m0[2] * m0[2];
+        let sq1 = m1[0] * m1[0] + m1[1] * m1[1] + m1[2] * m1[2];
+        let sq2 = m2[0] * m2[0] + m2[1] * m2[1] + m2[2] * m2[2];
+
+        if sq0 * sq0 + sq1 * sq1 + sq2 * sq2 == 0.0 {
+            return Qts { q: [0.0, 0.0, 0.0, 1.0], t: t_rel, s: [0.0, 0.0, 0.0, 0.0] };
+        }
+
+        let s0 = sq0.sqrt();
+        let s1 = sq1.sqrt();
+        let s2 = sq2.sqrt();
+        let inv0 = 1.0 / s0;
+        let inv1 = 1.0 / s1;
+        let inv2 = 1.0 / s2;
+
+        let r0x = m0[0] * inv0;
+        let r0y = m0[1] * inv0;
+        let r0z = m0[2] * inv0;
+        let r1x = m1[0] * inv1;
+        let r1y = m1[1] * inv1;
+        let r1z = m1[2] * inv1;
+        let r2x = m2[0] * inv2;
+        let r2y = m2[1] * inv2;
+        let r2z = m2[2] * inv2;
+
+        // Branch-selected Shepperd quaternion extraction matching `+0x4da5d0c..+0x4da5e55`.
+        // Since the positive scale `0.5 / sqrt(t)` cancels under final unit normalization,
+        // normalizing the chosen candidate directly achieves identical direction with one sqrt.
+        let trace = r0x + r1y + r2z;
+        let raw_q = if trace > 0.0 {
+            [r1z - r2y, r2x - r0z, r0y - r1x, 1.0 + trace]
+        } else if r0x < r2z && r1y < r2z {
+            [r2x + r0z, r1z + r2y, 1.0 - r0x - r1y + r2z, r0y - r1x]
+        } else if r0x < r1y {
+            [r0y + r1x, 1.0 - r0x + r1y - r2z, r1z + r2y, r2x - r0z]
+        } else {
+            [1.0 + r0x - r1y - r2z, r0y + r1x, r2x + r0z, r1z - r2y]
+        };
+        let inv_q = 1.0 / (raw_q[0] * raw_q[0] + raw_q[1] * raw_q[1] + raw_q[2] * raw_q[2] + raw_q[3] * raw_q[3]).sqrt();
+        let q = [raw_q[0] * inv_q, raw_q[1] * inv_q, raw_q[2] * inv_q, raw_q[3] * inv_q];
+
+        Qts { q, t: t_rel, s: [s0, s1, s2, 0.0] }
+    }
+}
+
+/// Core of `ANIM_ComposeRelativeBoneQuatTransform` (`+0x4da5ae0`), shared with
+/// `ANIM_UpdateBoneChainTransforms` (`+0x4da5740`) to eliminate the 160 B XMM
+/// save/restore and 48 B stack round-trip on every missing-parent bone.
+#[inline(always)]
+unsafe fn compose_relative_bone_qts_inner(
+    skel: *const u8,
+    buf_base: *const u8,
+    total_bones: isize,
+    remap_base: *const i16,
+    parent_table: *const i16,
+    split: i32,
+    bone_idx: i32,
+) -> Qts {
+    unsafe {
+        let parent_bone = *parent_table.offset(bone_idx as isize) as i32;
+        if parent_bone == -1 {
+            // Compose identity with root world transform (`parent_slot = -1` -> `buf_base + total_bones * 48`).
+            let root = load_qts(buf_base.offset(total_bones * 48));
+            return compose_qts(root, Qts::IDENTITY);
+        }
+        let m_a = skel_bone_mat4(skel, split, bone_idx);
+        let m_b = skel_bone_mat4(skel, split, parent_bone);
+        let parent_slot = *remap_base.offset(parent_bone as isize) as isize;
+        let rel = mat4_relative_to_qts(m_a, m_b);
+        let parent_world = load_qts(buf_base.offset(total_bones * 48 + parent_slot * 48 + 0x30));
+        compose_qts(parent_world, rel)
+    }
+}
+
+/// Replacement for `ANIM_ComposeRelativeBoneQuatTransform` (`+0x4da5ae0`, 1258 B, LEAF).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_compose_relative_bone_qts(
+    skel: *const u8,
+    out: *mut u8,
+    bone_idx: i32,
+) {
+    unsafe {
+        let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
+        let buf_base = *(skel as *const *const u8);
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let parent_table = remap_base.add(remap_stride);
+        let split = *(skel.add(0x1d0) as *const i32);
+        let res = compose_relative_bone_qts_inner(
+            skel,
+            buf_base,
+            total_bones,
+            remap_base,
+            parent_table,
+            split,
+            bone_idx,
+        );
+        store_qts(out, res);
+    }
+}
+
+/// Core of `ANIM_ComputeBoneDeltaQuatTransform` (`+0x4da50b0`), returning `None`
+/// when the delta is exact identity (`remapped_parent == -1 || direct_parent == remapped_parent`).
+#[inline(always)]
+unsafe fn compute_bone_delta_qts_inner(
+    skel: *const u8,
+    remap_base: *const i16,
+    remap_stride: usize,
+    split: i32,
+    bone_idx: i32,
+) -> Option<Qts> {
+    unsafe {
+        let remapped_parent = *remap_base.add(remap_stride).offset(bone_idx as isize) as i32;
+        if remapped_parent == -1 {
+            return None;
+        }
+        let direct_parent = skel_direct_parent(skel, split, bone_idx);
+        if direct_parent == remapped_parent {
+            return None;
+        }
+        let m_a = skel_bone_mat4(skel, split, direct_parent);
+        let m_b = skel_bone_mat4(skel, split, remapped_parent);
+        Some(mat4_relative_to_qts(m_a, m_b))
+    }
+}
+
+/// Replacement for `ANIM_ComputeBoneDeltaQuatTransform` (`+0x4da50b0`, 1073 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_compute_bone_delta_qts(
+    skel: *const u8,
+    out: *mut u8,
+    bone_idx: i32,
+) {
+    unsafe {
+        let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
+        let buf_base = *(skel as *const *const u8);
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let split = *(skel.add(0x1d0) as *const i32);
+        let qts = compute_bone_delta_qts_inner(skel, remap_base, remap_stride, split, bone_idx)
+            .unwrap_or(Qts::IDENTITY);
+        store_qts(out, qts);
+    }
+}
+
+/// Replacement for `ANIM_UpdateSingleBoneWorldTransform` (`+0x4da4e20`, 655 B).
+/// Inlines `+0x4da50b0` in registers (eliminating the 12.2% `[rsp+0x20]` STLF
+/// stall and 160 B XMM spills) and skips the first `compose_qts` completely
+/// when the delta transform is identity.
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_update_single_bone_world(skel: *mut u8, bone_idx: i32) {
+    unsafe {
+        let total_bones = *(skel.add(0x1d8) as *const i32) as isize;
+        let buf_base = *(skel as *const *mut u8);
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let split = *(skel.add(0x1d0) as *const i32);
+
+        let local_slot = *remap_base.offset(bone_idx as isize) as isize;
+        let local = load_qts(buf_base.offset(local_slot * 48));
+
+        let mid = match compute_bone_delta_qts_inner(skel, remap_base, remap_stride, split, bone_idx) {
+            Some(delta) => compose_qts(delta, local),
+            None => local,
+        };
+
+        let parent_bone = *remap_base.add(remap_stride).offset(bone_idx as isize) as isize;
+        let parent_slot = if parent_bone == -1 {
+            -1isize
+        } else {
+            *remap_base.offset(parent_bone) as isize
+        };
+        let world_base = buf_base.offset(total_bones * 48 + 0x30);
+        let parent_world = load_qts(world_base.offset(parent_slot * 48));
+        let out = compose_qts(parent_world, mid);
+        store_qts(world_base.offset(local_slot * 48), out);
+    }
+}
+
+/// Inlined `sub_144DA5A80` (`0.220%` total CPU): gathers local Q/T/S vectors
+/// from `src_buf` indexed by `(idx[1], idx[0], idx[2]) & 0x7fff`, substituting
+/// `defaults` for any lane equal to `0xffffffff`.
+#[inline(always)]
+unsafe fn gather_bone_qts_with_defaults(
+    src_buf: *const u8,
+    idx_ptr: *const u16,
+    defaults: *const u8,
+) -> Qts {
+    unsafe {
+        let i_q = (*idx_ptr.add(1) & 0x7fff) as usize;
+        let i_t = (*idx_ptr & 0x7fff) as usize;
+        let i_s = (*idx_ptr.add(2) & 0x7fff) as usize;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{
+                _mm_blendv_ps, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_ps, _mm_loadu_si128,
+                _mm_set1_epi32, _mm_storeu_ps,
+            };
+            let ones = _mm_set1_epi32(-1);
+            let vq = _mm_loadu_si128(src_buf.add(i_q * 4) as *const _);
+            let vt = _mm_loadu_si128(src_buf.add(i_t * 4) as *const _);
+            let vs = _mm_loadu_si128(src_buf.add(i_s * 4) as *const _);
+            let dq = _mm_loadu_ps(defaults as *const f32);
+            let dt = _mm_loadu_ps(defaults.add(0x10) as *const f32);
+            let ds = _mm_loadu_ps(defaults.add(0x20) as *const f32);
+            let mq = _mm_castsi128_ps(_mm_cmpeq_epi32(vq, ones));
+            let mt = _mm_castsi128_ps(_mm_cmpeq_epi32(vt, ones));
+            let ms = _mm_castsi128_ps(_mm_cmpeq_epi32(vs, ones));
+            let rq = _mm_blendv_ps(_mm_castsi128_ps(vq), dq, mq);
+            let rt = _mm_blendv_ps(_mm_castsi128_ps(vt), dt, mt);
+            let rs = _mm_blendv_ps(_mm_castsi128_ps(vs), ds, ms);
+            let mut out = Qts::IDENTITY;
+            _mm_storeu_ps(out.q.as_mut_ptr(), rq);
+            _mm_storeu_ps(out.t.as_mut_ptr(), rt);
+            _mm_storeu_ps(out.s.as_mut_ptr(), rs);
+            out
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let pick = |src_off: usize, def_off: usize| -> [f32; 4] {
+                let s = *(src_buf.add(src_off) as *const [u32; 4]);
+                let d = *(defaults.add(def_off) as *const [f32; 4]);
+                [
+                    if s[0] == u32::MAX { d[0] } else { f32::from_bits(s[0]) },
+                    if s[1] == u32::MAX { d[1] } else { f32::from_bits(s[1]) },
+                    if s[2] == u32::MAX { d[2] } else { f32::from_bits(s[2]) },
+                    if s[3] == u32::MAX { d[3] } else { f32::from_bits(s[3]) },
+                ]
+            };
+            Qts {
+                q: pick(i_q * 4, 0x00),
+                t: pick(i_t * 4, 0x10),
+                s: pick(i_s * 4, 0x20),
+            }
+        }
+    }
+}
+
+/// Non-temporal streaming store of a 48-byte QTS transform (`vmovntps`).
+#[inline(always)]
+unsafe fn stream_store_qts(ptr: *mut u8, v: Qts) {
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_loadu_ps, _mm_stream_ps};
+            _mm_stream_ps(ptr as *mut f32, _mm_loadu_ps(v.q.as_ptr()));
+            _mm_stream_ps(ptr.add(0x10) as *mut f32, _mm_loadu_ps(v.t.as_ptr()));
+            _mm_stream_ps(ptr.add(0x20) as *mut f32, _mm_loadu_ps(v.s.as_ptr()));
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        store_qts(ptr, v);
+    }
+}
+
+/// Replacement for `ANIM_UpdateBoneChainTransforms` (`+0x4da5740`, 782 B;
+/// combined with its inlined callees `+0x4da5a80`, `+0x4da5a50`, `+0x4da5ae0` =
+/// `0.758%` of total CPU in dense crowds!).
+///
+/// Improvements over the original binary:
+/// 1. Inlines `sub_144DA5A80` (gather), `sub_144DA5A50` (parent lookup), and
+///    `sub_144DA5AE0` (missing-parent relative compose) directly in registers,
+///    eliminating 2–3 calls and a `vzeroupper` on every active bone.
+/// 2. Eliminates the overlapping 32-byte `vmovups ymm` -> 16-byte `vmovaps xmm`
+///    store-to-load forwarding stalls on `[rsp + 0x30..0x50]` and the 48-byte
+///    `[rsp + 0x90..0xb0]` stack round-trip on every bone.
+/// 3. Hoists loop-invariant skeleton header pointers (`buf_base`, `world_base`,
+///    `remap_base`, `parent_table`, `split`, `parent_lo`, `parent_hi`) out of
+///    the inner bone loop and prefetches upcoming bone descriptors 4 ahead.
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_anim_update_bone_chain_transforms(
+    skel: *mut u8,
+    src_buf: *const u8,
+    idx_buf: *const u16,
+) {
+    unsafe {
+        let num_groups = *(skel.add(0x14) as *const u32) as usize;
+        if num_groups == 0 {
+            #[cfg(target_arch = "x86_64")]
+            std::arch::x86_64::_mm_sfence();
+            return;
+        }
+
+        let total_bones = *(skel.add(0x1d8) as *const u32) as isize;
+        let buf_base = *(skel as *const *mut u8);
+        let root_ptr = buf_base.offset(total_bones * 48);
+        let world_base = root_ptr.add(0x30);
+        let remap_base = buf_base.offset(total_bones * 96 + 0x30) as *const i16;
+        let remap_stride = *(skel.add(0x1d4) as *const u32) as usize;
+        let parent_table = remap_base.add(remap_stride);
+        let split = *(skel.add(0x1d0) as *const i32);
+        let first_group = *(skel.add(0x18) as *const *const u8);
+        let parent_lo = if !first_group.is_null() {
+            *(first_group.add(0x40) as *const *const i16)
+        } else {
+            std::ptr::null()
+        };
+        let parent_hi = *(skel.add(0x198) as *const *const i16);
+
+        let mut bone_idx: i32 = 0;
+        let mut out_idx: isize = 0;
+
+        for g in 0..num_groups {
+            let group = *(skel.add(0x18 + g * 8) as *const *const u8);
+            let bone_count = *(group.add(0x6c) as *const u16) as usize;
+            if bone_count == 0 {
+                continue;
+            }
+            let mut defaults_ptr = *(group.add(0x28) as *const *const u8);
+            let mut idx_ptr = idx_buf.offset((bone_idx as isize) * 6);
+
+            for rem in (1..=bone_count).rev() {
+                #[cfg(target_arch = "x86_64")]
+                if rem > 4 {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    _mm_prefetch(defaults_ptr.add(0x50 * 4) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(idx_ptr.add(24) as *const i8, _MM_HINT_T0);
+                }
+
+                if *remap_base.offset(bone_idx as isize) != -1 {
+                    let local = gather_bone_qts_with_defaults(src_buf, idx_ptr, defaults_ptr);
+
+                    let parent_bone = if bone_idx < split {
+                        *parent_lo.offset(bone_idx as isize) as i32
+                    } else {
+                        *parent_hi.offset((bone_idx - split) as isize) as i32
+                    };
+
+                    let parent_world = if parent_bone == -1 {
+                        load_qts(root_ptr)
+                    } else {
+                        let parent_slot = *remap_base.offset(parent_bone as isize) as isize;
+                        if parent_slot == -1 {
+                            compose_relative_bone_qts_inner(
+                                skel,
+                                buf_base,
+                                total_bones,
+                                remap_base,
+                                parent_table,
+                                split,
+                                parent_bone,
+                            )
+                        } else {
+                            load_qts(world_base.offset(parent_slot * 48))
+                        }
+                    };
+
+                    let world = compose_qts(parent_world, local);
+                    let byte_off = out_idx * 48;
+                    store_qts(world_base.offset(byte_off), world);
+                    stream_store_qts(buf_base.offset(byte_off), local);
+                    out_idx += 1;
+                }
+
+                bone_idx += 1;
+                idx_ptr = idx_ptr.add(6);
+                defaults_ptr = defaults_ptr.add(0x50);
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Software occlusion rasterizer 4×3 tile binner (`OCCL_BinRasterTriangle`,
+// `+0x4de98b0`, 1611 B, 0.207% CPU).
+// ----------------------------------------------------------------------------
+
+/// Cold slow path for triangles surviving backface, small-depth, and subpixel
+/// culls. Marked `#[inline(never)]` so the fast-entry cull wrapper in
+/// `recomp_occl_bin_raster_triangle` uses ONLY Win64 volatile XMM registers
+/// (`xmm0..xmm5`) with ZERO callee-saved XMM spills (`160 B`) on culled tris!
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn occl_bin_raster_triangle_slow(
+    binner: *mut u8,
+    v0: [f32; 4],
+    v1: [f32; 4],
+    v2: [f32; 4],
+    ex: [f32; 3],
+    ey: [f32; 3],
+    area2: f32,
+    min_xy: [f32; 2],
+    max_xy: [f32; 2],
+    extent: f32,
+    flags: u32,
+    tri_out_buf: *mut u8,
+    local_tri_idx: i32,
+    base_tri_idx: i32,
+    small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8,
+) -> u8 {
+    unsafe {
+        let inv_z0 = 1.0f32 / v0[2];
+        let inv_z1 = 1.0f32 / v1[2];
+        let inv_z2 = 1.0f32 / v2[2];
+        let dz0 = inv_z0 - inv_z1;
+        let dz2 = inv_z2 - inv_z0;
+
+        let inv_area = 1.0f32 / area2;
+        let dz_dx = inv_area * (dz2 * ey[0] - ey[2] * dz0);
+        let dz_dy = inv_area * (dz0 * ex[2] - dz2 * ex[0]);
+        let z_const = inv_z0 + dz_dx * v0[0] + dz_dy * v0[1];
+
+        let ec0 = ey[0] * v0[0] - ex[0] * v0[1];
+        let ec1 = ey[1] * v1[0] - ex[1] * v1[1];
+        let ec2 = ey[2] * v2[0] - ex[2] * v2[1];
+
+        #[repr(C, align(16))]
+        struct TriData([[f32; 4]; 4]);
+        let tri_data = TriData([
+            [ec0, ec1, ec2, z_const],
+            [ex[0], ex[1], ex[2], -dz_dy],
+            [ey[0], ey[1], ey[2], dz_dx],
+            [min_xy[0], max_xy[0], min_xy[1], max_xy[1]],
+        ]);
+
+        // Exact pixel-center coverage gate when `extent <= 2.0 && (flags & 4) != 0`.
+        if 2.0f32 >= extent && (flags & 4) != 0 && small_tri_cb(tri_data.0.as_ptr()) == 0 {
+            return 0;
+        }
+
+        // Compute 4×3 tile coverage bitmask (screen 128×72, tiles 32×24).
+        let tx0 = if ey[0] < 0.0 { 32.0f32 } else { 0.0 };
+        let tx1 = if ey[1] < 0.0 { 32.0f32 } else { 0.0 };
+        let tx2 = if ey[2] < 0.0 { 32.0f32 } else { 0.0 };
+        let ty0 = if ex[0] >= 0.0 { 24.0f32 } else { 0.0 };
+        let ty1 = if ex[1] >= 0.0 { 24.0f32 } else { 0.0 };
+        let ty2 = if ex[2] >= 0.0 { 24.0f32 } else { 0.0 };
+
+        let step_y0 = ex[0] * 24.0;
+        let step_y1 = ex[1] * 24.0;
+        let step_y2 = ex[2] * 24.0;
+
+        let bias0_0 = ey[0] * tx0 - ex[0] * ty0;
+        let bias0_1 = ey[1] * tx1 - ex[1] * ty1;
+        let bias0_2 = ey[2] * tx2 - ex[2] * ty2;
+
+        const X_LEFT: [f32; 4] = [0.0, 32.0, 64.0, 96.0];
+        const X_RIGHT: [f32; 4] = [32.0, 64.0, 96.0, 128.0];
+        const Y_LO: [f32; 3] = [0.0, 24.0, 48.0];
+        const Y_HI: [f32; 3] = [24.0, 48.0, 72.0];
+
+        let mut col_x_mask = 0u32;
+        for c in 0..4 {
+            if X_LEFT[c] < max_xy[0] && min_xy[0] < X_RIGHT[c] {
+                col_x_mask |= 1u32 << c;
+            }
+        }
+        if col_x_mask == 0 {
+            return 0;
+        }
+
+        let e0_col = [
+            ec0 - X_LEFT[0] * ey[0],
+            ec0 - X_LEFT[1] * ey[0],
+            ec0 - X_LEFT[2] * ey[0],
+            ec0 - X_LEFT[3] * ey[0],
+        ];
+        let e1_col = [
+            ec1 - X_LEFT[0] * ey[1],
+            ec1 - X_LEFT[1] * ey[1],
+            ec1 - X_LEFT[2] * ey[1],
+            ec1 - X_LEFT[3] * ey[1],
+        ];
+        let e2_col = [
+            ec2 - X_LEFT[0] * ey[2],
+            ec2 - X_LEFT[1] * ey[2],
+            ec2 - X_LEFT[2] * ey[2],
+            ec2 - X_LEFT[3] * ey[2],
+        ];
+
+        let mut tile_mask = 0u32;
+        let mut b0 = bias0_0;
+        let mut b1 = bias0_1;
+        let mut b2 = bias0_2;
+        for r in 0..3 {
+            if min_xy[1] < Y_HI[r] && Y_LO[r] < max_xy[1] {
+                let mut m = col_x_mask;
+                while m != 0 {
+                    let c = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if b0 < e0_col[c] && b1 < e1_col[c] && b2 < e2_col[c] {
+                        tile_mask |= 1u32 << (r * 4 + c);
+                    }
+                }
+            }
+            b0 -= step_y0;
+            b1 -= step_y1;
+            b2 -= step_y2;
+        }
+
+        if tile_mask == 0 {
+            return 0;
+        }
+
+        // Write 64-byte triangle record to `tri_out_buf[local_tri_idx]`.
+        let out_dst = tri_out_buf.offset((local_tri_idx as isize) << 6) as *mut [f32; 4];
+        *out_dst = tri_data.0[0];
+        *out_dst.add(1) = tri_data.0[1];
+        *out_dst.add(2) = tri_data.0[2];
+        *out_dst.add(3) = tri_data.0[3];
+
+        let tri_id = local_tri_idx.wrapping_add(base_tri_idx) as u16;
+        // Double-ended tile lists: large tris (`extent > 4.0`) grow up from slot 0
+        // using counters at `+0x00`; small tris (`extent <= 4.0`) grow down using
+        // counters at `+0x30` (`step = -1`).
+        let is_small = 4.0f32 >= extent;
+        let (cnt_off, step): (usize, i32) = if is_small { (0x30, -1) } else { (0x00, 1) };
+        let counters = binner.add(cnt_off) as *mut i32;
+
+        // Sparse active-tile writes: touch ONLY the 1–4 tiles actually covered
+        // instead of unconditionally dirtying all 12 tile buffers across 40 KiB.
+        let mut active = tile_mask;
+        while active != 0 {
+            let t = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let cnt = *counters.add(t);
+            *(binner.add(0xfc + t * 0xe00) as *mut u16).offset(cnt as isize) = tri_id;
+            *counters.add(t) = cnt.wrapping_add(step);
+        }
+
+        1
+    }
+}
+
+/// Core entry of `OCCL_BinRasterTriangle` (`+0x4de98b0`, 1611 B, 0.207% CPU):
+/// executes backface, small-triangle depth, and subpixel culls using ONLY
+/// volatile registers (zero 160 B XMM6..XMM15 spill/restore on culled tris).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn occl_bin_raster_triangle_inner(
+    binner: *mut u8,
+    v0_ptr: *const [f32; 4],
+    v1_ptr: *const [f32; 4],
+    v2_ptr: *const [f32; 4],
+    tri_out_buf: *mut u8,
+    local_tri_idx: i32,
+    base_tri_idx: i32,
+    small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8,
+) -> u8 {
+    unsafe {
+        let v0 = *v0_ptr;
+        let v1 = *v1_ptr;
+        let v2 = *v2_ptr;
+
+        let ex0 = v0[0] - v1[0];
+        let ex1 = v1[0] - v2[0];
+        let ex2 = v2[0] - v0[0];
+        let ey0 = v0[1] - v1[1];
+        let ey1 = v1[1] - v2[1];
+        let ey2 = v2[1] - v0[1];
+
+        let area2 = ex0 * ey2 - ey0 * ex2;
+        if !(area2 > 0.0) {
+            return 0;
+        }
+
+        let min_x = v0[0].min(v1[0]).min(v2[0]).floor();
+        let min_y = v0[1].min(v1[1]).min(v2[1]).floor();
+        let max_x = v0[0].max(v1[0]).max(v2[0]);
+        let max_y = v0[1].max(v1[1]).max(v2[1]);
+        let dx = max_x - min_x;
+        let dy = max_y - min_y;
+        // Matches `vmaxss dx, dy`: returns `dy` if either is NaN, else max.
+        let extent = if dx > dy { dx } else { dy };
+
+        let flags = *(binner.add(0xf4) as *const u32);
+        if 2.0f32 >= extent {
+            if (flags & 1) != 0 {
+                let z_thresh = *(binner.add(0xf0) as *const f32);
+                if v0[2] > z_thresh && v1[2] > z_thresh && v2[2] > z_thresh {
+                    return 0;
+                }
+            }
+            if (flags & 2) != 0 {
+                let t0x = (v0[0] + 0.5).trunc();
+                let t0y = (v0[1] + 0.5).trunc();
+                let t1x = (v1[0] + 0.5).trunc();
+                let t1y = (v1[1] + 0.5).trunc();
+                if t0x == t1x && t0y == t1y {
+                    let t2x = (v2[0] + 0.5).trunc();
+                    let t2y = (v2[1] + 0.5).trunc();
+                    if t2x == t1x && t2y == t1y {
+                        return 0;
+                    }
+                }
+            }
+        }
+
+        occl_bin_raster_triangle_slow(
+            binner,
+            v0,
+            v1,
+            v2,
+            [ex0, ex1, ex2],
+            [ey0, ey1, ey2],
+            area2,
+            [min_x, min_y],
+            [max_x, max_y],
+            extent,
+            flags,
+            tri_out_buf,
+            local_tri_idx,
+            base_tri_idx,
+            small_tri_cb,
+        )
+    }
+}
+
+/// Replacement for `OCCL_BinRasterTriangle` (`+0x4de98b0`, 1611 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_occl_bin_raster_triangle(
+    binner: *mut u8,
+    v0: *const [f32; 4],
+    v1: *const [f32; 4],
+    v2: *const [f32; 4],
+    tri_out_buf: *mut u8,
+    local_tri_idx: i32,
+    base_tri_idx: i32,
+) -> u8 {
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8 =
+            std::mem::transmute(base + OCCL_SMALL_TRI_COVERAGE_FN_RVA);
+        occl_bin_raster_triangle_inner(
+            binner,
+            v0,
+            v1,
+            v2,
+            tri_out_buf,
+            local_tri_idx,
+            base_tri_idx,
+            small_tri_cb,
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// `JOB_WorkStealEntityVFuncLoop` (`+0x4eea9a0`, 205 B, 0.153% CPU).
+// ----------------------------------------------------------------------------
+
+/// Work-stealing bucket header (`64 B` cache-line padded in the title's 28-slot array).
+#[repr(C)]
+struct WorkStealBucket {
+    cur: std::sync::atomic::AtomicU32,
+    end: u32,
+}
+
+/// Adaptive chunk size for `JOB_WorkStealEntityVFuncLoop`: claims up to 8 items
+/// per `lock xadd` when plenty of work remains, tapering smoothly to 1 near the
+/// tail so zero load imbalance is introduced.
+#[inline(always)]
+fn work_steal_chunk_size(remaining: u32) -> u32 {
+    if remaining >= 64 {
+        8
+    } else if remaining >= 16 {
+        4
+    } else if remaining >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Core of `JOB_WorkStealEntityVFuncLoop` (`+0x4eea9a0`, 205 B, 0.153% CPU).
+///
+/// Both callers in the entire binary (`0x142677814` and `0x142677864`) only
+/// pass `&buckets[i]` and never read `bucket.cur` afterwards (initialized once
+/// per frame in `0x142678721`). Checking `cur >= end` with a relaxed load
+/// before issuing `lock xadd` eliminates RFO cache-line bounces on drained
+/// buckets, adaptive chunking cuts `lock xadd` contention 4–8×, and 2-stage
+/// prefetching hides `[entries + i*32] -> [obj + 0x28] -> [vtable]` misses.
+#[inline(always)]
+unsafe fn job_work_steal_entity_vfunc_inner(
+    bucket: *mut WorkStealBucket,
+    entries_base: *const u8,
+    param_u32: u32,
+    fast_a: usize,
+    fast_b: usize,
+    fast_c: usize,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    unsafe {
+        let b = &*bucket;
+        let end = b.end;
+        loop {
+            let cur_est = b.cur.load(Relaxed);
+            if cur_est >= end {
+                return;
+            }
+            let chunk = work_steal_chunk_size(end - cur_est);
+            let start = b.cur.fetch_add(chunk, Relaxed);
+            if start >= end {
+                return;
+            }
+            let stop = start.saturating_add(chunk).min(end);
+            for i in start..stop {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    if i + 2 < stop {
+                        let e2 = entries_base.add(((i + 2) as usize) << 5);
+                        _mm_prefetch(e2 as *const i8, _MM_HINT_T0);
+                        if (*e2.add(0x0c) & 1) != 0 {
+                            let obj2 = *(e2 as *const *const u8);
+                            if !obj2.is_null() {
+                                _mm_prefetch(obj2.add(0x28) as *const i8, _MM_HINT_T0);
+                            }
+                        }
+                    }
+                    if i + 1 < stop {
+                        let e1 = entries_base.add(((i + 1) as usize) << 5);
+                        if (*e1.add(0x0c) & 1) != 0 {
+                            let obj1 = *(e1 as *const *const u8);
+                            if !obj1.is_null() {
+                                let comp1 = *(obj1.add(0x28) as *const *const u8);
+                                if !comp1.is_null() {
+                                    _mm_prefetch(comp1 as *const i8, _MM_HINT_T0);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let entry = entries_base.add((i as usize) << 5);
+                let rdx = if (*entry.add(0x0c) & 1) != 0 {
+                    *(entry as *const *mut u8)
+                } else {
+                    std::ptr::null_mut()
+                };
+                let rcx = *(rdx.add(0x28) as *const *mut u8);
+                let r9 = *(entry.add(0x10) as *const u64) >> 8;
+                let vtable = *(rcx as *const *const usize);
+                let vfn = *vtable.add(2); // vtable + 0x10
+
+                type EntVFunc = unsafe extern "win64" fn(*mut u8, *mut u8, u32, u64);
+                if vfn == fast_a {
+                    let f: EntVFunc = std::mem::transmute(fast_a);
+                    f(rcx, rdx, param_u32, r9);
+                } else if vfn == fast_b {
+                    let f: EntVFunc = std::mem::transmute(fast_b);
+                    f(rcx, rdx, param_u32, r9);
+                } else if vfn == fast_c {
+                    let f: EntVFunc = std::mem::transmute(fast_c);
+                    f(rcx, rdx, param_u32, r9);
+                } else {
+                    let f: EntVFunc = std::mem::transmute(vfn);
+                    f(rcx, rdx, param_u32, r9);
+                }
+            }
+        }
+    }
+}
+
+/// Replacement for `JOB_WorkStealEntityVFuncLoop` (`+0x4eea9a0`, 205 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_job_work_steal_entity_vfunc(bucket: *mut u8) {
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let param_u32 = *((base + JOB_WS_PARAM_U32_RVA) as *const u32);
+        let entries_base = *((base + JOB_WS_ENTRIES_PTR_RVA) as *const *const u8);
+        job_work_steal_entity_vfunc_inner(
+            bucket as *mut WorkStealBucket,
+            entries_base,
+            param_u32,
+            base + JOB_WS_FAST_FN_A_RVA,
+            base + JOB_WS_FAST_FN_B_RVA,
+            base + JOB_WS_FAST_FN_C_RVA,
+        );
+    }
+}
+
+// ----------------------------------------------------------------------------
+// `ANIM_DecompressQuantizedChannels` (`+0x4f3c8c0`, 825 B, 100% LEAF AVX2, 0.149% CPU).
+// ----------------------------------------------------------------------------
+
+/// Reads an unaligned 64-bit word at `base + 4 * (bit_pos >> 5)` and shifts right
+/// by `bit_pos & 31` (`shrx r64, [rdx + 4*(pos>>5)], pos&31`).
+#[inline(always)]
+unsafe fn read_bits_u64(base: *const u8, bit_pos: u32) -> u64 {
+    unsafe {
+        let word_off = ((bit_pos >> 5) as usize) << 2;
+        let shift = bit_pos & 31;
+        let w = std::ptr::read_unaligned(base.add(word_off) as *const u64);
+        w >> shift
+    }
+}
+
+/// Mask of low `n` bits (`0..=32`) matching `0x14667a150[n]` without a table load.
+#[inline(always)]
+fn low_bits_mask(n: u32) -> u32 {
+    ((1u64 << (n & 63)).wrapping_sub(1)) as u32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn anim_decompress_quantized_channels_avx2(
+    count: u32,
+    mut stream: *const u8,
+    mut chan_ids: *const u16,
+    frame_idx: u32,
+    frac: f32,
+    out_buf: *mut f32,
+    remap_table: *const u16,
+    total_frames: u32,
+    skip_sentinel_plus_16: u32,
+) {
+    use std::arch::x86_64::{
+        _MM_HINT_T0, _mm_add_epi32, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_prefetch,
+        _mm_shuffle_epi32, _mm256_add_epi32, _mm256_and_si256, _mm256_bslli_epi128,
+        _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpgt_epi32, _mm256_extracti128_si256,
+        _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_permute4x64_epi64,
+        _mm256_set_epi32, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_shuffle_epi32,
+        _mm256_sll_epi32, _mm256_srl_epi32, _mm256_srli_epi32, _mm256_sub_epi32, _mm256_xor_si256,
+    };
+
+    if count == 0 {
+        return;
+    }
+
+    let block_idx = frame_idx >> 6;
+    let sub_frame = frame_idx & 0x3f;
+    let lane_k = (frame_idx & 7) as i32;
+    let num_blocks = total_frames.wrapping_add(0x3f) >> 6;
+    let is_last_block = block_idx == num_blocks.wrapping_sub(1);
+    let skip_val = skip_sentinel_plus_16.wrapping_sub(0x10);
+    let block_bit_bias = (block_idx << 3).wrapping_add(0x80);
+
+    let v_ones = _mm256_set1_epi32(1);
+    let v_zero = _mm256_setzero_si256();
+    let v_all_ones = _mm256_set1_epi32(-1);
+    let v_k = _mm256_set1_epi32(lane_k);
+    // `v_mask_lt_k`: lane j is -1 iff j < lane_k (`0x145f43820`).
+    let v_mask_lt_k = _mm256_cmpgt_epi32(v_k, _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0));
+
+    let mut rem = count;
+    while rem != 0 {
+        let chan_id = unsafe { *chan_ids } as u32;
+        let stride_dwords = unsafe { *(stream as *const u32) };
+        let next_stream = unsafe { stream.add((stride_dwords as usize) << 2) };
+
+        // Prefetch the next channel's header and ID list while decompressing this channel.
+        if rem > 1 {
+            unsafe {
+                _mm_prefetch(next_stream as *const i8, _MM_HINT_T0);
+                _mm_prefetch(next_stream.add(64) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(chan_ids.add(8) as *const i8, _MM_HINT_T0);
+            }
+        }
+
+        let mapped = unsafe { *remap_table.add((chan_id >> 2) as usize) } as u32;
+        if mapped != skip_val {
+            let hdr = unsafe { *(stream.add(4) as *const u32) };
+            let bits_off = hdr & 0xff;
+            let bits_base = (hdr >> 8) & 0xff;
+
+            let bit_off_pos = bits_off.wrapping_mul(block_idx).wrapping_add(0x80);
+            let bit_off_next_pos = bit_off_pos.wrapping_add(bits_off);
+            let off_mask = low_bits_mask(bits_off);
+
+            let mut delta_bit = (unsafe { read_bits_u64(stream, bit_off_pos) } as u32) & off_mask;
+            let next_delta_bit =
+                (unsafe { read_bits_u64(stream, bit_off_next_pos) } as u32) & off_mask;
+
+            let base_bit_pos = bits_off
+                .wrapping_mul(num_blocks)
+                .wrapping_add(bits_base.wrapping_mul(block_idx))
+                .wrapping_add(0x80);
+            let base_val = (unsafe { read_bits_u64(stream, base_bit_pos) } as u32)
+                & low_bits_mask(bits_base);
+
+            let scale = unsafe { *(stream.add(8) as *const f32) };
+            let bias = unsafe { *(stream.add(12) as *const f32) };
+            let out_idx = (mapped as usize) + ((chan_id & 3) as usize);
+
+            if !is_last_block && next_delta_bit == delta_bit {
+                // Zero-AVX2 constant-block fast path: `val0 == val1 == base_val`.
+                let v = (base_val as i32 as f32).mul_add(scale, bias);
+                unsafe { *out_buf.add(out_idx) = v };
+            } else {
+                let delta_bytes = (hdr >> 16) << 5;
+                let delta_base = unsafe { next_stream.sub(delta_bytes as usize) };
+                let mut unary_bit = bits_off
+                    .wrapping_add(bits_base)
+                    .wrapping_mul(num_blocks)
+                    .wrapping_add(block_bit_bias)
+                    .wrapping_add(delta_bit);
+
+                unsafe {
+                    let first_off = (delta_bit & !31) as usize;
+                    _mm_prefetch(delta_base.add(first_off) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(delta_base.add(first_off + 64) as *const i8, _MM_HINT_T0);
+                }
+
+                let mut acc = _mm256_castsi128_si256(_mm_cvtsi32_si128(base_val as i32));
+                let mut cur = v_zero;
+                let mut f = 0u32;
+
+                loop {
+                    acc = _mm256_add_epi32(cur, acc);
+                    // Broadcast lane 7 of `cur` to all 8 lanes (`vpshufd 0xff` + `vpermq 0xaa`).
+                    cur = _mm256_permute4x64_epi64::<0xaa>(_mm256_shuffle_epi32::<0xff>(cur));
+                    f = f.wrapping_add(8);
+
+                    let unary_word = unsafe { read_bits_u64(stream, unary_bit) } as u32;
+                    let bw = unary_word.trailing_zeros();
+
+                    let byte_off = (delta_bit & !31) as usize;
+                    let bit_in_u32 = delta_bit & 31;
+                    let lo = unsafe { _mm256_loadu_si256(delta_base.add(byte_off) as *const _) };
+                    let hi = unsafe { _mm256_loadu_si256(delta_base.add(byte_off + 32) as *const _) };
+
+                    let sh_r = _mm_cvtsi32_si128(bit_in_u32 as i32);
+                    let sh_l = _mm_cvtsi32_si128(32i32 - (bit_in_u32 as i32));
+                    let mask_sh = _mm_cvtsi32_si128(32i32 - (bw as i32));
+
+                    let raw = _mm256_or_si256(
+                        _mm256_sll_epi32(hi, sh_l),
+                        _mm256_srl_epi32(lo, sh_r),
+                    );
+                    let masked = _mm256_and_si256(raw, _mm256_srl_epi32(v_all_ones, mask_sh));
+                    // Zig-zag signed decode: `(x >> 1) ^ -(x & 1)`.
+                    let zz = _mm256_xor_si256(
+                        _mm256_srli_epi32::<1>(masked),
+                        _mm256_sub_epi32(v_zero, _mm256_and_si256(masked, v_ones)),
+                    );
+
+                    // 8-lane inclusive prefix sum.
+                    let p1 = _mm256_add_epi32(zz, _mm256_bslli_epi128::<4>(zz));
+                    let p2 = _mm256_add_epi32(p1, _mm256_bslli_epi128::<8>(p1));
+                    let lo128 = _mm256_castsi256_si128(p2);
+                    let hi128 = _mm256_extracti128_si256::<1>(p2);
+                    let lane3 = _mm_shuffle_epi32::<0xff>(lo128);
+                    let p3 = _mm256_inserti128_si256::<1>(p2, _mm_add_epi32(hi128, lane3));
+                    cur = _mm256_add_epi32(p3, cur);
+
+                    unary_bit = unary_bit.wrapping_add(bw).wrapping_add(1);
+                    delta_bit = delta_bit.wrapping_add(bw);
+
+                    if f > sub_frame {
+                        break;
+                    }
+                }
+
+                // Exact modular hsum replacing all 6× slow `vphaddd`:
+                // `val0 = sum(acc + (mask_lt_k & cur))`, `val1 = val0.wrapping_add(cur[lane_k])`.
+                let sum_v0 = _mm256_add_epi32(_mm256_and_si256(v_mask_lt_k, cur), acc);
+                let s128 = _mm_add_epi32(
+                    _mm256_castsi256_si128(sum_v0),
+                    _mm256_extracti128_si256::<1>(sum_v0),
+                );
+                let s64 = _mm_add_epi32(s128, _mm_shuffle_epi32::<0x4e>(s128));
+                let s32 = _mm_add_epi32(s64, _mm_shuffle_epi32::<0xb1>(s64));
+                let val0 = _mm_cvtsi128_si32(s32);
+
+                let mut cur_lanes = [0i32; 8];
+                unsafe {
+                    std::arch::x86_64::_mm256_storeu_si256(cur_lanes.as_mut_ptr().cast(), cur);
+                }
+                let val1 = val0.wrapping_add(cur_lanes[lane_k as usize]);
+
+                let f0 = val0 as f32;
+                let f1 = val1 as f32;
+                let interp = frac.mul_add(f1 - f0, f0);
+                let out_val = scale.mul_add(interp, bias);
+                unsafe { *out_buf.add(out_idx) = out_val };
+            }
+        }
+
+        chan_ids = unsafe { chan_ids.add(1) };
+        stream = next_stream;
+        rem -= 1;
+    }
+}
+
+/// Scalar fallback / reference for `ANIM_DecompressQuantizedChannels`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn anim_decompress_quantized_channels_scalar(
+    count: u32,
+    mut stream: *const u8,
+    mut chan_ids: *const u16,
+    frame_idx: u32,
+    frac: f32,
+    out_buf: *mut f32,
+    remap_table: *const u16,
+    total_frames: u32,
+    skip_sentinel_plus_16: u32,
+) {
+    if count == 0 {
+        return;
+    }
+    let block_idx = frame_idx >> 6;
+    let sub_frame = frame_idx & 0x3f;
+    let lane_k = (frame_idx & 7) as usize;
+    let num_blocks = total_frames.wrapping_add(0x3f) >> 6;
+    let is_last_block = block_idx == num_blocks.wrapping_sub(1);
+    let skip_val = skip_sentinel_plus_16.wrapping_sub(0x10);
+    let block_bit_bias = (block_idx << 3).wrapping_add(0x80);
+
+    for _ in 0..count {
+        let chan_id = unsafe { *chan_ids } as u32;
+        let stride_dwords = unsafe { *(stream as *const u32) };
+        let next_stream = unsafe { stream.add((stride_dwords as usize) << 2) };
+        let mapped = unsafe { *remap_table.add((chan_id >> 2) as usize) } as u32;
+        if mapped != skip_val {
+            let hdr = unsafe { *(stream.add(4) as *const u32) };
+            let bits_off = hdr & 0xff;
+            let bits_base = (hdr >> 8) & 0xff;
+
+            let bit_off_pos = bits_off.wrapping_mul(block_idx).wrapping_add(0x80);
+            let off_mask = low_bits_mask(bits_off);
+            let mut delta_bit = (unsafe { read_bits_u64(stream, bit_off_pos) } as u32) & off_mask;
+            let next_delta_bit =
+                (unsafe { read_bits_u64(stream, bit_off_pos.wrapping_add(bits_off)) } as u32) & off_mask;
+            let base_bit_pos = bits_off
+                .wrapping_mul(num_blocks)
+                .wrapping_add(bits_base.wrapping_mul(block_idx))
+                .wrapping_add(0x80);
+            let base_val = (unsafe { read_bits_u64(stream, base_bit_pos) } as u32)
+                & low_bits_mask(bits_base);
+            let scale = unsafe { *(stream.add(8) as *const f32) };
+            let bias = unsafe { *(stream.add(12) as *const f32) };
+            let out_idx = (mapped as usize) + ((chan_id & 3) as usize);
+
+            let mut acc = [base_val as i32, 0, 0, 0, 0, 0, 0, 0];
+            let mut cur = [0i32; 8];
+            if is_last_block || next_delta_bit != delta_bit {
+                let delta_bytes = (hdr >> 16) << 5;
+                let delta_base = unsafe { next_stream.sub(delta_bytes as usize) };
+                let mut unary_bit = bits_off
+                    .wrapping_add(bits_base)
+                    .wrapping_mul(num_blocks)
+                    .wrapping_add(block_bit_bias)
+                    .wrapping_add(delta_bit);
+                let mut f = 0u32;
+                loop {
+                    for j in 0..8 {
+                        acc[j] = acc[j].wrapping_add(cur[j]);
+                    }
+                    let carry = cur[7];
+                    f = f.wrapping_add(8);
+                    let bw = (unsafe { read_bits_u64(stream, unary_bit) } as u32).trailing_zeros();
+                    let byte_off = (delta_bit & !31) as usize;
+                    let bit_in_u32 = delta_bit & 31;
+                    let mask = if bw == 0 {
+                        0u32
+                    } else if bw >= 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << bw) - 1
+                    };
+                    let mut run = 0i32;
+                    for j in 0..8 {
+                        let lo = unsafe {
+                            std::ptr::read_unaligned(delta_base.add(byte_off + j * 4) as *const u32)
+                        };
+                        let hi = unsafe {
+                            std::ptr::read_unaligned(delta_base.add(byte_off + 32 + j * 4) as *const u32)
+                        };
+                        let combined = if bit_in_u32 == 0 {
+                            lo
+                        } else {
+                            (lo >> bit_in_u32) | (hi << (32 - bit_in_u32))
+                        };
+                        let m = combined & mask;
+                        let zz = ((m >> 1) ^ 0u32.wrapping_sub(m & 1)) as i32;
+                        run = run.wrapping_add(zz);
+                        cur[j] = carry.wrapping_add(run);
+                    }
+                    unary_bit = unary_bit.wrapping_add(bw).wrapping_add(1);
+                    delta_bit = delta_bit.wrapping_add(bw);
+                    if f > sub_frame {
+                        break;
+                    }
+                }
+            }
+
+            let mut val0 = 0i32;
+            for j in 0..8 {
+                let term = if j < lane_k { cur[j] } else { 0 };
+                val0 = val0.wrapping_add(acc[j].wrapping_add(term));
+            }
+            let val1 = val0.wrapping_add(cur[lane_k]);
+            let f0 = val0 as f32;
+            let f1 = val1 as f32;
+            let interp = frac.mul_add(f1 - f0, f0);
+            unsafe { *out_buf.add(out_idx) = scale.mul_add(interp, bias) };
+        }
+        chan_ids = unsafe { chan_ids.add(1) };
+        stream = next_stream;
+    }
+}
+
+/// Replacement for `ANIM_DecompressQuantizedChannels` (`+0x4f3c8c0`, 825 B, LEAF AVX2).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+extern "win64" fn recomp_anim_decompress_quantized_channels(
+    count: u32,
+    stream: *const u8,
+    chan_ids: *const u16,
+    frame_idx: u32,
+    frac: f32,
+    out_buf: *mut f32,
+    remap_table: *const u16,
+    total_frames: u32,
+    skip_sentinel_plus_16: u32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            unsafe {
+                anim_decompress_quantized_channels_avx2(
+                    count,
+                    stream,
+                    chan_ids,
+                    frame_idx,
+                    frac,
+                    out_buf,
+                    remap_table,
+                    total_frames,
+                    skip_sentinel_plus_16,
+                );
+            }
+            return;
+        }
+    }
+    unsafe {
+        anim_decompress_quantized_channels_scalar(
+            count,
+            stream,
+            chan_ids,
+            frame_idx,
+            frac,
+            out_buf,
+            remap_table,
+            total_frames,
+            skip_sentinel_plus_16,
+        );
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -2097,6 +3613,54 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: VIS_CHECK_ENTITY_CONE_RVA,
             prologue: VIS_CHECK_ENTITY_CONE_PROLOGUE,
             replacement: recomp_vis_check_entity_cone as *const () as usize,
+        },
+        FunctionTarget {
+            name: "GFX_UploadDynamicSrvBuffer",
+            offset: GFX_UPLOAD_DYNAMIC_SRV_RVA,
+            prologue: GFX_UPLOAD_DYNAMIC_SRV_PROLOGUE,
+            replacement: recomp_gfx_upload_dynamic_srv_buffer as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_UpdateSingleBoneWorldTransform",
+            offset: ANIM_UPDATE_SINGLE_BONE_WORLD_RVA,
+            prologue: ANIM_UPDATE_SINGLE_BONE_WORLD_PROLOGUE,
+            replacement: recomp_anim_update_single_bone_world as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_ComputeBoneDeltaQuatTransform",
+            offset: ANIM_COMPUTE_BONE_DELTA_QTS_RVA,
+            prologue: ANIM_COMPUTE_BONE_DELTA_QTS_PROLOGUE,
+            replacement: recomp_anim_compute_bone_delta_qts as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_UpdateBoneChainTransforms",
+            offset: ANIM_UPDATE_BONE_CHAIN_RVA,
+            prologue: ANIM_UPDATE_BONE_CHAIN_PROLOGUE,
+            replacement: recomp_anim_update_bone_chain_transforms as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_ComposeRelativeBoneQuatTransform",
+            offset: ANIM_COMPOSE_RELATIVE_BONE_QTS_RVA,
+            prologue: ANIM_COMPOSE_RELATIVE_BONE_QTS_PROLOGUE,
+            replacement: recomp_anim_compose_relative_bone_qts as *const () as usize,
+        },
+        FunctionTarget {
+            name: "OCCL_BinRasterTriangle",
+            offset: OCCL_BIN_RASTER_TRIANGLE_RVA,
+            prologue: OCCL_BIN_RASTER_TRIANGLE_PROLOGUE,
+            replacement: recomp_occl_bin_raster_triangle as *const () as usize,
+        },
+        FunctionTarget {
+            name: "JOB_WorkStealEntityVFuncLoop",
+            offset: JOB_WORK_STEAL_ENTITY_VFUNC_RVA,
+            prologue: JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE,
+            replacement: recomp_job_work_steal_entity_vfunc as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_DecompressQuantizedChannels",
+            offset: ANIM_DECOMPRESS_QUANTIZED_CHANNELS_RVA,
+            prologue: ANIM_DECOMPRESS_QUANTIZED_CHANNELS_PROLOGUE,
+            replacement: recomp_anim_decompress_quantized_channels as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
@@ -2618,5 +4182,541 @@ mod tests {
         // Dead ahead with wide cone -> visible (1); far off-axis -> culled (0)
         assert_eq!(vis_cone_test_math([0.0, 0.0, 10.0, 0.0], 2.0, cam_pos, cam_dir, 90.0, false, 0.999, test_acos), 1);
         assert_eq!(vis_cone_test_math([20.0, 0.0, 1.0, 0.0], 2.0, cam_pos, cam_dir, 20.0, false, 0.999, test_acos), 0);
+    }
+
+    #[test]
+    fn dynamic_srv_descs_match_format_0x27_constants() {
+        let (res, srv) = build_dynamic_srv_descs(0x80, 0x0000_1234_5678_9ab0);
+        assert_eq!(res[0], 1); // BUFFER
+        assert_eq!(res[4], 0x80); // Width lo
+        assert_eq!(res[5], 0); // Width hi
+        assert_eq!(res[6], 1); // Height
+        assert_eq!(res[7], 0x0001_0001); // Depth=1, Mips=1
+        assert_eq!(res[9], 1); // SampleCount=1
+        assert_eq!(res[11], 1); // Layout=ROW_MAJOR
+        assert_eq!(srv[0], 0x27);
+        assert_eq!(srv[1], 1);
+        assert_eq!(srv[2], 0x1688);
+        assert_eq!(srv[6], 32); // 0x80 / 4 == 32
+        assert_eq!(srv[7], 0);
+        assert_eq!(srv[8], 1); // Flags=1
+        assert_eq!(srv[10], 0x5678_9ab0);
+        assert_eq!(srv[11], 0x0000_1234);
+        assert_eq!(srv[12], 22);
+    }
+
+    #[test]
+    fn anim_mat4_relative_and_compose_qts_match_rotation_and_translation() {
+        // Test all 4 Shepperd quaternion branches:
+        // identity (trace > 0), 180 deg around X, Y, Z (each diagonal dominant).
+        let rot_mats: [[[f32; 4]; 4]; 4] = [
+            // Identity (trace = 3)
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 2.0, 3.0, 1.0],
+            ],
+            // 180 deg around X (r0x = 1, r1y = -1, r2z = -1)
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [4.0, -5.0, 6.0, 1.0],
+            ],
+            // 180 deg around Y (r0x = -1, r1y = 1, r2z = -1)
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [-2.0, 3.0, 7.0, 1.0],
+            ],
+            // 180 deg around Z (r0x = -1, r1y = -1, r2z = 1)
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.5, -1.5, 2.5, 1.0],
+            ],
+        ];
+        let id = [
+            [1.0f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let expected_q = [
+            [0.0f32, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        for (i, mat) in rot_mats.iter().enumerate() {
+            let qts = unsafe { mat4_relative_to_qts(id.as_ptr(), mat.as_ptr()) };
+            for k in 0..4 {
+                assert!(
+                    (qts.q[k] - expected_q[i][k]).abs() < 1e-6,
+                    "branch {i} lane {k}: got {:?} expected {:?}",
+                    qts.q,
+                    expected_q[i]
+                );
+            }
+            for k in 0..3 {
+                assert!((qts.t[k] - mat[3][k]).abs() < 1e-6);
+                assert!((qts.s[k] - 1.0).abs() < 1e-6);
+            }
+        }
+
+        // Verify 90-deg Z rotation with non-unit scale and translation composition.
+        let m_a = [
+            [1.0f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0],
+        ];
+        let m_b = [
+            [0.0f32, 2.0, 0.0, 0.0],
+            [-2.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 3.0, 0.0],
+            [4.0, 5.0, 6.0, 1.0],
+        ];
+        let qts = unsafe { mat4_relative_to_qts(m_a.as_ptr(), m_b.as_ptr()) };
+        assert!((qts.s[0] - 2.0).abs() < 1e-5);
+        assert!((qts.s[1] - 2.0).abs() < 1e-5);
+        assert!((qts.s[2] - 3.0).abs() < 1e-5);
+        // Applying qts.q to (1,0,0) must rotate it to (0,1,0) matching m_b row 0!
+        let rx = quat_rotate_vec(qts.q, [1.0, 0.0, 0.0, 0.0]);
+        assert!(rx[0].abs() < 1e-5 && (rx[1] - 1.0).abs() < 1e-5 && rx[2].abs() < 1e-5, "rx={rx:?}");
+
+        // Verify compose_qts(identity, x) == x and compose_qts(rotZ90, trans(1,0,0)) -> (0,1,0).
+        let rot_z90 = Qts {
+            q: [0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+            t: [10.0, 20.0, 30.0, 0.0],
+            s: [2.0, 2.0, 2.0, 1.0],
+        };
+        let child = Qts {
+            q: [0.0, 0.0, 0.0, 1.0],
+            t: [1.0, 0.0, 0.0, 0.0],
+            s: [0.5, 0.5, 0.5, 1.0],
+        };
+        let composed = compose_qts(rot_z90, child);
+        assert!((composed.t[0] - 10.0).abs() < 1e-5);
+        assert!((composed.t[1] - 22.0).abs() < 1e-5);
+        assert!((composed.t[2] - 30.0).abs() < 1e-5);
+        assert!((composed.s[0] - 1.0).abs() < 1e-5);
+
+        // End-to-end skeleton test for `ANIM_UpdateBoneChainTransforms`,
+        // `ANIM_ComposeRelativeBoneQuatTransform`, `ANIM_ComputeBoneDeltaQuatTransform`,
+        // and `ANIM_UpdateSingleBoneWorldTransform` (3 bones: bone 0 active root-child,
+        // bone 1 skipped (-1) with bind mat, bone 2 active child of skipped bone 1!).
+        #[repr(C, align(16))]
+        struct AlignedBuf<const N: usize>([u8; N]);
+        let mut skel_buf = AlignedBuf([0u8; 4096]);
+        let mut skel = AlignedBuf([0u8; 4096]);
+        let mut group0 = AlignedBuf([0u8; 256]);
+        let mut defaults = AlignedBuf([0u8; 0x50 * 4]);
+        let mut src_buf = AlignedBuf([0u8; 256]);
+        let bind_mats: [[[f32; 4]; 4]; 3] = [
+            // Bone 0 bind matrix: identity at (0, 0, 0)
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            // Bone 1 bind matrix: identity at (1, 0, 0)
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 1.0],
+            ],
+            // Bone 2 bind matrix: identity at (3, 0, 0)
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [3.0, 0.0, 0.0, 1.0],
+            ],
+        ];
+        let direct_parents: [i16; 3] = [-1, 0, 1];
+        let total_bones = 2usize; // 2 active output slots (bone 0 -> slot 0, bone 2 -> slot 1)
+        let remap_stride = 4usize;
+        unsafe {
+            let sb = skel_buf.0.as_mut_ptr();
+            // Root world transform at `total_bones * 48`: translation (10, 0, 0), identity rot/scale.
+            store_qts(sb.add(total_bones * 48), Qts { q: [0.0, 0.0, 0.0, 1.0], t: [10.0, 0.0, 0.0, 0.0], s: [1.0; 4] });
+            // Remap table at `total_bones * 96 + 0x30`: bone 0 -> 0, bone 1 -> -1 (skipped), bone 2 -> 1.
+            let remap = sb.add(total_bones * 96 + 0x30) as *mut i16;
+            *remap.add(0) = 0;
+            *remap.add(1) = -1;
+            *remap.add(2) = 1;
+            // Remapped parent table at `remap + remap_stride`: bone 0 -> -1, bone 1 -> 0, bone 2 -> 0.
+            let ptab = remap.add(remap_stride);
+            *ptab.add(0) = -1;
+            *ptab.add(1) = 0;
+            *ptab.add(2) = 0;
+
+            // Group 0: 3 bones, defaults ptr (+0x28), bind_mats (+0x30), direct_parents (+0x40), count (+0x6c).
+            let g0 = group0.0.as_mut_ptr();
+            *(g0.add(0x28) as *mut *const u8) = defaults.0.as_ptr();
+            *(g0.add(0x30) as *mut *const u8) = bind_mats.as_ptr().cast();
+            *(g0.add(0x40) as *mut *const i16) = direct_parents.as_ptr();
+            *(g0.add(0x6c) as *mut u16) = 3;
+
+            // Default QTS for each bone in `defaults` (stride 0x50): identity Q, T=(0,5,0), S=1.
+            for b in 0..3 {
+                store_qts(
+                    defaults.0.as_mut_ptr().add(b * 0x50),
+                    Qts { q: [0.0, 0.0, 0.0, 1.0], t: [0.0, 5.0, 0.0, 0.0], s: [1.0; 4] },
+                );
+            }
+            // `src_buf`: slot 0 = all 0xffffffff (falls back to default), slot 4 = (2, 0, 0, 0).
+            *(src_buf.0.as_mut_ptr() as *mut [u32; 4]) = [u32::MAX; 4];
+            *(src_buf.0.as_mut_ptr().add(16) as *mut [f32; 4]) = [2.0, 0.0, 0.0, 0.0];
+
+            // Skeleton header: +0x00=sb, +0x14=num_groups(1), +0x18=g0, +0x1d0=split(3), +0x1d4=remap_stride, +0x1d8=total_bones.
+            let sk = skel.0.as_mut_ptr();
+            *(sk as *mut *mut u8) = sb;
+            *(sk.add(0x14) as *mut u32) = 1;
+            *(sk.add(0x18) as *mut *mut u8) = g0;
+            *(sk.add(0x1d0) as *mut i32) = 3;
+            *(sk.add(0x1d4) as *mut u32) = remap_stride as u32;
+            *(sk.add(0x1d8) as *mut u32) = total_bones as u32;
+
+            // idx_buf: 6 u16s per bone -> (t_idx, q_idx, s_idx, ...).
+            // Bone 0: t=slot 4 (2,0,0), q=default, s=default.
+            // Bone 1: skipped.
+            // Bone 2: t=default (0,5,0), q=default, s=default.
+            let idx_buf: [u16; 18] = [
+                4, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0,
+            ];
+
+            recomp_anim_update_bone_chain_transforms(sk, src_buf.0.as_ptr(), idx_buf.as_ptr());
+
+            let world0 = load_qts(sb.add(total_bones * 48 + 0x30));
+            let world1 = load_qts(sb.add(total_bones * 48 + 0x30 + 48));
+            // Bone 0: root (10,0,0) + local (2,0,0) = (12,0,0).
+            assert!((world0.t[0] - 12.0).abs() < 1e-5 && world0.t[1].abs() < 1e-5, "world0={:?}", world0.t);
+            // Bone 2's direct parent is skipped bone 1 (`parent_bone=1`, `ptab[1]=0`):
+            // rel(m_a=bone1 at (1,0,0), m_b=bone0 at (0,0,0)) -> t_rel = (-1,0,0),
+            // parent_world = world0 (12,0,0) + (-1,0,0) = (11,0,0),
+            // world1 = (11,0,0) + local (0,5,0) = (11,5,0)!
+            assert!(
+                (world1.t[0] - 11.0).abs() < 1e-5 && (world1.t[1] - 5.0).abs() < 1e-5,
+                "world1={:?}",
+                world1.t
+            );
+
+            // Also verify `ANIM_UpdateSingleBoneWorldTransform` on bone 2 matches!
+            store_qts(sb.add(total_bones * 48 + 0x30 + 48), Qts::IDENTITY);
+            recomp_anim_update_single_bone_world(sk, 2);
+            let single2 = load_qts(sb.add(total_bones * 48 + 0x30 + 48));
+            assert!(
+                (single2.t[0] - 11.0).abs() < 1e-5 && (single2.t[1] - 5.0).abs() < 1e-5,
+                "single2={:?}",
+                single2.t
+            );
+        }
+    }
+
+    #[test]
+    fn occl_bin_raster_triangle_culls_and_bins_large_and_small_tris_accurately() {
+        unsafe extern "win64" fn accept_small(_tri: *const [f32; 4]) -> u8 {
+            1
+        }
+        unsafe extern "win64" fn reject_small(_tri: *const [f32; 4]) -> u8 {
+            0
+        }
+
+        // Binner buffer: counters (+0x00 large, +0x30 small), z_thresh (+0xf0), flags (+0xf4),
+        // 12 tile lists at 0xfc + t*0xe00 (each 0x700 u16s -> total 0xfc + 12*0xe00 = 0xa8fc).
+        let mut binner = vec![0u8; 0xa900];
+        let mut tri_out = vec![0u8; 256];
+        unsafe {
+            // Initialize small-tri counters at +0x30 to 0x6ff (growing downward).
+            for t in 0..12 {
+                *(binner.as_mut_ptr().add(0x30 + t * 4) as *mut i32) = 0x6ff;
+            }
+            *(binner.as_mut_ptr().add(0xf0) as *mut f32) = 10.0; // z_thresh
+            *(binner.as_mut_ptr().add(0xf4) as *mut u32) = 0x7; // enable depth + subpixel + coverage culls
+        }
+
+        // 1. Backface (negative area2 = (10-20)*(20-10) - (10-10)*(10-10) = -100) -> culled (0).
+        let bf0 = [10.0f32, 10.0, 2.0, 1.0];
+        let bf1 = [20.0f32, 10.0, 2.0, 1.0];
+        let bf2 = [10.0f32, 20.0, 2.0, 1.0];
+        assert_eq!(
+            unsafe {
+                occl_bin_raster_triangle_inner(
+                    binner.as_mut_ptr(),
+                    &bf0,
+                    &bf1,
+                    &bf2,
+                    tri_out.as_mut_ptr(),
+                    0,
+                    100,
+                    accept_small,
+                )
+            },
+            0
+        );
+
+        // 1b. Small triangle beyond z_thresh (flags & 1) -> culled (0).
+        let far0 = [40.0f32, 30.0, 12.0, 1.0];
+        let far1 = [40.0f32, 31.5, 12.0, 1.0];
+        let far2 = [41.5f32, 30.0, 12.0, 1.0];
+        assert_eq!(
+            unsafe {
+                occl_bin_raster_triangle_inner(
+                    binner.as_mut_ptr(),
+                    &far0,
+                    &far1,
+                    &far2,
+                    tri_out.as_mut_ptr(),
+                    0,
+                    100,
+                    accept_small,
+                )
+            },
+            0
+        );
+
+        // 1c. Subpixel triangle whose 3 vertices snap to the same pixel (flags & 2) -> culled (0).
+        let sub0 = [40.1f32, 30.1, 2.0, 1.0];
+        let sub1 = [40.1f32, 30.4, 2.0, 1.0];
+        let sub2 = [40.4f32, 30.1, 2.0, 1.0];
+        assert_eq!(
+            unsafe {
+                occl_bin_raster_triangle_inner(
+                    binner.as_mut_ptr(),
+                    &sub0,
+                    &sub1,
+                    &sub2,
+                    tri_out.as_mut_ptr(),
+                    0,
+                    100,
+                    accept_small,
+                )
+            },
+            0
+        );
+
+        // 2. Large front-facing triangle covering tile (col=0, row=0) -> area2 > 0:
+        // ex0 = v0.x - v1.x = -10, ey0 = 0; ex2 = v2.x - v0.x = 0, ey2 = 10 -> area2 = -10*10 = -100;
+        // swap v1 & v2 for area2 = +100 > 0!
+        let lg0 = [5.0f32, 5.0, 2.0, 1.0];
+        let lg1 = [5.0f32, 15.0, 2.0, 1.0];
+        let lg2 = [15.0f32, 5.0, 4.0, 1.0];
+        // area2 = (5-5)*(5-5) - (5-15)*(15-5) = 0 - (-10)*10 = +100!
+        assert_eq!(
+            unsafe {
+                occl_bin_raster_triangle_inner(
+                    binner.as_mut_ptr(),
+                    &lg0,
+                    &lg1,
+                    &lg2,
+                    tri_out.as_mut_ptr(),
+                    0,
+                    100,
+                    accept_small,
+                )
+            },
+            1
+        );
+        unsafe {
+            assert_eq!(*(binner.as_ptr() as *const i32), 1); // tile 0 large count = 1
+            assert_eq!(*(binner.as_ptr().add(4) as *const i32), 0); // tile 1 untouched
+            assert_eq!(*(binner.as_ptr().add(0xfc) as *const u16), 100); // tri_id = 0 + 100
+            // Untouched tile 1 slot 0 stayed 0 (sparse write!)
+            assert_eq!(*(binner.as_ptr().add(0xefc) as *const u16), 0);
+        }
+
+        // 3. Small triangle (extent <= 4.0) inside tile (col=1, row=1) -> tile index 5,
+        // rejected when small_tri_cb returns 0 and binned downward when it returns 1!
+        let sm0 = [40.0f32, 30.0, 2.0, 1.0];
+        let sm1 = [40.0f32, 31.8, 2.0, 1.0];
+        let sm2 = [41.8f32, 30.0, 2.0, 1.0];
+        assert_eq!(
+            unsafe {
+                occl_bin_raster_triangle_inner(
+                    binner.as_mut_ptr(),
+                    &sm0,
+                    &sm1,
+                    &sm2,
+                    tri_out.as_mut_ptr(),
+                    1,
+                    100,
+                    reject_small,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                occl_bin_raster_triangle_inner(
+                    binner.as_mut_ptr(),
+                    &sm0,
+                    &sm1,
+                    &sm2,
+                    tri_out.as_mut_ptr(),
+                    1,
+                    100,
+                    accept_small,
+                )
+            },
+            1
+        );
+        unsafe {
+            // Tile 5 small counter decremented from 0x6ff to 0x6fe, and wrote 101 at slot 0x6ff!
+            assert_eq!(*(binner.as_ptr().add(0x30 + 5 * 4) as *const i32), 0x6fe);
+            assert_eq!(*(binner.as_ptr().add(0xfc + 5 * 0xe00 + 0x6ff * 2) as *const u16), 101);
+        }
+    }
+
+    #[test]
+    fn job_work_steal_entity_vfunc_visits_every_item_once_with_exact_args() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+        static VISITED_SUM: AtomicU32 = AtomicU32::new(0);
+        static VISITED_CNT: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "win64" fn mock_vfunc(_rcx: *mut u8, _rdx: *mut u8, param: u32, r9: u64) {
+            assert_eq!(param, 0x1337);
+            VISITED_SUM.fetch_add(r9 as u32, SeqCst);
+            VISITED_CNT.fetch_add(1, SeqCst);
+        }
+
+        let vtable: [usize; 3] = [0, 0, mock_vfunc as *const () as usize];
+        let comp: *const usize = vtable.as_ptr();
+        let mut obj = [0usize; 8];
+        obj[0x28 / 8] = (&comp as *const *const usize) as usize;
+
+        const N: usize = 75;
+        let mut entries = vec![0u8; N * 32];
+        for i in 0..N {
+            unsafe {
+                let e = entries.as_mut_ptr().add(i * 32);
+                *(e as *mut usize) = obj.as_mut_ptr() as usize;
+                *e.add(0x0c) = 1; // valid flag
+                *(e.add(0x10) as *mut u64) = ((i as u64) + 1) << 8; // r9 = i + 1
+            }
+        }
+
+        let mut bucket = WorkStealBucket { cur: AtomicU32::new(0), end: N as u32 };
+        VISITED_SUM.store(0, SeqCst);
+        VISITED_CNT.store(0, SeqCst);
+
+        unsafe {
+            job_work_steal_entity_vfunc_inner(
+                &mut bucket,
+                entries.as_ptr(),
+                0x1337,
+                mock_vfunc as *const () as usize,
+                0,
+                0,
+            );
+        }
+        assert_eq!(VISITED_CNT.load(SeqCst), N as u32);
+        assert_eq!(VISITED_SUM.load(SeqCst), ((N * (N + 1)) / 2) as u32);
+    }
+
+    #[test]
+    fn anim_decompress_quantized_channels_avx2_matches_scalar_bit_for_bit() {
+        // Construct a synthetic 3-channel stream (channel 0: skipped, channel 1: constant block,
+        // channel 2: multi-chunk delta-compressed block across 2 blocks = 128 frames).
+        let mut stream = Vec::<u8>::new();
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+
+        // Channel 0 (will be skipped via remap_table == skip_val): 4 dwords (16 bytes).
+        push_u32(&mut stream, 4);
+        push_u32(&mut stream, 0);
+        push_u32(&mut stream, 1.0f32.to_bits());
+        push_u32(&mut stream, 0.0f32.to_bits());
+
+        // Channel 1 (constant block: block 0 offset == block 1 offset == 0, base_val = 42):
+        // 8 dwords (32 bytes): hdr(bits_off=4, bits_base=8, delta_blocks=0), scale=0.5, bias=1.25.
+        let ch1_start = stream.len();
+        push_u32(&mut stream, 8); // stride = 8 dwords = 32 bytes
+        push_u32(&mut stream, (0u32 << 16) | (8u32 << 8) | 4u32);
+        push_u32(&mut stream, 0.5f32.to_bits());
+        push_u32(&mut stream, 1.25f32.to_bits());
+        // Bitstream starts at bit 0x80 (byte 16):
+        // num_blocks=2 -> offsets take 2*4=8 bits (both 0), then bases take 2*8=16 bits (42, 77).
+        let bits_ch1: u64 = (42u64 << 8) | (77u64 << 16);
+        stream.extend_from_slice(&bits_ch1.to_le_bytes());
+        stream.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(stream.len() - ch1_start, 32);
+
+        // Channel 2 (active delta-compressed block, 2 blocks = 128 frames, 16-dword stream + 256B delta tail):
+        // bits_off=8, bits_base=8, delta_blocks=4 (4 * 32 = 128 bytes at end of channel).
+        let ch2_start = stream.len();
+        let ch2_dwords = 6 + 32; // 24B header/bitstream + 128B delta plane = 152B = 38 dwords
+        push_u32(&mut stream, ch2_dwords as u32);
+        push_u32(&mut stream, (4u32 << 16) | (8u32 << 8) | 8u32);
+        push_u32(&mut stream, 0.25f32.to_bits());
+        push_u32(&mut stream, (-3.0f32).to_bits());
+        // Bitstream at byte 16 (bit 0x80):
+        // offsets[0] = 0 (8b), offsets[1] = 15 (8b) -> non-constant!
+        // bases[0] = 10 (8b), bases[1] = 20 (8b).
+        // unary starts at bit 0x80 + 32 + 0 = 0xa0 (byte 20):
+        // encode bit-widths: bw0=3 (0b1000), bw1=2 (0b100), bw2=4 (0b10000), bw3=0 (0b1)
+        // bits: 0001_001_00001_1 -> 0b1_10000_100_1000 = 0x1848 (LSB first: bw0=3 -> bit3=1; bw1=2 -> bit6=1; bw2=4 -> bit11=1; bw3=0 -> bit12=1)
+        let ch2_meta: u32 = 0u32 | (15u32 << 8) | (10u32 << 16) | (20u32 << 24);
+        let ch2_unary: u32 = (1u32 << 3) | (1u32 << 6) | (1u32 << 11) | (1u32 << 12);
+        push_u32(&mut stream, ch2_meta);
+        push_u32(&mut stream, ch2_unary);
+        // 128 bytes (32 u32s) of deterministic delta plane data.
+        for k in 0..32u32 {
+            push_u32(&mut stream, k.wrapping_mul(0x9e37_79b9) ^ 0x1357_9bdf);
+        }
+        assert_eq!(stream.len() - ch2_start, ch2_dwords * 4);
+        // Trailing 8-byte safety pad so unaligned 64-bit `read_bits_u64` never reads past Vec.
+        stream.extend_from_slice(&[0u8; 64]);
+
+        let chan_ids: [u16; 3] = [(0 << 2) | 0, (1 << 2) | 2, (2 << 2) | 1];
+        let remap_table: [u16; 3] = [0x00ff, 4, 8]; // 0x00ff == skip_sentinel_plus_16 - 16 -> skipped!
+
+        for frame_idx in [0u32, 1, 7, 8, 13, 19, 24, 31] {
+            let mut out_scalar = [-999.0f32; 16];
+            let mut out_avx2 = [-999.0f32; 16];
+            unsafe {
+                anim_decompress_quantized_channels_scalar(
+                    3,
+                    stream.as_ptr(),
+                    chan_ids.as_ptr(),
+                    frame_idx,
+                    0.375,
+                    out_scalar.as_mut_ptr(),
+                    remap_table.as_ptr(),
+                    128,
+                    0x010f,
+                );
+            }
+            recomp_anim_decompress_quantized_channels(
+                3,
+                stream.as_ptr(),
+                chan_ids.as_ptr(),
+                frame_idx,
+                0.375,
+                out_avx2.as_mut_ptr(),
+                remap_table.as_ptr(),
+                128,
+                0x010f,
+            );
+            for slot in 0..16 {
+                assert_eq!(
+                    out_avx2[slot].to_bits(),
+                    out_scalar[slot].to_bits(),
+                    "frame {frame_idx} slot {slot} mismatch: avx2={} scalar={}",
+                    out_avx2[slot],
+                    out_scalar[slot]
+                );
+            }
+            // Verify constant channel 1 output: 42 * 0.5 + 1.25 = 22.25 at slot 4 + 2 = 6.
+            assert_eq!(out_avx2[6], 22.25);
+        }
     }
 }
