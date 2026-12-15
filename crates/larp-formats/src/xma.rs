@@ -325,15 +325,23 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    #[inline(always)]
     fn peek32(&self) -> u32 {
+        let byte = self.pos >> 3;
+        let bit = self.pos & 7;
+        if byte + 8 <= self.data.len() {
+            // SAFETY: `byte + 8 <= self.data.len()` guarantees 8 readable bytes.
+            let raw = unsafe { self.data.as_ptr().add(byte).cast::<[u8; 8]>().read_unaligned() };
+            return ((u64::from_be_bytes(raw) << bit) >> 32) as u32;
+        }
         let mut v = 0u64;
-        let byte = self.pos / 8;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
-        (v << (24 + self.pos % 8) >> 32) as u32
+        (v << (24 + bit) >> 32) as u32
     }
 
+    #[inline(always)]
     fn read(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
@@ -343,10 +351,12 @@ impl Bits<'_> {
         v
     }
 
+    #[inline(always)]
     fn bit(&mut self) -> bool {
         self.read(1) != 0
     }
 
+    #[inline(always)]
     fn signed(&mut self, n: u32) -> i32 {
         ((self.read(n) << (32 - n)) as i32) >> (32 - n)
     }
