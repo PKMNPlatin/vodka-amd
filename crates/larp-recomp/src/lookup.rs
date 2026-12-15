@@ -152,6 +152,46 @@ fn murmur3_fmix32(mut h: u32) -> u32 {
 
 /// Replaces `FUN_1401d7580` (inlining `FUN_144f42210` and `FUN_144f42240`).
 ///
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn scan_shader_param_pairs_avx2(pairs: *const u32, n: usize, needle: u32) -> u8 {
+    use std::arch::x86_64::{
+        _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+        _mm256_set1_epi32, _mm256_srli_epi32,
+    };
+    let v_needle = _mm256_set1_epi32(needle as i32);
+    let mut j = 0usize;
+    while j + 4 <= n {
+        // SAFETY: `pairs` holds `n` `(packed, val)` u32 pairs (8 bytes each).
+        let chunk = unsafe { _mm256_loadu_si256(pairs.add(j * 2).cast()) };
+        let shifted = _mm256_srli_epi32::<2>(chunk);
+        let eq = _mm256_cmpeq_epi32(shifted, v_needle);
+        // Even 32-bit lanes (bits 0, 2, 4, 6 -> 0x55) hold `packed`.
+        let mask = (_mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32) & 0x55;
+        if mask != 0 {
+            let k = j + ((mask.trailing_zeros() >> 1) as usize);
+            let packed = unsafe { pairs.add(k * 2).read() };
+            if (packed & 3) == 0 && unsafe { pairs.add(k * 2 + 1).read() } != u32::MAX {
+                return 1;
+            }
+            return 0;
+        }
+        j += 4;
+    }
+    while j < n {
+        let packed = unsafe { pairs.add(j * 2).read() };
+        if (packed >> 2) == needle {
+            if (packed & 3) == 0 && unsafe { pairs.add(j * 2 + 1).read() } != u32::MAX {
+                return 1;
+            }
+            return 0;
+        }
+        j += 1;
+    }
+    0
+}
+
 /// Scans `count` entries in `array`; for each entry dereferences
 /// `table = *(*array[i] + 0xc98) + 8`, searches `table`'s inline key/value
 /// pairs `(packed_key, val)` for `(packed_key >> 2) == (key & 0x3fff_ffff)`,
@@ -162,13 +202,19 @@ pub extern "win64" fn recomp_lookup_shader_param(
     count: u16,
     key: u32,
 ) -> u8 {
-    if count == 0 {
+    let total = usize::from(count);
+    if total == 0 {
         return 0;
     }
     let needle = key & 0x3fff_ffff;
     // SAFETY: `array` holds `count` valid double-indirected parameter tables.
     unsafe {
-        for i in 0..usize::from(count) {
+        for i in 0..total {
+            #[cfg(target_arch = "x86_64")]
+            if i + 1 < total {
+                let next_ptr = *array.add(i + 1);
+                std::arch::x86_64::_mm_prefetch(next_ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+            }
             let obj = *(*array.add(i));
             let table = (obj.add(0xc98) as *const *const u8).read().add(8);
             let n = table.add(3).read() as usize;
@@ -177,6 +223,15 @@ pub extern "win64" fn recomp_lookup_shader_param(
             }
             let off = (table.add(0x0e) as *const u16).read() as usize;
             let pairs = table.add(off) as *const u32;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                if n >= 4 {
+                    if scan_shader_param_pairs_avx2(pairs, n, needle) != 0 {
+                        return 1;
+                    }
+                    continue;
+                }
+            }
             for j in 0..n {
                 let packed = pairs.add(j * 2).read();
                 if (packed >> 2) == needle {
