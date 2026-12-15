@@ -254,10 +254,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 viewDir  = normalize(rayDir);
 
     bool useAltDepth = (cbMain.Load(min(cbMainBase + 324u, RAW_MAX_OFFSET)) & 1u) != 0u;
-    Texture2D<float4> altDepthTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 3008u), NULL_VIEW_SLOT)];
-    float fullDepth = useAltDepth
-        ? abs(altDepthTex.Load(int3(fullPix, 0)).x)
-        : depthTex.Load(int3(fullPix, 0)).x;
+    float fullDepth;
+    if (useAltDepth)
+    {
+        Texture2D<float4> altDepthTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 3008u), NULL_VIEW_SLOT)];
+        fullDepth = abs(altDepthTex.Load(int3(fullPix, 0)).x);
+    }
+    else
+    {
+        fullDepth = ((fullPix.x == pix.x) & (fullPix.y == pix.y))
+            ? depth
+            : depthTex.Load(int3(fullPix, 0)).x;
+    }
 
     float linearZ    = cam8.x / ((cam8.y + 1.0f) - fullDepth);
     float invLinearZ = 1.0f / linearZ;
@@ -326,9 +334,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         mad(cam68.z + cam68.z, (float)jitPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)jitPix.y + 0.5f, 1.0f));
     float3 jitRay   = reconstruct_ray(jitNdc, cam8, cam24, cam40);
-    float  jitDepth = useAltDepth
-        ? abs(altDepthTex.Load(int3(jitPix, 0)).x)
-        : depthTex.Load(int3(jitPix, 0)).x;
+    float jitDepth;
+    if (useAltDepth)
+    {
+        Texture2D<float4> altDepthTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 3008u), NULL_VIEW_SLOT)];
+        jitDepth = abs(altDepthTex.Load(int3(jitPix, 0)).x);
+    }
+    else
+    {
+        jitDepth = depthTex.Load(int3(jitPix, 0)).x;
+    }
     float  jitZ     = cam8.x / ((cam8.y + 1.0f) - jitDepth);
     float3 jitPos   = jitRay * jitZ;
 
@@ -356,6 +371,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const float2 gridSizeF  = float2((float)gridW, (float)gridH);
         const float  invSafeZ   = 1.0f / max(9.99999975e-06f, linearZ);
         const int    layerCap   = min(maxLayers, 4096);
+
+        // Hoist affine probe-pixel -> grid-delta and ray-dot-N plane terms out of the 6xN loop.
+        const float2 gridStep   = gridSizeF * cam68.zw;
+        const float2 gridBias   = mad(0.5f, gridStep, -gridPos);
+        const float3 rayBase    = reconstruct_ray(float2(cam68.z - 1.0f, 1.0f - cam68.w), cam8, cam24, cam40);
+        const float3 rayDX      = float3(cam8.z, cam24.y, cam40.x) * (2.0f * cam68.z);
+        const float3 rayDY      = float3(cam8.w, cam24.z, cam40.y) * (-2.0f * cam68.w);
+        const float  planeC0    = dot(rayBase, N) * invLinearZ;
+        const float  planeCX    = dot(rayDX, N) * invLinearZ;
+        const float  planeCY    = dot(rayDY, N) * invLinearZ;
+        const float  planeBias  = negPlaneD * invLinearZ;
 
         const int2   baseCell = int2(gridPos - 0.5f);
         const int2   curCell  = int2(gridPos);
@@ -387,15 +413,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
 
                 uint pWord0 = pRaw.x;
-                float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
-                float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
-                float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
+                float2 pPix = float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u);
                 float3 pN   = decode_norm8x3(pRaw.z);
 
-                float2 dGrid = mad(gridSizeF, pUV, -gridPos);
+                float2 dGrid   = mad(pPix, gridStep, gridBias);
                 float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
                 float ndot     = max(0.0f, dot(pN, N));
-                float pPlaneD  = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
+                float pPlaneD  = abs(mad(pZ, mad(pPix.x, planeCX, mad(pPix.y, planeCY, planeC0)), planeBias));
                 float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
                 float absDz    = abs(pZ - linearZ);
                 float wDepth   = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
@@ -412,7 +436,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 {
                     risWeightSum += w;
                     float u = hash24_to_unit(probeIdx + bnZBits);
-                    if (u < (w / risWeightSum))
+                    if (u * risWeightSum < w)
                     {
                         risIdx = (int)probeIdx;
                     }
@@ -504,34 +528,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     float3 shAcc      = 0.0f;
     float  shWSum     = 0.0f;
-    float3 fallbackSh = 0.0f;
 
     [loop]
-    for (uint k = 0u; k < 5u; ++k)
+    for (uint k = 0u; k < 4u; ++k)
     {
-        bool isFallback = (k == 4u);
         int pid = select(k == 0u, topIdx.x,
                   select(k == 1u, topIdx.y,
-                  select(k == 2u, topIdx.z,
-                  select(k == 3u, topIdx.w, selectedProbe))));
+                  select(k == 2u, topIdx.z, topIdx.w)));
         float pw = select(k == 0u, topWeight.x,
                    select(k == 1u, topWeight.y,
-                   select(k == 2u, topWeight.z,
-                   select(k == 3u, topWeight.w, 0.0f))));
-        bool active = select(isFallback, shWSum == 0.0f, (pw > 0.0f) & (pid != -1));
-        if (active)
+                   select(k == 2u, topWeight.z, topWeight.w)));
+        if ((pw > 0.0f) & (pid != -1))
         {
-            float3 rgb = eval_probe_sh(shBuf, shBase, pid, shB);
-            if (isFallback)
-            {
-                fallbackSh = rgb;
-            }
-            else
-            {
-                float3 comp = select(rgb > 1.0f, sqrt(rgb), rgb);
-                shAcc  = mad(comp, pw, shAcc);
-                shWSum += pw;
-            }
+            float3 rgb  = eval_probe_sh(shBuf, shBase, pid, shB);
+            float3 comp = select(rgb > 1.0f, sqrt(rgb), rgb);
+            shAcc  = mad(comp, pw, shAcc);
+            shWSum += pw;
         }
     }
 
@@ -548,6 +560,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
     else
     {
+        float3 fallbackSh = eval_probe_sh(shBuf, shBase, selectedProbe, shB);
         diffIrr = (fallbackSh * INV_PI) * expCur.x;
     }
 
@@ -615,7 +628,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float agePow  = asfloat(cbMain.Load(min(cbMainBase + 128u, RAW_MAX_OFFSET)));
     float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
 
-    float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
+    float bentDotN = saturate(1.17647052f * (dot(shDir, N) * bentLen));
     uint  metaWord = select(noProbeFound, 128u, 0u) | ((uint)(7.0f * bentDotN) << 4u) | (uint)(15.0f * ageVal);
     RWTexture2D<uint4> outMetaTex = ResourceDescriptorHeap[min(tab1_320.y, NULL_VIEW_SLOT)];
     outMetaTex[pix] = uint4(metaWord, 0u, 0u, 0u);
