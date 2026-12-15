@@ -12817,7 +12817,6 @@ impl HostList {
     /// command (barrier, dispatch, copy, clear, or foreign pass) may alter
     /// indirect argument buffers.
     #[inline(always)]
-    #[inline(always)]
     pub(crate) fn bump_indirect_epoch(&self) {
         // Single-threaded writer per open `HostList`: plain load+add+store
         // avoids a ~18-cycle `lock xadd` RMW on every barrier/dispatch/UAV draw.
