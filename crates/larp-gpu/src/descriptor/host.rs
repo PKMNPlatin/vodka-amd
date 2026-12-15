@@ -4073,11 +4073,15 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
 ///   texture, which ends the views of it (`super::stage::forgot`; the
 ///   textures made for placed views are kept for the run).
 pub(crate) struct TextureUse {
-    /// A view the title placed, as a view of the texture made for its
-    /// memory or cast over it ([`placed_texture`]); none for any other view.
-    pub(crate) placed: Option<View>,
+    /// The effective host texture resource handle (0 if not `Shader`/`Unordered`),
+    /// avoiding touching `Kept::view` on the `draw::readable` fast path.
+    pub(crate) resource: usize,
     /// The host side of the view (as placed).
     pub(crate) side: TextureSide,
+    /// Diagnostics only: a view the title placed, as a view of the texture
+    /// made for its memory or cast over it ([`placed_texture`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) placed: Option<Box<View>>,
 }
 
 /// A texture view's host side, as a use asks for it ([`TextureUse`]).
@@ -4086,6 +4090,10 @@ pub(crate) struct TextureSide {
     /// A view the title placed in another format that is a view of the
     /// texture the host writes there (`crate::formatviews`).
     pub(crate) cast: bool,
+    /// `true` if the effective view is `View::Unordered`, `false` for `View::Shader`.
+    pub(crate) unordered: bool,
+    /// Whether `placed_texture(view)` returned `Some(_)`.
+    pub(crate) is_placed: bool,
     /// The texture's host copy.
     pub(crate) copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
     /// Of an unordered view of a depth texture: its colour twin, which the
@@ -4094,7 +4102,7 @@ pub(crate) struct TextureSide {
     /// Of a shader view of a texture made for a placed view: the texture the
     /// host writes in the same memory, whose texels it shows
     /// (`crate::resource::alias_of`).
-    pub(crate) alias: Option<usize>,
+    pub(crate) alias: Option<std::num::NonZeroUsize>,
 }
 
 impl TextureSide {
@@ -4107,16 +4115,24 @@ impl TextureSide {
                 let this = *resource as crate::object::This;
                 TextureSide {
                     cast: placed && !crate::resource::made_for_views(this),
+                    unordered: false,
+                    is_placed: placed,
                     copy: crate::resource::host_side(this).map(|(copy, _)| copy),
                     twin: None,
-                    alias: crate::resource::alias_of(this).map(|source| source as usize),
+                    alias: crate::resource::alias_of(this).and_then(|source| std::num::NonZeroUsize::new(source as usize)),
                 }
             }
             View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
-                Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
-                None => TextureSide::default(),
+                Some((copy, twin)) => TextureSide {
+                    unordered: true,
+                    is_placed: placed,
+                    copy: Some(copy),
+                    twin,
+                    ..TextureSide::default()
+                },
+                None => TextureSide { unordered: true, is_placed: placed, ..TextureSide::default() },
             },
-            _ => TextureSide::default(),
+            _ => TextureSide { is_placed: placed, ..TextureSide::default() },
         }
     }
 
@@ -4155,8 +4171,18 @@ pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
     if !texture {
         return None;
     }
-    let side = TextureSide::of(shown, placed.is_some());
-    Some(TextureUse { placed, side })
+    let is_placed = placed.is_some();
+    let resource = match shown {
+        View::Shader(r, _) | View::Unordered(r, ..) => *r,
+        _ => 0,
+    };
+    let side = TextureSide::of(shown, is_placed);
+    Some(TextureUse {
+        resource,
+        side,
+        #[cfg(feature = "diagnostics")]
+        placed: placed.map(Box::new),
+    })
 }
 
 /// Diagnostics builds: at every use of a

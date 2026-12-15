@@ -9879,7 +9879,11 @@ fn readable(
     let mut found = drawstat::OTHER;
     const UNORDERED_ACCESS: u32 = 0x8;
     // A view of nothing: nothing to make readable, now or later.
-    if crate::descriptor::stage::of_nothing(view) {
+    let is_null = match staged {
+        Some(taken) => taken.of_nothing(),
+        None => crate::descriptor::stage::of_nothing(view),
+    };
+    if is_null {
         #[cfg(feature = "diagnostics")]
         drawstat::add(found, 1);
         if let Some(key) = &key_view {
@@ -9896,49 +9900,44 @@ fn readable(
         drawstat::add(drawstat::TEXTURE_KEPT, 1);
         texture_check::compare(view, kept);
     }
-    let fresh_placed;
-    let placed = match kept {
-        Some(kept) => kept.placed.as_ref(),
-        None => {
-            fresh_placed = crate::descriptor::host::placed_texture(view);
-            fresh_placed.as_ref()
-        }
-    };
-    let view = placed.unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
+    let fresh_placed;
     let fresh;
-    let copy = match staged.and_then(crate::descriptor::stage::Taken::answer) {
-        Some((resolved, _stamp, _range)) => {
-            #[cfg(feature = "diagnostics")]
-            {
-                drawstat::add(drawstat::RESOLVED_STAGED, 1);
-                let (shadow, address, len) = resolved;
-                let now = crate::descriptor::host::buffer_copy(view);
-                resolved_check::compare(
-                    Asker::TableView.words(),
-                    "the staged view",
-                    address,
-                    len,
-                    _stamp,
-                    Some(_range),
-                    Some((shadow, address, len)),
-                    now.as_ref().map(|(s, a, l)| (&**s, *a, *l)),
-                );
-            }
-            resolved.0.used_again();
-            Some(resolved)
+    let (placed_view, is_placed, copy) = if let Some(kept) = kept {
+        // Staged texture view: carries its resolved resource/side in Cache Line 0
+        // and has no buffer copy, avoiding touching `Kept::view` or `Kept::resolved`.
+        (None, kept.side.is_placed, None)
+    } else if let Some((resolved, _stamp, _range)) = staged.and_then(crate::descriptor::stage::Taken::answer) {
+        // Staged buffer view: never a placed texture, avoiding touching `Kept::view`.
+        #[cfg(feature = "diagnostics")]
+        {
+            drawstat::add(drawstat::RESOLVED_STAGED, 1);
+            let (shadow, address, len) = resolved;
+            let now = crate::descriptor::host::buffer_copy(view);
+            resolved_check::compare(
+                Asker::TableView.words(),
+                "the staged view",
+                address,
+                len,
+                _stamp,
+                Some(_range),
+                Some((shadow, address, len)),
+                now.as_ref().map(|(s, a, l)| (&**s, *a, *l)),
+            );
         }
-        // A view of a texture has no buffer copy.
-        None if kept.is_some() => None,
-        None => {
-            #[cfg(feature = "diagnostics")]
-            if crate::descriptor::host::buffer_range(view).is_some_and(|r| r.1 > 0) {
-                drawstat::add(drawstat::FINDS + Asker::TableView as usize, 1);
-            }
-            fresh = crate::descriptor::host::try_buffer_copy(view)?;
-            fresh.as_ref().map(|(copy, address, len)| (&**copy, *address, *len))
+        resolved.0.used_again();
+        (None, false, Some(resolved))
+    } else {
+        fresh_placed = crate::descriptor::host::placed_texture(view);
+        let placed = fresh_placed.as_ref();
+        let shown = placed.unwrap_or(view);
+        #[cfg(feature = "diagnostics")]
+        if crate::descriptor::host::buffer_range(shown).is_some_and(|r| r.1 > 0) {
+            drawstat::add(drawstat::FINDS + Asker::TableView as usize, 1);
         }
+        fresh = crate::descriptor::host::try_buffer_copy(shown)?;
+        (placed, placed.is_some(), fresh.as_ref().map(|(copy, address, len)| (&**copy, *address, *len)))
     };
     if let Some((shadow, address, len)) = copy {
         let who = match kind {
@@ -9990,116 +9989,132 @@ fn readable(
                 }
             }
         }
-    }
-    #[cfg(feature = "diagnostics")]
-    if found == drawstat::OTHER && view.is_buffer() {
-        found = drawstat::BUFFER_NONE;
-    }
-    // A texture view's host side, asked by the uses below that read it
-    // (`crate::descriptor::host::TextureSide`) unless it was kept.
-    let mut asked = None;
-    match (view, kind) {
-        (View::Shader(resource, _), ResourceType::Srv) => {
-            #[cfg(feature = "diagnostics")]
-            if found == drawstat::OTHER {
-                found = drawstat::TEXTURE;
-            }
-            let this = *resource as This;
-            // Its host side: whether it is a view the title placed in
-            // another format that is a view of the texture the host writes
-            // there (`crate::formatviews`), its host copy, and an alias.
-            let side = match kept {
-                Some(kept) => &kept.side,
-                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, placed.is_some())),
-            };
-            #[cfg(feature = "diagnostics")]
-            drawstat::add(drawstat::TEXTURE_RESOLVED, u64::from(side.copy.is_some()));
-            // A view the title placed, in another format, in the memory of
-            // a texture the host writes: that texture's texels, copied on
-            // the host (title memory does not have them).
-            let alias = side.alias.map(|source| source as This);
-            let aliased = alias.is_some_and(|source| crate::texture::alias(list, this, source));
-            // Diagnostics: a use of a texture the title fills.
-            #[cfg(feature = "diagnostics")]
-            if !aliased
-                && let Some(copy) = &side.copy
-                && copy.title_written()
-            {
-                crate::texture::used(this);
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = aliased;
-            if let Some(copy) = &side.copy {
-                // Read through a view in another format by a command that
-                // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
-                // the command's use of it is the write, as the console
-                // reads the memory as it is.
-                let written_here = side.cast && {
-                    CAST_USE_DIRTY.set(true);
-                    CAST_USE.with_borrow_mut(|c| c.read(*resource))
-                };
-                if !written_here {
-                    const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
-                }
-                // Read again in the list, the note stands until a texture
-                // of the list is written: but a view placed by the title,
-                // an alias's copy, and a depth texture (a draw between may
-                // write it) are asked at every use.
-                const DEPTH_STENCIL: u32 = 0x2;
-                if placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
-                    steady = Some(Steady::Texture);
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            if let Some(copy) = &side.copy {
-                // SAFETY: a live resource.
-                let d = unsafe { copy.texture.GetDesc() };
-                crate::skinstat::read(*resource as usize, &d);
-                if d.Flags.0 & 7 == 0 {
-                    tracing::trace!(
-                        resource = format_args!("{resource:#x}"),
-                        ?d,
-                        "texture read: a shader reads a texture the title fills"
-                    );
-                }
-            }
+    } else {
+        #[cfg(feature = "diagnostics")]
+        if found == drawstat::OTHER && placed_view.unwrap_or(view).is_buffer() {
+            found = drawstat::BUFFER_NONE;
         }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
-            #[cfg(feature = "diagnostics")]
-            if found == drawstat::OTHER {
-                found = drawstat::TEXTURE_UNORDERED;
-            }
-            #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(*resource as This);
-            // Its host side: its host copy and a depth texture's twin.
-            let side = match kept {
-                Some(kept) => &kept.side,
-                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, placed.is_some())),
-            };
-            #[cfg(feature = "diagnostics")]
-            if let Some(copy) = &side.copy {
-                drawstat::add(drawstat::TEXTURE_RESOLVED, 1);
-                // SAFETY: a live resource.
-                let d = unsafe { copy.texture.GetDesc() };
-                crate::skinstat::written(*resource as usize, &d);
-            }
-            if let Some(copy) = &side.copy {
-                list.uses(*resource as This, copy, UNORDERED_ACCESS);
-                match &side.twin {
-                    // Unordered access to a depth texture is its colour
-                    // twin's, which holds what the texture does from the
-                    // title's barrier into that layout on
-                    // (`HostList::twin_in`).
-                    Some(twin) => list.holds_twin(twin),
-                    None => {
+        // A texture view's host side, asked by the uses below that read it
+        // (`crate::descriptor::host::TextureSide`) unless it was kept.
+        let mut asked = None;
+        let (tex_kind, resource) = match kept {
+            Some(k) if k.resource != 0 => (Some(k.side.unordered), k.resource),
+            Some(_) => (None, 0),
+            None => match placed_view.unwrap_or(view) {
+                View::Shader(r, _) => (Some(false), *r),
+                View::Unordered(r, _, _) => (Some(true), *r),
+                _ => (None, 0),
+            },
+        };
+        match (tex_kind, kind) {
+            (Some(false), ResourceType::Srv) => {
+                #[cfg(feature = "diagnostics")]
+                if found == drawstat::OTHER {
+                    found = drawstat::TEXTURE;
+                }
+                let this = resource as This;
+                // Its host side: whether it is a view the title placed in
+                // another format that is a view of the texture the host writes
+                // there (`crate::formatviews`), its host copy, and an alias.
+                let side = match kept {
+                    Some(kept) => &kept.side,
+                    None => &*asked.insert(crate::descriptor::host::TextureSide::of(
+                        placed_view.unwrap_or(view),
+                        is_placed,
+                    )),
+                };
+                #[cfg(feature = "diagnostics")]
+                drawstat::add(drawstat::TEXTURE_RESOLVED, u64::from(side.copy.is_some()));
+                // A view the title placed, in another format, in the memory of
+                // a texture the host writes: that texture's texels, copied on
+                // the host (title memory does not have them).
+                let alias = side.alias.map(|source| source.get() as This);
+                let aliased = alias.is_some_and(|source| crate::texture::alias(list, this, source));
+                // Diagnostics: a use of a texture the title fills.
+                #[cfg(feature = "diagnostics")]
+                if !aliased
+                    && let Some(copy) = &side.copy
+                    && copy.title_written()
+                {
+                    crate::texture::used(this);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = aliased;
+                if let Some(copy) = &side.copy {
+                    // Read through a view in another format by a command that
+                    // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
+                    // the command's use of it is the write, as the console
+                    // reads the memory as it is.
+                    let written_here = side.cast && {
                         CAST_USE_DIRTY.set(true);
-                        CAST_USE.with_borrow_mut(|c| c.wrote(*resource));
+                        CAST_USE.with_borrow_mut(|c| c.read(resource))
+                    };
+                    if !written_here {
+                        const SHADER_READ: u32 = 0x40 | 0x80;
+                        list.uses(this, copy, SHADER_READ);
+                    }
+                    // Read again in the list, the note stands until a texture
+                    // of the list is written: but a view placed by the title,
+                    // an alias's copy, and a depth texture (a draw between may
+                    // write it) are asked at every use.
+                    const DEPTH_STENCIL: u32 = 0x2;
+                    if !is_placed && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
+                        steady = Some(Steady::Texture);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some(copy) = &side.copy {
+                    // SAFETY: a live resource.
+                    let d = unsafe { copy.texture.GetDesc() };
+                    crate::skinstat::read(resource, &d);
+                    if d.Flags.0 & 7 == 0 {
+                        tracing::trace!(
+                            resource = format_args!("{resource:#x}"),
+                            ?d,
+                            "texture read: a shader reads a texture the title fills"
+                        );
                     }
                 }
             }
+            (Some(true), ResourceType::Uav) => {
+                #[cfg(feature = "diagnostics")]
+                if found == drawstat::OTHER {
+                    found = drawstat::TEXTURE_UNORDERED;
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::capture::note_target(resource as This);
+                // Its host side: its host copy and a depth texture's twin.
+                let side = match kept {
+                    Some(kept) => &kept.side,
+                    None => &*asked.insert(crate::descriptor::host::TextureSide::of(
+                        placed_view.unwrap_or(view),
+                        is_placed,
+                    )),
+                };
+                #[cfg(feature = "diagnostics")]
+                if let Some(copy) = &side.copy {
+                    drawstat::add(drawstat::TEXTURE_RESOLVED, 1);
+                    // SAFETY: a live resource.
+                    let d = unsafe { copy.texture.GetDesc() };
+                    crate::skinstat::written(resource, &d);
+                }
+                if let Some(copy) = &side.copy {
+                    list.uses(resource as This, copy, UNORDERED_ACCESS);
+                    match &side.twin {
+                        // Unordered access to a depth texture is its colour
+                        // twin's, which holds what the texture does from the
+                        // title's barrier into that layout on
+                        // (`HostList::twin_in`).
+                        Some(twin) => list.holds_twin(twin),
+                        None => {
+                            CAST_USE_DIRTY.set(true);
+                            CAST_USE.with_borrow_mut(|c| c.wrote(resource));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
     #[cfg(feature = "diagnostics")]
     drawstat::add(found, 1);
