@@ -553,6 +553,12 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// Reusable `Arc<Shadow>` slots for `execute_indirect` argument and count
+    /// buffers so consecutive indirect draws against the same `Shadow` skip
+    /// per-draw `Arc::clone` + `Arc::drop` atomic refcount bouncing across
+    /// `larp-list-*` threads.
+    indirect_args: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    indirect_count: Option<std::sync::Arc<crate::shadow::Shadow>>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -3741,6 +3747,8 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            indirect_args,
+            indirect_count,
             fed_held,
             kept_list,
             kept_ptrs,
@@ -3831,6 +3839,8 @@ impl State {
         *input_index = None;
         input_copies.clear();
         *rect_indirect_cache = None;
+        *indirect_args = None;
+        *indirect_count = None;
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
@@ -9090,13 +9100,21 @@ impl State {
             return false;
         }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        let Some(found_args) = self.memo.find_ref(arguments, len, Asker::Indirect).ok().flatten() else {
             setup_failed("arguments outside title buffers");
             return false;
         };
-        let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
-                Some(s) => Some((s, at)),
+        if !self.indirect_args.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, found_args)) {
+            self.indirect_args = Some(std::sync::Arc::clone(found_args));
+        }
+        let counter_at = match count {
+            Some(at) => match self.memo.find_ref(at, 4, Asker::Indirect).ok().flatten() {
+                Some(found_count) => {
+                    if !self.indirect_count.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, found_count)) {
+                        self.indirect_count = Some(std::sync::Arc::clone(found_count));
+                    }
+                    Some(at)
+                }
                 None => {
                     setup_failed("count outside title buffers");
                     return false;
@@ -9105,14 +9123,16 @@ impl State {
             None => None,
         };
         // Keep the refresh, bounds checks, capture and dispatch on the same record.
+        let args_span = self.indirect_args.as_ref().unwrap().span();
         let water = if kind == DISPATCH && max == 1 && count.is_none() {
-            self.water_arguments(p, &records, args.span())
+            self.water_arguments(p, &records, args_span)
         } else {
             None
         };
         let arguments = water.as_ref().map_or(arguments, |r| r.address);
-        let offset = args.offset(arguments);
-        if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
+        let offset = self.indirect_args.as_ref().unwrap().offset(arguments);
+        let count_offset = counter_at.map(|at| self.indirect_count.as_ref().unwrap().offset(at));
+        if !crate::indirect::aligned_offsets(offset, count_offset) {
             setup_failed("unaligned host argument or count offset");
             return false;
         }
@@ -9131,9 +9151,10 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {
-            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-            if let Some((s, at)) = &counter {
-                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+            let args_ref = self.indirect_args.as_ref().unwrap();
+            args_ref.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+            if let Some(at) = counter_at {
+                self.indirect_count.as_ref().unwrap().refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
             }
             let mut ran_compute = false;
             let resolved = if expand_rects {
@@ -9151,10 +9172,12 @@ impl State {
                 if let Some(c) = cached {
                     Some((Some(c.buffer.clone()), c.offset, DRAW, c.dst_stride))
                 } else {
-                    let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                    let count_arg = counter_at
+                        .zip(count_offset)
+                        .map(|(_, off)| (&self.indirect_count.as_ref().unwrap().buffer, off));
                     match crate::indirect::expand_rect_draw(
                         list,
-                        (&args.buffer, offset),
+                        (&args_ref.buffer, offset),
                         count_arg,
                         kind,
                         stride,
@@ -9183,7 +9206,7 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
+                crate::indirect::bound_split(list, (&args_ref.buffer, offset), hash.unwrap_or_default())
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
@@ -9192,9 +9215,11 @@ impl State {
             {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                let count_arg = counter_at
+                    .zip(count_offset)
+                    .map(|(_, off)| (&self.indirect_count.as_ref().unwrap().buffer, off));
                 ran_compute = true;
-                crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
+                crate::indirect::bound_guarded(list, (&args_ref.buffer, offset), stride, max, count_arg)
                     .map(|(b, o)| {
                         static LOGGED: std::sync::Once = std::sync::Once::new();
                         LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
@@ -9214,7 +9239,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                let bounded_ref = clamped.as_ref().unwrap_or(&args.buffer);
+                let bounded_ref = clamped.as_ref().unwrap_or(&self.indirect_args.as_ref().unwrap().buffer);
                 crate::indirect::record_check(list, (bounded_ref, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
@@ -9226,7 +9251,6 @@ impl State {
             }
             (clamped, at, exec_kind, exec_stride)
         };
-        let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
             setup_failed("no host signature");
             return false;
@@ -9281,20 +9305,24 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("indirect"));
         #[cfg(feature = "diagnostics")]
-        self.draw_bytes(
-            list,
-            Some(crate::capture::ByteView {
-                label: "indirect arguments".to_owned(),
-                address: arguments,
-                len,
-                note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if clamped.is_some() {
-                    Err("rewritten into the scratch buffer: not read".to_owned())
-                } else {
-                    Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
-                },
-            }),
-        );
+        {
+            let byte_view = {
+                let args_ref = self.indirect_args.as_ref().unwrap();
+                let bounded_ref = clamped.as_ref().unwrap_or(&args_ref.buffer);
+                crate::capture::ByteView {
+                    label: "indirect arguments".to_owned(),
+                    address: arguments,
+                    len,
+                    note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
+                    host: if clamped.is_some() {
+                        Err("rewritten into the scratch buffer: not read".to_owned())
+                    } else {
+                        Ok((bounded_ref.clone(), at, format!("copy {} {}", args_ref.id(), args_ref.placement()), len))
+                    },
+                }
+            };
+            self.draw_bytes(list, Some(byte_view));
+        }
         #[cfg(feature = "diagnostics")]
         let cells = if kind == DISPATCH { None } else { self.cells_before(list) };
         #[cfg(feature = "diagnostics")]
@@ -9304,6 +9332,7 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
         let signature = &self.last_sig.2.as_ref().unwrap().0;
+        let bounded = clamped.as_ref().unwrap_or(&self.indirect_args.as_ref().unwrap().buffer);
         if let Some((param, dword)) = parts {
             unsafe {
                 for part in 0..crate::indirect::SPLIT {
@@ -9315,14 +9344,15 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
+            let count_res = counter_at.map(|_| &self.indirect_count.as_ref().unwrap().buffer);
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
                     max,
                     bounded,
                     at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    count_res,
+                    count_offset.unwrap_or(0),
                 )
             }
         }
