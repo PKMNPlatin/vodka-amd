@@ -946,7 +946,9 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        let exact_fp = !fast_fp && super::lower::host_rdna() & super::rdna::EXACT_OPT != 0;
         self.m.set_fast_fp(fast_fp);
+        self.m.set_exact_float_opt(exact_fp);
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()
@@ -955,7 +957,7 @@ impl Shader {
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);
-        self.m.set_allow_fmad_contract(fast_fp);
+        self.m.set_allow_fmad_contract(fast_fp || exact_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

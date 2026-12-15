@@ -166,8 +166,11 @@ pub mod rdna {
     pub const FRACT: u32 = 8;
     /// `v_cvt_f16_f32` / `v_cvt_pkrtz_f16_f32`: single hardware `legacyF32ToF16` without enabling NaN-unsafe `FAST_FP`.
     pub const F16_CVT: u32 = 16;
+    /// NaN-safe IEEE-exact float peepholes, float CSE commutativity, non-strict `FMad` contraction
+    /// (outside `strict_fp_insts`), and native dynamic `v_med3_f32` without LLVM `fast` flags.
+    pub const EXACT_OPT: u32 = 32;
     /// All RDNA float forms enabled.
-    pub const ALL: u32 = 31;
+    pub const ALL: u32 = 63;
 }
 
 /// On an AMD RDNA host ([`set_host_rdna`]): which console float instructions are emitted as

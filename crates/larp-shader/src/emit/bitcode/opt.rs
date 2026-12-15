@@ -155,6 +155,7 @@ struct KeyCtx<'a> {
     funcs: &'a [Func],
     consts: &'a [(Ty, Const)],
     fast_fp: bool,
+    exact_fp_opt: bool,
 }
 
 impl KeyCtx<'_> {
@@ -162,7 +163,8 @@ impl KeyCtx<'_> {
     fn bin_commutes(&self, op: Bin, ty: Ty) -> bool {
         matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
             && (matches!(self.types[ty.0 as usize], TypeDef::Int(_))
-                || (self.fast_fp && matches!(self.types[ty.0 as usize], TypeDef::Float)))
+                || ((self.fast_fp || self.exact_fp_opt)
+                    && matches!(self.types[ty.0 as usize], TypeDef::Float)))
     }
 
     #[inline]
@@ -181,7 +183,7 @@ impl KeyCtx<'_> {
         matches!(
             (name, args.len(), opcode),
             ("dx.op.binary.i32", 3, Some(37..=40)) | ("dx.op.tertiary.i32", 4, Some(48 | 49))
-        ) || (self.fast_fp
+        ) || ((self.fast_fp || self.exact_fp_opt)
             && matches!(
                 (name, args.len(), opcode),
                 ("dx.op.binary.f32", 3, Some(35 | 36)) | ("dx.op.tertiary.f32", 4, Some(46))
@@ -770,7 +772,7 @@ impl Module {
                 self.fold_quad_derivatives();
             }
         }
-        if self.fast_fp
+        if (self.fast_fp || self.exact_fp_opt)
             && self.allow_fmad_contract
             && passes & (FOLD | DEAD) == (FOLD | DEAD)
         {
@@ -1517,6 +1519,15 @@ impl Module {
             return None;
         };
         (self.f32_value(zero) == Some(0.0)).then_some(x)
+    }
+
+    /// IEEE-exact sign-bit negation: `fsub -0.0, x` (flips only bit 31 for every
+    /// float including `±0.0`, `±Inf`, and `NaN`).
+    fn negated_float_exact(&self, v: V) -> Option<V> {
+        let &Op::Bin(Bin::Sub, zero, x) = self.op_of(v)? else {
+            return None;
+        };
+        (self.f32_value(zero).is_some_and(|z| z.to_bits() == 0x8000_0000)).then_some(x)
     }
 
     fn binary_i32_operands(&self, op: &Op, opcode: i64) -> Option<(V, V)> {
@@ -2351,6 +2362,76 @@ impl Module {
                         _ => return None,
                     }
                 }
+                if self.exact_fp_opt && matches!(self.types[ty.0 as usize], TypeDef::Float) {
+                    let fa = self.f32_value(a).filter(|x| x.is_finite());
+                    let fb = self.f32_value(b).filter(|x| x.is_finite());
+                    if let (Some(x), Some(y)) = (fa, fb) {
+                        let r = match op {
+                            Bin::Add => Some(x + y),
+                            Bin::Sub => Some(x - y),
+                            Bin::Mul => Some(x * y),
+                            Bin::SDiv if y != 0.0 => Some(x / y),
+                            _ => None,
+                        };
+                        if let Some(r) = r.filter(|r| r.is_finite()) {
+                            return Some(self.f32(r.to_bits()));
+                        }
+                    }
+                    match (op, fa, fb) {
+                        // IEEE-754 exact identities (preserve ±0.0, ±Inf, and NaN):
+                        (Bin::Add, _, Some(y)) if y.to_bits() == 0x8000_0000 => return Some(a),
+                        (Bin::Add, Some(x), _) if x.to_bits() == 0x8000_0000 => return Some(b),
+                        (Bin::Sub, _, Some(y)) if y.to_bits() == 0 => return Some(a),
+                        (Bin::Sub, Some(x), _) if x.to_bits() == 0x8000_0000 => {
+                            return self.negated_float_exact(b);
+                        }
+                        (Bin::Mul, _, Some(y)) if y == 1.0 => return Some(a),
+                        (Bin::Mul, Some(x), _) if x == 1.0 => return Some(b),
+                        (Bin::Mul, None, Some(y)) => {
+                            if let Some(na) = self.negated_float_exact(a) {
+                                let neg_y = self.f32((-y).to_bits());
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, na, neg_y);
+                                *changed = true;
+                            }
+                            return None;
+                        }
+                        (Bin::Mul, Some(x), None) => {
+                            if let Some(nb) = self.negated_float_exact(b) {
+                                let neg_x = self.f32((-x).to_bits());
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, neg_x, nb);
+                                *changed = true;
+                            }
+                            return None;
+                        }
+                        (Bin::Mul, None, None) => {
+                            if let (Some(na), Some(nb)) =
+                                (self.negated_float_exact(a), self.negated_float_exact(b))
+                            {
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, na, nb);
+                                *changed = true;
+                            }
+                            return None;
+                        }
+                        (Bin::SDiv, _, Some(y)) if y == 1.0 => return Some(a),
+                        // Division by an exact normal power of two `±2^k` (|k| <= 125) is
+                        // bit-exact as multiplication by `±2^-k` for every IEEE-754 float.
+                        (Bin::SDiv, None, Some(y))
+                            if y.is_normal() && (y.to_bits() & 0x007f_ffff) == 0 =>
+                        {
+                            let exp = ((y.to_bits() >> 23) & 0xff) as i32 - 127;
+                            if (-125..=125).contains(&exp) {
+                                let inv = 1.0f32 / y;
+                                if inv.is_normal() && (inv.to_bits() & 0x007f_ffff) == 0 {
+                                    let inv_v = self.f32(inv.to_bits());
+                                    self.insts[i as usize].op = Op::Bin(Bin::Mul, a, inv_v);
+                                    *changed = true;
+                                }
+                            }
+                            return None;
+                        }
+                        _ => return None,
+                    }
+                }
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
                 // every `x` (a negative zero, a signalling NaN).
                 let bits = self.int_bits(ty)?;
@@ -3129,11 +3210,15 @@ impl Module {
                     if a == b && (self.fast_fp || self.bounded(a, 4).is_some()) {
                         return Some(a);
                     }
-                    if self.fast_fp {
+                    if self.fast_fp || self.exact_fp_opt {
                         for (v, k) in [(a, b), (b, a)] {
                             if let Some(k) = self.f32_value(k)
                                 && (if op_code == 35 { k <= 0.0 } else { k >= 1.0 })
-                                && self.is_unit_interval(v, 3)
+                                && if self.fast_fp {
+                                    self.is_unit_interval(v, 3)
+                                } else {
+                                    self.is_unit_interval_exact(v, 3)
+                                }
                             {
                                 return Some(v);
                             }
@@ -3154,9 +3239,10 @@ impl Module {
                             }
                         };
                         // `FMin(FMax(x, k1), k2)` / `FMax(FMin(x, k1), k2)`:
-                        // - If `k1 == 0.0, k2 == 1.0` (or `1.0, 0.0`): fold to `Saturate(x)`!
-                        // - If `FMin(FMax(x, k1), k2)` with `k2 <= k1`: always `k2`!
-                        // - If `FMax(FMin(x, k1), k2)` with `k2 >= k1`: always `k2`!
+                        // - `FMin(FMax(x, +0.0), 1.0)` -> `Saturate(x)` (NaN-exact!).
+                        // - `FMax(FMin(x, 1.0), +0.0)` -> `Saturate(x)` under `fast_fp` or when `x` is bounded (non-NaN).
+                        // - `FMin(FMax(x, k1), k2)` with `k2 <= k1` -> `k2` (avoiding -0/+0 flip when not `fast_fp`).
+                        // - `FMax(FMin(x, k1), k2)` with `k2 >= k1` -> `k2`.
                         for (inner_v, outer_k_v) in [(a, b), (b, a)] {
                             if let Some(k2) = self.float_k(outer_k_v)
                                 && k2.is_finite()
@@ -3166,9 +3252,15 @@ impl Module {
                                     if let Some(k1) = self.float_k(inner_k_v)
                                         && k1.is_finite()
                                     {
-                                        if (op_code == 36 && k1 == 0.0 && k2 == 1.0)
-                                            || (op_code == 35 && k1 == 1.0 && k2 == 0.0)
-                                        {
+                                        let sat_exact_min_max = op_code == 36
+                                            && (self.fast_fp && k1 == 0.0 || k1.to_bits() == 0)
+                                            && k2 == 1.0;
+                                        let sat_max_min = op_code == 35
+                                            && k1 == 1.0
+                                            && (self.fast_fp && k2 == 0.0
+                                                || (k2.to_bits() == 0
+                                                    && self.bounded(x, 4).is_some()));
+                                        if sat_exact_min_max || sat_max_min {
                                             let f32t = self.float();
                                             let i32t = self.int(32);
                                             let sig = self.func_ty(f32t, vec![i32t, f32t]);
@@ -3185,9 +3277,16 @@ impl Module {
                                             *changed = true;
                                             return None;
                                         }
-                                        if (op_code == 36 && k2 <= k1)
-                                            || (op_code == 35 && k2 >= k1)
-                                        {
+                                        let collapse = if self.fast_fp {
+                                            (op_code == 36 && k2 <= k1)
+                                                || (op_code == 35 && k2 >= k1)
+                                        } else {
+                                            (op_code == 36
+                                                && (k2 < k1 || k2.to_bits() == k1.to_bits()))
+                                                || (op_code == 35
+                                                    && (k2 > k1 || k2.to_bits() == k1.to_bits()))
+                                        };
+                                        if collapse {
                                             return Some(self.f32(k2.to_bits()));
                                         }
                                     }
@@ -3197,6 +3296,7 @@ impl Module {
                         // GCN `v_med3_f32(x, lo, hi)` with constant bounds `lo <= hi`:
                         // `FMax(FMin(x, lo), FMin(FMax(x, lo), hi))` -> `FMin(FMax(x, lo), hi)`
                         // and dual `FMin(FMax(x, hi), FMax(FMin(x, hi), lo))` -> `FMax(FMin(x, hi), lo)`.
+                        // Exact even for NaN (minNum/maxNum evaluate both sides to `lo` / `hi`).
                         for (clamp_side, inner_side) in [(b, a), (a, b)] {
                             if let Some((ca, cb)) = bin_f32(clamp_side, other_code)
                                 && let Some((pa, pb)) = bin_f32(inner_side, other_code)
@@ -3209,12 +3309,23 @@ impl Module {
                                         for (x1, k1_v) in [(ma, mb), (mb, ma)] {
                                             if let Some(k1) = self.float_k(k1_v)
                                                 && k1.is_finite()
+                                                && (self.fast_fp
+                                                    || !(k1 == 0.0
+                                                        && k2 == 0.0
+                                                        && k1.to_bits() != k2.to_bits()))
                                                 && ((op_code == 35 && k1 <= k2)
                                                     || (op_code == 36 && k1 >= k2))
                                             {
                                                 let matches_p = (pa == x1
-                                                    && self.float_k(pb) == Some(k1))
-                                                    || (pb == x1 && self.float_k(pa) == Some(k1));
+                                                    && self.float_k(pb).is_some_and(|p| {
+                                                        p.to_bits() == k1.to_bits()
+                                                            || (self.fast_fp && p == k1)
+                                                    }))
+                                                    || (pb == x1
+                                                        && self.float_k(pa).is_some_and(|p| {
+                                                            p.to_bits() == k1.to_bits()
+                                                                || (self.fast_fp && p == k1)
+                                                        }));
                                                 if matches_p {
                                                     return Some(clamp_side);
                                                 }
@@ -3363,30 +3474,87 @@ impl Module {
                             }
                             return None;
                         }
-                    } else if let (Some(ka), Some(kb), Some(kc)) =
-                        (self.float_k(a), self.float_k(b), self.float_k(c))
-                        && ka.is_finite()
-                        && kb.is_finite()
-                        && kc.is_finite()
-                    {
-                        let res = ka.mul_add(kb, kc);
-                        if res != 0.0
-                            || ((ka.is_sign_negative() ^ kb.is_sign_negative())
-                                == kc.is_sign_negative())
+                    } else {
+                        if let (Some(ka), Some(kb), Some(kc)) =
+                            (self.float_k(a), self.float_k(b), self.float_k(c))
+                            && ka.is_finite()
+                            && kb.is_finite()
+                            && kc.is_finite()
                         {
-                            return Some(self.f32(res.to_bits()));
+                            let res = ka.mul_add(kb, kc);
+                            if res != 0.0
+                                || ((ka.is_sign_negative() ^ kb.is_sign_negative())
+                                    == kc.is_sign_negative())
+                            {
+                                return Some(self.f32(res.to_bits()));
+                            }
+                        }
+                        if self.exact_fp_opt {
+                            let fa = self.f32_value(a).filter(|x| x.is_finite());
+                            let fb = self.f32_value(b).filter(|x| x.is_finite());
+                            let fc = self.f32_value(c).filter(|x| x.is_finite());
+                            if fa == Some(1.0) {
+                                self.insts[i as usize].op = Op::Bin(Bin::Add, b, c);
+                                *changed = true;
+                                return None;
+                            }
+                            if fb == Some(1.0) {
+                                self.insts[i as usize].op = Op::Bin(Bin::Add, a, c);
+                                *changed = true;
+                                return None;
+                            }
+                            if fc.is_some_and(|z| z.to_bits() == 0x8000_0000) {
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, a, b);
+                                *changed = true;
+                                return None;
+                            }
+                            if let (Some(na), Some(nb)) =
+                                (self.negated_float_exact(a), self.negated_float_exact(b))
+                            {
+                                if let Op::Call(_, ref mut mut_args) = self.insts[i as usize].op {
+                                    mut_args[1] = na;
+                                    mut_args[2] = nb;
+                                    *changed = true;
+                                }
+                                return None;
+                            }
+                            if let (Some(na), Some(kb)) = (self.negated_float_exact(a), fb) {
+                                let neg_k = self.f32((-kb).to_bits());
+                                if let Op::Call(_, ref mut mut_args) = self.insts[i as usize].op {
+                                    mut_args[1] = na;
+                                    mut_args[2] = neg_k;
+                                    *changed = true;
+                                }
+                                return None;
+                            }
+                            if let (Some(ka), Some(nb)) = (fa, self.negated_float_exact(b)) {
+                                let neg_k = self.f32((-ka).to_bits());
+                                if let Op::Call(_, ref mut mut_args) = self.insts[i as usize].op {
+                                    mut_args[1] = neg_k;
+                                    mut_args[2] = nb;
+                                    *changed = true;
+                                }
+                                return None;
+                            }
                         }
                     }
                     return None;
                 }
-                if self.fast_fp
+                if (self.fast_fp || self.exact_fp_opt)
                     && name == "dx.op.unary.f32"
                     && let &[opcode, a] = args.as_slice()
                 {
                     let op = self.int_value(opcode);
                     if op == Some(7) {
                         if let Some(x) = self.f32_value(a).filter(|v| v.is_finite()) {
-                            return Some(self.f32(x.clamp(0.0, 1.0).to_bits()));
+                            let sat = if x <= 0.0 {
+                                0.0f32
+                            } else if x >= 1.0 {
+                                1.0f32
+                            } else {
+                                x
+                            };
+                            return Some(self.f32(sat.to_bits()));
                         }
                         if self.unary_float_arg(a, 7).is_some() {
                             return Some(a);
@@ -3446,6 +3614,30 @@ impl Module {
             Some(Op::Phi(inc)) if !inc.is_empty() && inc.len() <= 4 => {
                 inc.iter().all(|&(x, _)| self.is_unit_interval(x, depth - 1))
             }
+            _ => false,
+        }
+    }
+
+    /// Strict IEEE-exact variant of [`Self::is_unit_interval`]: provably in
+    /// `[+0.0, 1.0]` (never NaN, never `-0.0`).
+    fn is_unit_interval_exact(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.f32_value(v) {
+            return (0.0..=1.0).contains(&k) && k.to_bits() != 0x8000_0000;
+        }
+        if self.unary_float_arg(v, 7).is_some() {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        match self.op_of(v) {
+            Some(&Op::Select(_, a, b)) => {
+                self.is_unit_interval_exact(a, depth - 1)
+                    && self.is_unit_interval_exact(b, depth - 1)
+            }
+            Some(Op::Phi(inc)) if !inc.is_empty() && inc.len() <= 4 => inc
+                .iter()
+                .all(|&(x, _)| self.is_unit_interval_exact(x, depth - 1)),
             _ => false,
         }
     }
@@ -3919,7 +4111,8 @@ impl Module {
                 // round; float ones commute when fast_fp is enabled.
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                     && (self.int_bits(inst.ty).is_some()
-                        || (self.fast_fp && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)));
+                        || ((self.fast_fp || self.exact_fp_opt)
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)));
                 let (a, b) = if commutes && b < a {
                     (*b, *a)
                 } else {
@@ -3939,7 +4132,7 @@ impl Module {
                     (name, key_args.len(), opcode),
                     ("dx.op.binary.i32", 3, Some(37..=40))
                         | ("dx.op.tertiary.i32", 4, Some(48 | 49))
-                ) || (self.fast_fp
+                ) || ((self.fast_fp || self.exact_fp_opt)
                     && matches!(
                         (name, key_args.len(), opcode),
                         ("dx.op.binary.f32", 3, Some(35 | 36))
@@ -4588,6 +4781,7 @@ impl Module {
                         funcs: &self.funcs,
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
+                        exact_fp_opt: self.exact_fp_opt,
                     };
                     match known.get_or_insert(&ctx, i) {
                         Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
@@ -4623,6 +4817,7 @@ impl Module {
                         funcs: &self.funcs,
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
+                        exact_fp_opt: self.exact_fp_opt,
                     };
                     if let Lookup::Hit(first) = read.get_or_insert(&ctx, i)
                         && !kinds_apart(&index_kinds, i, first)
@@ -10217,6 +10412,7 @@ mod tests {
             funcs: &funcs,
             consts: &consts,
             fast_fp: false,
+            exact_fp_opt: false,
         };
         let mut set = InstSet::default();
         let mut ref_map: HashMap<RefKey, V> = HashMap::new();

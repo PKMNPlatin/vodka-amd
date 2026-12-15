@@ -300,6 +300,9 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// Enables NaN/Inf-safe IEEE-exact float peepholes, float CSE commutativity,
+    /// and non-strict `FMad` contraction without emitting LLVM `fast` (`0x1f`) flags.
+    exact_fp_opt: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -481,6 +484,12 @@ impl Module {
     /// instructions and fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    /// Enables NaN/Inf-safe IEEE-exact float peepholes and float CSE commutativity
+    /// without emitting LLVM `fast` (`nnan ninf nsz arcp`) flags on binary ops.
+    pub fn set_exact_float_opt(&mut self, on: bool) {
+        self.exact_fp_opt = on;
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay

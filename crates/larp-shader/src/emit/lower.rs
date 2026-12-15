@@ -6351,6 +6351,17 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        // On AMD RDNA (`MED3 | EXACT_OPT`), emit the 4-op median directly so Mesa RADV/ACO
+        // pattern-matches it into a single native `v_med3_f32` (whose NaN rule already matches
+        // the console's); also skip the 12-op NaN guard whenever all three operands are bounded.
+        if (host_rdna() & (super::rdna::MED3 | super::rdna::EXACT_OPT)
+            == (super::rdna::MED3 | super::rdna::EXACT_OPT))
+            || (self.s.m.bounded(a, 12).is_some()
+                && self.s.m.bounded(b, 12).is_some()
+                && self.s.m.bounded(third, 12).is_some())
+        {
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
