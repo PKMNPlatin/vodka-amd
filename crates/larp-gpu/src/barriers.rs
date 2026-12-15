@@ -440,10 +440,34 @@ pub(crate) fn resolve_subresource_layout(
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
+    bracket_with_post_sync(texture, access, false)
+}
+
+/// Like [`bracket`], and when `sync_held` is true for `ACCESS_COPY_DEST`
+/// (a coalesced prelude list sharing an `ExecuteCommandLists` with later lists),
+/// also emits a per-texture same-layout post-copy barrier for subresources
+/// already in a `COPY_DEST`-compatible layout instead of needing a full-GPU
+/// global `SYNC_ALL` barrier.
+pub(crate) fn bracket_with_post_sync(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+    sync_held: bool,
+) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
     for (sub, layout) in texture.layouts() {
         if holds(layout, access) {
+            if sync_held && access == ACCESS_COPY_DEST {
+                let (sync_after, access_after) = around_scope(layout);
+                back.push(Texture {
+                    sync: [SYNC_COPY, sync_after],
+                    access: [ACCESS_COPY_DEST, access_after],
+                    layout: [layout, layout],
+                    resource: texture.texture.as_raw(),
+                    sub,
+                    flags: 0,
+                });
+            }
             continue;
         }
         let [to, from] = around(&texture.texture, sub, layout, access);
