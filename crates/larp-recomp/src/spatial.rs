@@ -25,6 +25,20 @@ use super::{FunctionTarget, RecompStatus};
 pub const SPATIAL_RADIUS_CULL_RVA: usize = 0x54c_03e0;
 /// Image RVA of `CULL_AdvanceSpatialGridIterator` (`0x144eaa760 - 0x140000000`).
 pub const ADVANCE_SPATIAL_GRID_ITER_RVA: usize = 0x4ea_a760;
+/// Image RVA of `MATH_BarycentricBasisSearch` (`0x144da09d0 - 0x140000000`).
+pub const BARYCENTRIC_BASIS_SEARCH_RVA: usize = 0x4da_09d0;
+/// Image RVA of `OBJ_DispatchMaskedChildren` (`0x144e66e10 - 0x140000000`).
+pub const DISPATCH_MASKED_CHILDREN_RVA: usize = 0x4e6_6e10;
+
+pub(crate) const BARYCENTRIC_BASIS_SEARCH_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50,
+    0xc5, 0x78, 0x29, 0x54, 0x24, 0x40,
+];
+
+pub(crate) const DISPATCH_MASKED_CHILDREN_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x83,
+    0x79, 0x04, 0x00, 0x74, 0x61, 0x48,
+];
 
 const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
 const BITSET_VTABLE_FN_B_RVA: usize = 0x23c_73d0;
@@ -498,6 +512,141 @@ pub extern "win64" fn recomp_advance_spatial_grid_iter(iter: *mut u8) {
     }
 }
 
+/// Replacement for `sub_144DA09D0` (`+0x4da09d0`, 0.37% total CPU in dense crowds):
+/// 3-vector barycentric/basis search over `count` 3×vec4 blocks (`48 B` stride).
+/// Hoists invariant pointers/count, prefetches 4 entries ahead, eliminates the
+/// 7-instruction 4×4 transpose per iteration, and skips the 16-instruction
+/// `rsqrt + rcp` normalize in `mode == 1` whenever any dot product is `<= 0.0`.
+#[inline]
+pub(crate) unsafe fn barycentric_basis_search_inner(
+    mode: u32,
+    p: &[f32; 4],
+    rows: *const [f32; 4],
+    count: i32,
+    out: &mut [f32; 4],
+) -> i32 {
+    *out = [0.0; 4];
+    if count <= 0 {
+        return -1;
+    }
+    let n = count as usize;
+    let (px, py, pz) = (p[0], p[1], p[2]);
+    let mut best = -1i32;
+
+    if (mode & !2) == 0 {
+        let mut best_min = -f32::MAX;
+        let mut best_neg = 3.0f32;
+        for i in 0..n {
+            #[cfg(target_arch = "x86_64")]
+            if i + 4 < n {
+                // SAFETY: prefetch is a non-faulting hint.
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                        rows.add((i + 4) * 3).cast::<i8>(),
+                    );
+                }
+            }
+            // SAFETY: `i < n` and `rows` holds `n * 3` aligned `[f32; 4]` rows.
+            let (r0, r1, r2) = unsafe { (*rows.add(i * 3), *rows.add(i * 3 + 1), *rows.add(i * 3 + 2)) };
+            let v0 = pz.mul_add(r0[2], py.mul_add(r0[1], px * r0[0]));
+            let v1 = pz.mul_add(r1[2], py.mul_add(r1[1], px * r1[0]));
+            let v2 = pz.mul_add(r2[2], py.mul_add(r2[1], px * r2[0]));
+            let m = v0.min(v1).min(v2);
+            if best_min < m {
+                let neg = (u32::from(v0 < 0.0) + u32::from(v1 < 0.0) + u32::from(v2 < 0.0)) as f32;
+                if neg <= best_neg {
+                    *out = [v0, v1, v2, 0.0];
+                    best = (i * 3) as i32;
+                    best_min = m;
+                    best_neg = neg;
+                }
+            }
+        }
+        return best;
+    }
+
+    if mode == 1 {
+        const EPS: f32 = 9.999999974752427e-07; // 0x358637bd (1e-6)
+        for i in 0..n {
+            #[cfg(target_arch = "x86_64")]
+            if i + 4 < n {
+                // SAFETY: prefetch is a non-faulting hint.
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                        rows.add((i + 4) * 3).cast::<i8>(),
+                    );
+                }
+            }
+            // SAFETY: `i < n` and `rows` holds `n * 3` aligned `[f32; 4]` rows.
+            let (r0, r1, r2) = unsafe { (*rows.add(i * 3), *rows.add(i * 3 + 1), *rows.add(i * 3 + 2)) };
+            let v0 = pz.mul_add(r0[2], py.mul_add(r0[1], px * r0[0]));
+            let v1 = pz.mul_add(r1[2], py.mul_add(r1[1], px * r1[0]));
+            let v2 = pz.mul_add(r2[2], py.mul_add(r2[1], px * r2[0]));
+            // Since `EPS > 0`, `v_k / |v| > EPS` requires all 3 components `> 0`.
+            if v0 <= 0.0 || v1 <= 0.0 || v2 <= 0.0 {
+                continue;
+            }
+            let len_sq = v2.mul_add(v2, v1.mul_add(v1, v0 * v0));
+            if len_sq >= f32::MIN_POSITIVE {
+                let inv_len = 1.0 / len_sq.sqrt();
+                let n0 = v0 * inv_len;
+                let n1 = v1 * inv_len;
+                let n2 = v2 * inv_len;
+                if n0 > EPS && n1 > EPS && n2 > EPS {
+                    *out = [n0, n1, n2, 0.0];
+                    best = (i * 3) as i32;
+                }
+            }
+        }
+    }
+
+    best
+}
+
+pub extern "win64" fn recomp_barycentric_basis_search(
+    mode: u32,
+    p: *const [f32; 4],
+    list: *const u8,
+    out: *mut [f32; 4],
+) -> i32 {
+    // SAFETY: verified against `sub_144DA09D0` (`list+4 = i32 count`, `list+8 = *const [f32; 4]`).
+    unsafe {
+        let count = *(list.add(4) as *const i32);
+        let rows = *(list.add(8) as *const *const [f32; 4]);
+        barycentric_basis_search_inner(mode, &*p, rows, count, &mut *out)
+    }
+}
+
+/// Replacement for `sub_144E66E10` (`+0x4e66e10`, 0.18% total CPU in dense crowds):
+/// dispatches virtual slot `[vt + 0x10]` for each child whose bit is set in the
+/// 9-bit active mask `([this + 0x10] >> 22) & 0x1ff`, using `trailing_zeros`
+/// instead of scanning `0..count` one bit at a time.
+pub extern "win64" fn recomp_dispatch_masked_children(this: *mut u8, arg: *mut u8) {
+    // SAFETY: verified against `sub_144E66E10`.
+    unsafe {
+        let mut count = *(this.add(4) as *const u32);
+        if count == 0 {
+            return;
+        }
+        let mut mask = (*(this.add(0x10) as *const u32) >> 22) & 0x1ff;
+        while mask != 0 {
+            let idx = mask.trailing_zeros();
+            if idx >= count {
+                break;
+            }
+            let arr = *(this.add(8) as *const *const *mut u8);
+            let child = *arr.add(idx as usize);
+            let vt = *(child as *const *const usize);
+            let f: unsafe extern "win64" fn(*mut u8, *mut u8) = std::mem::transmute(*vt.add(2));
+            f(child, arg);
+            // Reload count & active mask in case the virtual call mutated `this`.
+            count = *(this.add(4) as *const u32);
+            let next_mask = (*(this.add(0x10) as *const u32) >> 22) & 0x1ff;
+            mask = next_mask & !((1u32 << (idx + 1)) - 1);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -513,6 +662,18 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: ADVANCE_SPATIAL_GRID_ITER_RVA,
             prologue: ADVANCE_SPATIAL_GRID_ITER_PROLOGUE,
             replacement: recomp_advance_spatial_grid_iter as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MATH_BarycentricBasisSearch",
+            offset: BARYCENTRIC_BASIS_SEARCH_RVA,
+            prologue: BARYCENTRIC_BASIS_SEARCH_PROLOGUE,
+            replacement: recomp_barycentric_basis_search as *const () as usize,
+        },
+        FunctionTarget {
+            name: "OBJ_DispatchMaskedChildren",
+            offset: DISPATCH_MASKED_CHILDREN_RVA,
+            prologue: DISPATCH_MASKED_CHILDREN_PROLOGUE,
+            replacement: recomp_dispatch_masked_children as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
