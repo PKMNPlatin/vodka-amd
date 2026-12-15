@@ -426,19 +426,7 @@ pub mod conv {
                 (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
                 (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
             ] {
-                for (((xr, xi), ir_p), ii_p) in rr
-                    .chunks_exact(BLOCK)
-                    .rev()
-                    .zip(ri.chunks_exact(BLOCK).rev())
-                    .zip(ir.chunks_exact(BLOCK))
-                    .zip(ii.chunks_exact(BLOCK))
-                {
-                    for b in 0..BLOCK {
-                        let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
-                        acc_re[b] += xr * ir_v - xi * ii_v;
-                        acc_im[b] += xr * ii_v + xi * ir_v;
-                    }
-                }
+                accumulate_partitions(acc_re, acc_im, rr, ri, ir, ii);
             }
 
             self.ring_head = if head + 1 == self.num_partitions {
@@ -466,6 +454,170 @@ pub mod conv {
                 let gain = gain_start + gain_step * (i as f32);
                 *dst = re * IFFT_SCALE * gain;
             }
+        }
+    }
+
+    #[inline]
+    fn accumulate_partitions(
+        acc_re: &mut [f32],
+        acc_im: &mut [f32],
+        rr: &[f32],
+        ri: &[f32],
+        ir: &[f32],
+        ii: &[f32],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
+            let has_avx2_fma = true;
+            #[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
+            let has_avx2_fma = {
+                static DETECTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                match DETECTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    2 => true,
+                    1 => false,
+                    _ => {
+                        let ok = std::arch::is_x86_feature_detected!("avx2")
+                            && std::arch::is_x86_feature_detected!("fma");
+                        DETECTED.store(if ok { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                        ok
+                    }
+                }
+            };
+            if has_avx2_fma {
+                // SAFETY: AVX2 + FMA feature presence verified at compile or runtime.
+                unsafe { accumulate_partitions_avx2_fma(acc_re, acc_im, rr, ri, ir, ii) };
+                return;
+            }
+        }
+        for (((xr, xi), ir_p), ii_p) in rr
+            .chunks_exact(BLOCK)
+            .rev()
+            .zip(ri.chunks_exact(BLOCK).rev())
+            .zip(ir.chunks_exact(BLOCK))
+            .zip(ii.chunks_exact(BLOCK))
+        {
+            for b in 0..BLOCK {
+                let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
+                acc_re[b] += xr * ir_v - xi * ii_v;
+                acc_im[b] += xr * ii_v + xi * ir_v;
+            }
+        }
+    }
+
+    /// AVX2+FMA 4-partition batched complex MAC over split real/imag buffers.
+    /// Keeps each 8-bin accumulator pair in YMM registers across 4 partitions to
+    /// cut L1 accumulator load/store traffic 4x while streaming partitions linearly.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn accumulate_partitions_avx2_fma(
+        acc_re: &mut [f32],
+        acc_im: &mut [f32],
+        rr: &[f32],
+        ri: &[f32],
+        ir: &[f32],
+        ii: &[f32],
+    ) {
+        use core::arch::x86_64::{_mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps};
+        const _: () = assert!(BLOCK % 16 == 0);
+        let parts = rr.len() / BLOCK;
+        if parts == 0 {
+            return;
+        }
+        let total = parts * BLOCK;
+        assert!(
+            acc_re.len() == BLOCK
+                && acc_im.len() == BLOCK
+                && rr.len() >= total
+                && ri.len() >= total
+                && ir.len() >= total
+                && ii.len() >= total
+        );
+        let acc_re_p = acc_re.as_mut_ptr();
+        let acc_im_p = acc_im.as_mut_ptr();
+        let rr_p = rr.as_ptr();
+        let ri_p = ri.as_ptr();
+        let ir_p = ir.as_ptr();
+        let ii_p = ii.as_ptr();
+
+        let mut p = 0usize;
+        while p + 4 <= parts {
+            let r0 = (parts - 1 - p) * BLOCK;
+            let r1 = (parts - 2 - p) * BLOCK;
+            let r2 = (parts - 3 - p) * BLOCK;
+            let r3 = (parts - 4 - p) * BLOCK;
+            let i0 = p * BLOCK;
+            let i1 = (p + 1) * BLOCK;
+            let i2 = (p + 2) * BLOCK;
+            let i3 = (p + 3) * BLOCK;
+            let mut b = 0usize;
+            while b < BLOCK {
+                // SAFETY: all offsets are bounded by `parts * BLOCK` and `BLOCK` per the assert above.
+                unsafe {
+                    let mut ar = _mm256_loadu_ps(acc_re_p.add(b));
+                    let mut ai = _mm256_loadu_ps(acc_im_p.add(b));
+
+                    macro_rules! mac_part {
+                        ($ro:expr, $io:expr) => {{
+                            let xr = _mm256_loadu_ps(rr_p.add($ro + b));
+                            let xi = _mm256_loadu_ps(ri_p.add($ro + b));
+                            let ir_v = _mm256_loadu_ps(ir_p.add($io + b));
+                            let ii_v = _mm256_loadu_ps(ii_p.add($io + b));
+                            ar = _mm256_fmadd_ps(xr, ir_v, ar);
+                            ar = _mm256_fnmadd_ps(xi, ii_v, ar);
+                            ai = _mm256_fmadd_ps(xr, ii_v, ai);
+                            ai = _mm256_fmadd_ps(xi, ir_v, ai);
+                        }};
+                    }
+
+                    mac_part!(r0, i0);
+                    mac_part!(r1, i1);
+                    mac_part!(r2, i2);
+                    mac_part!(r3, i3);
+
+                    _mm256_storeu_ps(acc_re_p.add(b), ar);
+                    _mm256_storeu_ps(acc_im_p.add(b), ai);
+                }
+                b += 8;
+            }
+            p += 4;
+        }
+        while p < parts {
+            let ro = (parts - 1 - p) * BLOCK;
+            let io = p * BLOCK;
+            let mut b = 0usize;
+            while b < BLOCK {
+                // SAFETY: all offsets are bounded by `parts * BLOCK` and `BLOCK` per the assert above.
+                unsafe {
+                    let xr0 = _mm256_loadu_ps(rr_p.add(ro + b));
+                    let xi0 = _mm256_loadu_ps(ri_p.add(ro + b));
+                    let ir0 = _mm256_loadu_ps(ir_p.add(io + b));
+                    let ii0 = _mm256_loadu_ps(ii_p.add(io + b));
+                    let mut ar0 = _mm256_loadu_ps(acc_re_p.add(b));
+                    let mut ai0 = _mm256_loadu_ps(acc_im_p.add(b));
+                    ar0 = _mm256_fmadd_ps(xr0, ir0, ar0);
+                    ar0 = _mm256_fnmadd_ps(xi0, ii0, ar0);
+                    ai0 = _mm256_fmadd_ps(xr0, ii0, ai0);
+                    ai0 = _mm256_fmadd_ps(xi0, ir0, ai0);
+                    _mm256_storeu_ps(acc_re_p.add(b), ar0);
+                    _mm256_storeu_ps(acc_im_p.add(b), ai0);
+
+                    let xr1 = _mm256_loadu_ps(rr_p.add(ro + b + 8));
+                    let xi1 = _mm256_loadu_ps(ri_p.add(ro + b + 8));
+                    let ir1 = _mm256_loadu_ps(ir_p.add(io + b + 8));
+                    let ii1 = _mm256_loadu_ps(ii_p.add(io + b + 8));
+                    let mut ar1 = _mm256_loadu_ps(acc_re_p.add(b + 8));
+                    let mut ai1 = _mm256_loadu_ps(acc_im_p.add(b + 8));
+                    ar1 = _mm256_fmadd_ps(xr1, ir1, ar1);
+                    ar1 = _mm256_fnmadd_ps(xi1, ii1, ar1);
+                    ai1 = _mm256_fmadd_ps(xr1, ii1, ai1);
+                    ai1 = _mm256_fmadd_ps(xi1, ir1, ai1);
+                    _mm256_storeu_ps(acc_re_p.add(b + 8), ar1);
+                    _mm256_storeu_ps(acc_im_p.add(b + 8), ai1);
+                }
+                b += 16;
+            }
+            p += 1;
         }
     }
 
