@@ -220,7 +220,7 @@ void comp_main()
     uint _203;
     uint _204;
     uint _205;
-    if (firstbitlow(WaveActiveBallot(true).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+    if (firstbitlow(WaveActiveBallot(true).x) == WaveGetLaneIndex())
     {
         uint _175 = min(asuint(asfloat(_39.Load<uint>((min((((_89 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
         uint _192 = WaveReadLaneFirst(asuint(heap_rwbuf(min(asuint(asfloat(_39.Load<uint>((min((((_119 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[min((asuint(asfloat(heap_srv_raw(_175).Load<uint>(shifted(_175, (min(((asuint(table_cbv(asuint(asfloat(_39.Load<uint>((min((((_89 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 0u)).x & 31u) << 3u), 2147483584u) >> 2u) * 4 + 0)))) + (_75 >> 1u)), 134217727u)].xxxx.x));
@@ -581,7 +581,7 @@ void comp_main()
                 bool _1087 = int(_1050) > int(0u);
                 float _1088 = 4096.0f * _933;
                 float _1090 = _1088 + _1077;
-                uint _1096 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                uint _1096 = WaveGetLaneIndex();
                 float _1097 = 4096.0f * _940;
                 float _1098 = _1097 + _1075;
                 float _1099 = 4096.0f * _928;
@@ -1173,7 +1173,7 @@ void comp_main()
                                 float _8278 = _8277 + 8.5f;
                                 float _8279 = 0.20000000298023223876953125f * _8267;
                                 float _8280 = _8279 + _8262;
-                                uint _8286 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                uint _8286 = WaveGetLaneIndex();
                                 bool _8287 = int(_8252) > int(0u);
                                 float _8288 = 4096.0f * _940;
                                 float _8289 = _8288 + _8272;

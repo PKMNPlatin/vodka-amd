@@ -600,7 +600,7 @@ void comp_main()
                         float _4023 = (_3981 == 0.0f) ? 0.0f : _4021;
                         float _4024 = (-2.0f) * _3981;
                         float _4025 = _4024 + 3.0f;
-                        uint _4034 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                        uint _4034 = WaveGetLaneIndex();
                         float _4035 = (-5.0f) * _4023;
                         float _4039 = mad(-4096.0f, _674, mad(_3962, _3939, _795));
                         float _4041 = mad(-4096.0f, _671, mad(_3962, _3925, _791));

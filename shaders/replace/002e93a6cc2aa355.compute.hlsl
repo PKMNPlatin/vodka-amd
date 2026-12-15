@@ -4352,7 +4352,7 @@ void comp_main()
                 bool _17684 = _17571 ? (_17638 ? false : _17670) : _17670;
                 uint4 _17685 = WaveActiveBallot(_17684);
                 uint _17686 = _17685.x;
-                bool _17689 = !(firstbitlow(_17686) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
+                bool _17689 = !(firstbitlow(_17686) == WaveGetLaneIndex());
                 uint _17705;
                 if (_17571 ? (_17638 || _17689) : _17689)
                 {
@@ -4399,7 +4399,7 @@ void comp_main()
                         bool _17749 = _17571 ? (_17638 ? false : _17747) : _17747;
                         uint4 _17750 = WaveActiveBallot(_17749);
                         uint _17751 = _17750.x;
-                        bool _17754 = !(firstbitlow(_17751) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
+                        bool _17754 = !(firstbitlow(_17751) == WaveGetLaneIndex());
                         uint _17768;
                         if (_17571 ? (_17638 || _17754) : _17754)
                         {

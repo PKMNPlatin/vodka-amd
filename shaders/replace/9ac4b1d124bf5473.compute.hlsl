@@ -231,7 +231,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _47[512];
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1116;
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1416;
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1606;
@@ -611,21 +610,6 @@ void comp_main()
                 }
                 // The walks' iteration cap s32 = T5 +0x1c0 byte 0x78 (`s_buffer_load_dword` at 0x60c), which the title sets to 0xFFFF.
                 uint _cap = heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 112u), 2147483584u) >> 2u) + 2u) * 4 + 0);
-                uint _930 = (_655 >> 23u) & 255u;
-                bool _936 = _930 == 255u;
-                bool _937 = (_655 & 8388607u) == 0u;
-                uint _944 = _936 ? 9u : ((_930 == 0u) ? (_937 ? 6u : 7u) : 8u);
-                uint _953 = ((!_937) && _936) ? uint((_655 & 4194304u) != 0u) : (((_655 >> 31u) != 0u) ? (11u - _944) : _944);
-                uint _958 = (_652 >> 23u) & 255u;
-                bool _962 = _958 == 255u;
-                bool _963 = (_652 & 8388607u) == 0u;
-                uint _968 = _962 ? 9u : ((_958 == 0u) ? (_963 ? 6u : 7u) : 8u);
-                uint _975 = ((!_963) && _962) ? uint((_652 & 4194304u) != 0u) : (((_652 >> 31u) != 0u) ? (11u - _968) : _968);
-                uint _980 = (_658 >> 23u) & 255u;
-                bool _984 = _980 == 255u;
-                bool _985 = (_658 & 8388607u) == 0u;
-                uint _990 = _984 ? 9u : ((_980 == 0u) ? (_985 ? 6u : 7u) : 8u);
-                uint _997 = ((!_985) && _984) ? uint((_658 & 4194304u) != 0u) : (((_658 >> 31u) != 0u) ? (11u - _990) : _990);
                 uint _1362;
                 uint _1363;
                 uint _1364;
@@ -646,7 +630,7 @@ void comp_main()
                 uint slot_T4_260 = table_lists.Load<uint>(((_110 + 608u) >> 5u) << 2u);
                 uint view_T4_260 = min(slot_T4_260, 999999u);
                 uint shift_T4_260 = view_shifts.Load<uint>((min((min(slot_T4_260, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
-                if ((((3u >> _953) & 1u) != 0u) || ((((3u >> _975) & 1u) != 0u) || (((3u >> _997) & 1u) != 0u)))
+                if ((((_655 & 2147483647u) > 2139095040u)) || ((((_652 & 2147483647u) > 2139095040u)) || (((_658 & 2147483647u) > 2139095040u))))
                 {
                     _1362 = 0u;
                     _1363 = 31u;
@@ -685,7 +669,7 @@ void comp_main()
                     uint _3570;
                     bool _3590;
                     bool _3610;
-                    if ((((516u >> _953) & 1u) != 0u) || ((((516u >> _975) & 1u) != 0u) || (((516u >> _997) & 1u) != 0u)))
+                    if ((((_655 & 2147483647u) == 2139095040u)) || ((((_652 & 2147483647u) == 2139095040u)) || (((_658 & 2147483647u) == 2139095040u))))
                     {
                         _3500 = 0u;
                         _3505 = 31u;
@@ -707,21 +691,6 @@ void comp_main()
                     }
                     else
                     {
-                        uint _1016 = (_469 >> 23u) & 255u;
-                        bool _1020 = _1016 == 255u;
-                        bool _1021 = (_469 & 8388607u) == 0u;
-                        uint _1026 = _1020 ? 9u : ((_1016 == 0u) ? (_1021 ? 6u : 7u) : 8u);
-                        uint _1033 = ((!_1021) && _1020) ? uint((_469 & 4194304u) != 0u) : (((_469 >> 31u) != 0u) ? (11u - _1026) : _1026);
-                        uint _1038 = (_458 >> 23u) & 255u;
-                        bool _1042 = _1038 == 255u;
-                        bool _1043 = (_458 & 8388607u) == 0u;
-                        uint _1048 = _1042 ? 9u : ((_1038 == 0u) ? (_1043 ? 6u : 7u) : 8u);
-                        uint _1055 = ((!_1043) && _1042) ? uint((_458 & 4194304u) != 0u) : (((_458 >> 31u) != 0u) ? (11u - _1048) : _1048);
-                        uint _1060 = (_474 >> 23u) & 255u;
-                        bool _1064 = _1060 == 255u;
-                        bool _1065 = (_474 & 8388607u) == 0u;
-                        uint _1070 = _1064 ? 9u : ((_1060 == 0u) ? (_1065 ? 6u : 7u) : 8u);
-                        uint _1077 = ((!_1065) && _1064) ? uint((_474 & 4194304u) != 0u) : (((_474 >> 31u) != 0u) ? (11u - _1070) : _1070);
                         uint _3499;
                         uint _3504;
                         uint _3509;
@@ -739,7 +708,7 @@ void comp_main()
                         uint _3569;
                         bool _3589;
                         bool _3609;
-                        if ((((3u >> _1033) & 1u) != 0u) || ((((3u >> _1055) & 1u) != 0u) || (((3u >> _1077) & 1u) != 0u)))
+                        if ((((_469 & 2147483647u) > 2139095040u)) || ((((_458 & 2147483647u) > 2139095040u)) || (((_474 & 2147483647u) > 2139095040u))))
                         {
                             _3499 = 0u;
                             _3504 = 31u;
@@ -778,7 +747,7 @@ void comp_main()
                             uint _3568;
                             bool _3588;
                             bool _3608;
-                            if ((((516u >> _1033) & 1u) != 0u) || ((((516u >> _1055) & 1u) != 0u) || (((516u >> _1077) & 1u) != 0u)))
+                            if ((((_469 & 2147483647u) == 2139095040u)) || ((((_458 & 2147483647u) == 2139095040u)) || (((_474 & 2147483647u) == 2139095040u))))
                             {
                                 _3498 = 0u;
                                 _3503 = 31u;
@@ -804,7 +773,6 @@ void comp_main()
                                 uint _1106 = (0.0f <= asfloat(_918)) ? _918 : 1176256512u;
                                 float _1108 = mad(9.9999997473787516355514526367188e-05f, _457, _651);
                                 float _1109 = mad(9.9999997473787516355514526367188e-05f, _468, _654);
-                                _47[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                 float _1113 = asfloat(_1106);
                                 bool _1147 = ((((((0.0f <= _1113) && (!(isnan(_1108) || isnan(_1108)))) && (!(isnan(_1109) || isnan(_1109)))) && (!(isnan(_1101) || isnan(_1101)))) && (!(isnan(_457) || isnan(_457)))) && (!(isnan(_468) || isnan(_468)))) && (!(isnan(_473) || isnan(_473)));
                                 if (_1147)
@@ -1376,7 +1344,6 @@ void comp_main()
                         }
                         else
                         {
-                            _47[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                             bool _1445 = (((((!(isnan(_651) || isnan(_651))) && (!(isnan(_654) || isnan(_654)))) && (!(isnan(_657) || isnan(_657)))) && (!(isnan(_457) || isnan(_457)))) && (!(isnan(_468) || isnan(_468)))) && (!(isnan(_473) || isnan(_473)));
                             if (_1445)
                             {
@@ -1553,7 +1520,6 @@ void comp_main()
                             bool _3614;
                             if (_475)
                             {
-                                _47[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                 bool _1635 = (((((!(isnan(_651) || isnan(_651))) && (!(isnan(_654) || isnan(_654)))) && (!(isnan(_657) || isnan(_657)))) && (!(isnan(_457) || isnan(_457)))) && (!(isnan(_468) || isnan(_468)))) && (!(isnan(_473) || isnan(_473)));
                                 if (_1635)
                                 {
@@ -2828,7 +2794,7 @@ void comp_main()
             {
                 bool _3114 = _3081 && _3111;
                 uint _3116 = WaveActiveSum(uint(_3114));
-                if (firstbitlow(WaveActiveBallot(_3114).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                if (firstbitlow(WaveActiveBallot(_3114).x) == WaveGetLaneIndex())
                 {
                     uint _3128 = _3110 * 4u;
                     uint _3142 = _3128 + shift_T5_100;

@@ -127,7 +127,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _68[512];
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -3873,7 +3872,7 @@ void comp_main()
                     float _3509 = _3440 * _3500;
                     float _3510 = 0.20000000298023223876953125f * _3461;
                     float _3512 = _3510 + _3450;
-                    uint _3519 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                    uint _3519 = WaveGetLaneIndex();
                     float _3520 = _3509 * (-5.0f);
                     float _3522 = _3520 + 8.5f;
                     float _3524 = _3512 + _3522;
@@ -7179,7 +7178,7 @@ void comp_main()
                             uint _18241 = min((_207 + _18231), 999999u);
                             uint _18250 = 1u;
                             float _18251 = _18188 * _18211;
-                            uint _18258 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                            uint _18258 = WaveGetLaneIndex();
                             float _18259 = _18188 * _18251;
                             float _18260 = 0.20000000298023223876953125f * _18213;
                             float _18261 = _18260 + _18183;
@@ -10859,7 +10858,7 @@ void comp_main()
                     float _33617 = _33553 * _33616;
                     float _33618 = 0.20000000298023223876953125f * _33578;
                     float _33619 = _33618 + _33548;
-                    uint _33626 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                    uint _33626 = WaveGetLaneIndex();
                     float _33627 = _33617 * (-5.0f);
                     float _33628 = _33627 + 8.5f;
                     float _33629 = _33619 + _33628;
@@ -14089,7 +14088,7 @@ void comp_main()
                             uint _48226 = min((_207 + _48216), 999999u);
                             uint _48235 = 1u;
                             float _48236 = _48173 * _48196;
-                            uint _48243 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                            uint _48243 = WaveGetLaneIndex();
                             float _48244 = _48173 * _48236;
                             float _48245 = 0.20000000298023223876953125f * _48198;
                             float _48246 = _48245 + _48168;

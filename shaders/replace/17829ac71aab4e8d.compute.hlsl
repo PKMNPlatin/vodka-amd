@@ -420,7 +420,7 @@ void comp_main()
                     float _1128 = _1127 + 3.0f;
                     uint _1130 = asuint(_1128);
                     float _1134 = (-5.0f) * _1126;
-                    uint _1145 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                    uint _1145 = WaveGetLaneIndex();
                     float _1146 = mad(-4096.0f, _984, mad(_1082, _1035, _760));
                     uint _1148 = asuint(_1146);
                     float _1149 = mad(-4096.0f, _975, mad(_1082, _1023, _764));
