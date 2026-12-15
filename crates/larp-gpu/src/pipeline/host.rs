@@ -619,6 +619,8 @@ pub(crate) struct Plan {
     /// The table constant views it reads through root SRVs of their own
     /// (`direct_constants`): their entries are in no list of `tables`.
     pub(crate) direct: Vec<larp_shader::emit::DirectConstant>,
+    /// O(1) lookup table for [`Self::direct`] indexed by `root_slot - SLOT_DIRECT_BASE`.
+    pub(crate) direct_by_slot: [Option<larp_shader::emit::DirectConstant>; larp_shader::emit::MAX_DIRECT_SLOTS as usize],
 }
 
 /// One table of a [`Plan`].
@@ -740,6 +742,12 @@ impl Plan {
                 }
             })
             .collect();
+        let mut direct_by_slot = [None; larp_shader::emit::MAX_DIRECT_SLOTS as usize];
+        for &d in &host.direct_constants {
+            if larp_shader::emit::is_direct_constant_slot(d.root_slot) {
+                direct_by_slot[usize::from(d.root_slot - larp_shader::emit::SLOT_DIRECT_BASE)] = Some(d);
+            }
+        }
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -749,6 +757,7 @@ impl Plan {
             table_used,
             tables,
             direct: host.direct_constants.clone(),
+            direct_by_slot,
         }
     }
 

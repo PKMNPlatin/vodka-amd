@@ -1373,8 +1373,7 @@ impl State {
     pub(crate) fn tables_done(&mut self) {
         self.mark_used();
         self.memo.clear();
-        self.direct.list = (0, 0);
-        self.direct.at.clear();
+        self.direct.clear();
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -2457,32 +2456,104 @@ fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
 
 /// The most answers a [`DirectMemo`] holds: at one more it is emptied.
 const DIRECT_MEMO_MOST: usize = 1 << 12;
+/// Inline direct-mapped L1 fast cache in front of [`DirectMemo::at`] so hot
+/// per-draw direct-constant lookups avoid `HashMap` SIMD probing.
+const DIRECT_FAST: usize = 64;
+
+#[derive(Clone, Copy)]
+struct DirectSlot {
+    key: (u64, u32, u32),
+    gpu: Option<u64>,
+    made: u64,
+    epoch: u32,
+}
+
+impl Default for DirectSlot {
+    fn default() -> Self {
+        Self { key: (0, 0, 0), gpu: None, made: 0, epoch: 0 }
+    }
+}
+
+#[inline(always)]
+fn direct_fast_idx(key: (u64, u32, u32)) -> usize {
+    let h = (key.0 >> 4)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (u64::from(key.1) << 17)
+        ^ u64::from(key.2);
+    ((h ^ (h >> 32)) as usize) & (DIRECT_FAST - 1)
+}
 
 /// Where a host list's root SRVs of table constant views read
 /// ([`State::direct_constants`]), by `(address, size, end)`: resolved once per
 /// list refresh epoch (`HostList::refresh_key`), emptied at another list, reset,
 /// or when full. Card-copy snapshots stay cached until the next table bind (`fills`).
-#[derive(Default)]
 struct DirectMemo {
     list: (u64, u64),
+    epoch: u32,
+    fast: [DirectSlot; DIRECT_FAST],
     at: crate::host::FastMap<(u64, u32, u32), (Option<u64>, u64)>,
 }
 
+impl Default for DirectMemo {
+    fn default() -> Self {
+        Self {
+            list: (0, 0),
+            epoch: 1,
+            fast: [DirectSlot::default(); DIRECT_FAST],
+            at: crate::host::FastMap::default(),
+        }
+    }
+}
+
 impl DirectMemo {
+    #[inline]
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.fast.fill(DirectSlot::default());
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.list = (0, 0);
+        if !self.at.is_empty() {
+            self.at.clear();
+        }
+        self.bump_epoch();
+    }
+
+    #[inline]
     fn get(&mut self, list: (u64, u64), fills: u64, key: (u64, u32, u32)) -> Option<Option<u64>> {
         if self.list != list {
             self.list = list;
-            self.at.clear();
+            if !self.at.is_empty() {
+                self.at.clear();
+            }
+            self.bump_epoch();
+            return None;
+        }
+        let idx = direct_fast_idx(key);
+        let slot = &self.fast[idx];
+        if slot.epoch == self.epoch && slot.key == key {
+            return (slot.made == 0 || slot.made == fills + 1).then_some(slot.gpu);
         }
         let &(gpu, made) = self.at.get(&key)?;
+        self.fast[idx] = DirectSlot { key, gpu, made, epoch: self.epoch };
         (made == 0 || made == fills + 1).then_some(gpu)
     }
 
+    #[inline]
     fn put(&mut self, key: (u64, u32, u32), gpu: Option<u64>, snapshot: Option<u64>) {
         if self.at.len() >= DIRECT_MEMO_MOST {
             self.at.clear();
+            self.bump_epoch();
         }
-        self.at.insert(key, (gpu, snapshot.map_or(0, |fills| fills + 1)));
+        let made = snapshot.map_or(0, |fills| fills + 1);
+        let idx = direct_fast_idx(key);
+        self.fast[idx] = DirectSlot { key, gpu, made, epoch: self.epoch };
+        self.at.insert(key, (gpu, made));
     }
 }
 
@@ -3627,8 +3698,7 @@ impl State {
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.fills = self.fills.wrapping_add(1);
-        self.direct.list = (0, 0);
-        self.direct.at.clear();
+        self.direct.clear();
         self.graphics.reuse();
         self.compute.reuse();
         self.vertex = [VertexView::default(); 32];
@@ -3832,8 +3902,7 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
-        direct.list = (0, 0);
-        direct.at.clear();
+        direct.clear();
         *fills = 0;
         *input_vertex = None;
         *input_index = None;
@@ -5221,12 +5290,8 @@ impl State {
                         continue;
                     }
                     if srv && larp_shader::emit::is_direct_constant_slot(slot) {
-                        let gpu = match plan
-                            .direct
-                            .iter()
-                            .find(|d| d.root_slot == slot)
-                            .copied()
-                        {
+                        let direct_idx = usize::from(slot - larp_shader::emit::SLOT_DIRECT_BASE);
+                        let gpu = match plan.direct_by_slot[direct_idx] {
                             Some(d) => match self.direct_constants(list, compute, d) {
                                 Ok(gpu) => gpu,
                                 Err(_) => return false,
