@@ -27,17 +27,38 @@ pub const SPATIAL_RADIUS_CULL_RVA: usize = 0x54c_03e0;
 pub const ADVANCE_SPATIAL_GRID_ITER_RVA: usize = 0x4ea_a760;
 /// Image RVA of `MATH_BarycentricBasisSearch` (`0x144da09d0 - 0x140000000`).
 pub const BARYCENTRIC_BASIS_SEARCH_RVA: usize = 0x4da_09d0;
+/// Image RVA of `MATH_AccumBarycentricWeights` (`0x144da0750 - 0x140000000`).
+pub const ACCUM_BARYCENTRIC_WEIGHTS_RVA: usize = 0x4da_0750;
 /// Image RVA of `OBJ_DispatchMaskedChildren` (`0x144e66e10 - 0x140000000`).
 pub const DISPATCH_MASKED_CHILDREN_RVA: usize = 0x4e6_6e10;
+/// Image RVA of `CROWD_CollectVisBuckets` (`0x14227a320 - 0x140000000`).
+pub const COLLECT_CROWD_VIS_BUCKETS_RVA: usize = 0x227_a320;
+
+const CROWD_ADD_CONST_RVA: usize = 0x5fc_6f48;
+const CROWD_THRESH_CONST_RVA: usize = 0x615_a2d0;
+const CROWD_POOLS_TABLE_RVA: usize = 0xabb_e7c0;
+const CROWD_BITFLAGS_TABLE_RVA: usize = 0xab7_5fb0;
+const CROWD_TAG_ARR_RVA: usize = 0xabc_d210;
+const CROWD_TAG_IDX_RVA: usize = 0xab5_d128;
 
 pub(crate) const BARYCENTRIC_BASIS_SEARCH_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50,
     0xc5, 0x78, 0x29, 0x54, 0x24, 0x40,
 ];
 
+pub(crate) const ACCUM_BARYCENTRIC_WEIGHTS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00,
+];
+
 pub(crate) const DISPATCH_MASKED_CHILDREN_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x83,
     0x79, 0x04, 0x00, 0x74, 0x61, 0x48,
+];
+
+pub(crate) const COLLECT_CROWD_VIS_BUCKETS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0xb8, 0x88, 0x12, 0x00, 0x00, 0xe8,
 ];
 
 const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
@@ -647,6 +668,269 @@ pub extern "win64" fn recomp_dispatch_masked_children(this: *mut u8, arg: *mut u
     }
 }
 
+/// Exact 64-bit unsigned division `n / d` (`d >= 1`) using precomputed
+/// `recip = u64::MAX / d`. Since `2^64/d - 1 <= recip <= (2^64 - 1)/d`,
+/// `q = mulhi(n, recip)` is always either `floor(n/d)` or `floor(n/d) - 1`,
+/// so one branchless remainder correction gives bit-exact `n / d` in ~5 cycles
+/// instead of a 35-cycle hardware `div r9`.
+#[inline(always)]
+pub(crate) fn fast_div_u64_by_u32(n: u64, d: u64, recip: u64) -> u64 {
+    let q = ((u128::from(n) * u128::from(recip)) >> 64) as u64;
+    let rem = n.wrapping_sub(q.wrapping_mul(d));
+    q + u64::from(rem >= d)
+}
+
+/// Replacement for `sub_144DA0750` (`+0x4da0750`, 0.15% + inlined 0.37% = 0.52%
+/// total CPU): accumulates normalized barycentric weights over `n_points`,
+/// inlining `barycentric_basis_search_inner` directly and replacing the
+/// 16-instruction `rsqrt -> *len_sq (=sqrt) -> rcp(sqrt)` sequence with a
+/// single `1.0 / len_sq.sqrt()`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) unsafe fn accum_barycentric_weights_inner(
+    mode: u32,
+    points: *const [f32; 4],
+    weights: *const f32,
+    n_points: u32,
+    idx_tbl: *const u16,
+    rows: *const [f32; 4],
+    row_count: i32,
+    out_weights: *mut f32,
+    cached_indices: *const i32,
+    cached_coords: *const [f32; 4],
+) {
+    if n_points == 0 {
+        return;
+    }
+    let inv_n = 1.0f32 / (n_points as f32);
+    let use_cached = !cached_indices.is_null() && !cached_coords.is_null();
+
+    for i in 0..n_points as usize {
+        let mut coord = [0.0f32; 4];
+        let idx = if use_cached {
+            // SAFETY: caller provides `n_points` cached indices and coords.
+            coord = unsafe { *cached_coords.add(i) };
+            unsafe { *cached_indices.add(i) }
+        } else {
+            // SAFETY: caller provides `n_points` input points and `row_count * 3` basis rows.
+            unsafe { barycentric_basis_search_inner(mode, &*points.add(i), rows, row_count, &mut coord) }
+        };
+        if idx == -1 {
+            continue;
+        }
+        let w = if !weights.is_null() {
+            // SAFETY: caller provides `n_points` weights when non-null.
+            unsafe { *weights.add(i) }
+        } else {
+            1.0f32
+        };
+        let (c0, c1, c2) = (coord[0], coord[1], coord[2]);
+        let len_sq = c2.mul_add(c2, c1.mul_add(c1, c0 * c0));
+        let scale = if len_sq >= f32::MIN_POSITIVE {
+            (inv_n * w) / len_sq.sqrt()
+        } else {
+            0.0f32
+        };
+        let base_idx = idx as usize;
+        // SAFETY: `idx` is a valid multiple-of-3 index into `idx_tbl` (u16 -> out_weights).
+        unsafe {
+            let k0 = usize::from(*idx_tbl.add(base_idx));
+            let k1 = usize::from(*idx_tbl.add(base_idx + 1));
+            let k2 = usize::from(*idx_tbl.add(base_idx + 2));
+            *out_weights.add(k0) += c0 * scale;
+            *out_weights.add(k1) += c1 * scale;
+            *out_weights.add(k2) += c2 * scale;
+        }
+    }
+}
+
+pub extern "win64" fn recomp_accum_barycentric_weights(
+    mode: u32,
+    points: *const [f32; 4],
+    weights: *const f32,
+    n_points: u32,
+    basis_table: *const u8,
+    out_weights: *mut f32,
+    cached_indices: *const i32,
+    cached_coords: *const [f32; 4],
+) {
+    // SAFETY: verified against `sub_144DA0750` stack layout (`[rsp+0x130..+0x148]`).
+    unsafe {
+        let idx_tbl = *(basis_table.add(0x08) as *const *const u16);
+        let list = basis_table.add(0x20);
+        let row_count = *(list.add(4) as *const i32);
+        let rows = *(list.add(8) as *const *const [f32; 4]);
+        accum_barycentric_weights_inner(
+            mode,
+            points,
+            weights,
+            n_points,
+            idx_tbl,
+            rows,
+            row_count,
+            out_weights,
+            cached_indices,
+            cached_coords,
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn flush_vis_bucket(ctx: *mut u8, cap_off: usize, len_off: usize, ptr_off: usize, buf: &[[u32; 3]; 128], n: u32) {
+    use std::sync::atomic::{AtomicU32, Ordering::AcqRel};
+    if n == 0 {
+        return;
+    }
+    // SAFETY: verified against `sub_14227A320` (`0x4d8/0x4dc/0x4e0`, `0x4e8/0x4ec/0x4f0`, `0x4f8/0x4fc/0x500`).
+    unsafe {
+        let cap = *(ctx.add(cap_off) as *const u32);
+        let atomic_len = &*(ctx.add(len_off) as *const AtomicU32);
+        let mut cur = atomic_len.load(Relaxed);
+        loop {
+            let next = cur.wrapping_add(n);
+            if next > cap {
+                return;
+            }
+            match atomic_len.compare_exchange_weak(cur, next, AcqRel, Relaxed) {
+                Ok(_) => {
+                    let dst = *(ctx.add(ptr_off) as *const *mut [u32; 3]);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(cur as usize), n as usize);
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// Replacement for `sub_14227A320` (`+0x227a320`, 0.34% total CPU in dense crowds):
+/// crowd entity visibility/LOD bucket collector. Replaces the 35-cycle 64-bit
+/// hardware `div r9` per entity with a cached exact Barrett reciprocal
+/// (`fast_div_u64_by_u32`), prefetches upcoming entity pointers 4 slots ahead,
+/// and inlines the 2-hop `0x144d9edb0` tag packer.
+pub extern "win64" fn recomp_collect_crowd_vis_buckets(ctx: *mut u8, start: u32, end: u32) {
+    if end <= start {
+        return;
+    }
+    let base = IMAGE_BASE.load(Relaxed);
+    let mut buck_a = [[0u32; 3]; 128];
+    let mut buck_b = [[0u32; 3]; 128];
+    let mut buck_c = [[0u32; 3]; 128];
+    let (mut len_a, mut len_b, mut len_c) = (0u32, 0u32, 0u32);
+    // Small per-call cache of `(stride, u64::MAX / stride)` indexed by `pool_id & 31`
+    // so every pool divides at most once per call instead of once per crowd entity.
+    let mut recip_cache = [(0u32, 0u64); 32];
+
+    // SAFETY: verified instruction-by-instruction against `sub_14227A320`.
+    unsafe {
+        let c_add = *((base + CROWD_ADD_CONST_RVA) as *const f32);
+        let threshold = *((base + CROWD_THRESH_CONST_RVA) as *const f32);
+        let pools = (base + CROWD_POOLS_TABLE_RVA) as *const *const u8;
+        let bitflags = (base + CROWD_BITFLAGS_TABLE_RVA) as *const u8;
+        let tag_arr_ptr = (base + CROWD_TAG_ARR_RVA) as *const *const *const u8;
+        let tag_idx_ptr = (base + CROWD_TAG_IDX_RVA) as *const u32;
+
+        let count = (end - start) as usize;
+        for step in 0..count {
+            let idx = (start as usize) + step;
+            let ent_arr = *(ctx.add(0x4d0) as *const *const *mut u8);
+            #[cfg(target_arch = "x86_64")]
+            if step + 4 < count {
+                let next_ent = *ent_arr.add(idx + 4);
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent.cast::<i8>());
+            }
+            let ent = *ent_arr.add(idx);
+            if (*ent.add(0x31) as i8) < 0 {
+                continue;
+            }
+            if (*ent.add(0x35) & 0x40) != 0 {
+                continue;
+            }
+            if (*(ent.add(0xb4) as *const u32) & 0x3e) != 0x18 {
+                let vt = *(ent as *const *const usize);
+                let pred: unsafe extern "win64" fn(*mut u8) -> u8 = std::mem::transmute(*vt.add(0x50 / 8));
+                if pred(ent) == 0 {
+                    continue;
+                }
+            }
+
+            let pool_id = usize::from(*ent.add(0x30));
+            let mut val = *(ent.add(0xc8) as *const f32);
+            let pool_desc = *pools.add(pool_id);
+            let diff = (ent as u64).wrapping_sub(*(pool_desc as *const u64));
+            let stride = *(pool_desc.add(0x08) as *const u32);
+            let slot = pool_id & 31;
+            let recip = if recip_cache[slot].0 == stride {
+                recip_cache[slot].1
+            } else {
+                let r = u64::MAX / u64::from(stride);
+                recip_cache[slot] = (stride, r);
+                r
+            };
+            let elem_idx = fast_div_u64_by_u32(diff, u64::from(stride), recip);
+
+            let flag_arr = *(bitflags.add(pool_id << 4) as *const *const u32);
+            let bit_pos = (elem_idx as u32).wrapping_shl(2);
+            let word = *flag_arr.add((bit_pos >> 5) as usize);
+            if ((word >> (bit_pos & 31)) & 8) == 0 {
+                let sum = val + c_add;
+                // Exact `vmaxss(0.0, sum)` semantics (even on NaN / -0.0).
+                val = if 0.0f32 > sum { 0.0f32 } else { sum };
+                *(ent.add(0xc8) as *mut f32) = val;
+            }
+            if !(val < threshold) {
+                continue;
+            }
+
+            let target: (&mut [[u32; 3]; 128], &mut u32) = if val < 0.0f32 {
+                if len_a == 128 {
+                    break;
+                }
+                (&mut buck_a, &mut len_a)
+            } else if val == 0.0f32 {
+                if len_b == 128 {
+                    break;
+                }
+                (&mut buck_b, &mut len_b)
+            } else {
+                if *ctx.add(0x4a4) != 1 {
+                    continue;
+                }
+                if len_c == 128 {
+                    break;
+                }
+                let mask = *(ctx.add(0xe00) as *const u32);
+                let bit = (*ent.add(0x96)) & 0xf;
+                if ((mask >> bit) & 1) == 0 {
+                    continue;
+                }
+                (&mut buck_c, &mut len_c)
+            };
+
+            let masked_idx = (elem_idx as u32) & 0x1_ffff;
+            let meta_arr = *(pool_desc.add(0x28) as *const *const u32);
+            let slot_meta = *meta_arr.add(masked_idx as usize);
+            let packed = (((pool_id as u32) & 0x1f) << 17) | masked_idx | ((slot_meta << 5) & 0xffc0_0000);
+
+            // Inlined `sub_144D9EDB0` (+ tail `sub_144D9EDE0`).
+            let tag_obj = *(*tag_arr_ptr).add(*tag_idx_ptr as usize);
+            let tag_base = *(tag_obj.add(0x08) as *const u32);
+            let ent_20 = *(ent.add(0x20) as *const *const u8);
+            let raw_tag = *(ent_20.add(0x5c) as *const u32) & 0x003f_ffff;
+            let adj_tag = if raw_tag == 0x003f_ffff { u32::MAX } else { raw_tag };
+            let out_tag = adj_tag.wrapping_add(tag_base) & 0x0fff_ffff;
+
+            let pos = *target.1 as usize;
+            *target.1 = (pos + 1) as u32;
+            target.0[pos] = [packed, out_tag, val.to_bits()];
+        }
+
+        flush_vis_bucket(ctx, 0x4d8, 0x4dc, 0x4e0, &buck_a, len_a);
+        flush_vis_bucket(ctx, 0x4e8, 0x4ec, 0x4f0, &buck_b, len_b);
+        flush_vis_bucket(ctx, 0x4f8, 0x4fc, 0x500, &buck_c, len_c);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -670,10 +954,22 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_barycentric_basis_search as *const () as usize,
         },
         FunctionTarget {
+            name: "MATH_AccumBarycentricWeights",
+            offset: ACCUM_BARYCENTRIC_WEIGHTS_RVA,
+            prologue: ACCUM_BARYCENTRIC_WEIGHTS_PROLOGUE,
+            replacement: recomp_accum_barycentric_weights as *const () as usize,
+        },
+        FunctionTarget {
             name: "OBJ_DispatchMaskedChildren",
             offset: DISPATCH_MASKED_CHILDREN_RVA,
             prologue: DISPATCH_MASKED_CHILDREN_PROLOGUE,
             replacement: recomp_dispatch_masked_children as *const () as usize,
+        },
+        FunctionTarget {
+            name: "CROWD_CollectVisBuckets",
+            offset: COLLECT_CROWD_VIS_BUCKETS_RVA,
+            prologue: COLLECT_CROWD_VIS_BUCKETS_PROLOGUE,
+            replacement: recomp_collect_crowd_vis_buckets as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
@@ -850,5 +1146,89 @@ mod tests {
         // Truncated limit excludes bits >= limit.
         assert_eq!(unsafe { advance_bitset_scan(bits.as_ptr(), 131, 200) }, Some(199));
         assert_eq!(unsafe { advance_bitset_scan(bits.as_ptr(), 200, 250) }, None);
+    }
+
+    #[test]
+    fn fast_div_u64_by_u32_is_bit_exact() {
+        let divisors = [1u32, 2, 3, 7, 16, 48, 0x160, 0x2b8, 0x4d0, 0x1000, 0x7fff_ffff, u32::MAX];
+        for &d in &divisors {
+            let d64 = u64::from(d);
+            let recip = u64::MAX / d64;
+            let samples = [
+                0u64,
+                1,
+                d64.saturating_sub(1),
+                d64,
+                d64.saturating_add(1),
+                d64.wrapping_mul(17),
+                d64.wrapping_mul(65535),
+                d64.wrapping_mul(65535).saturating_add(d64 - 1),
+                0x0000_0001_0000_0000,
+                0x0000_1234_5678_9abc,
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            for &n in &samples {
+                assert_eq!(fast_div_u64_by_u32(n, d64, recip), n / d64, "n={n} d={d}");
+            }
+        }
+    }
+
+    #[test]
+    fn barycentric_basis_search_and_accum_weights_match_reference() {
+        let rows: [[f32; 4]; 6] = [
+            // Triangle 0: produces negative z for p = (1, 1, 1)
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            // Triangle 1: produces (2, 3, 6) for p = (1, 1, 1) -> norm = (2/7, 3/7, 6/7)
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 6.0, 0.0],
+        ];
+        let p = [1.0f32, 1.0, 1.0, 0.0];
+        let mut out = [0.0f32; 4];
+
+        // Mode 0: picks Triangle 1 (idx = 3) with raw dot [2, 3, 6, 0].
+        let idx0 = unsafe { barycentric_basis_search_inner(0, &p, rows.as_ptr(), 2, &mut out) };
+        assert_eq!(idx0, 3);
+        assert_eq!(out, [2.0, 3.0, 6.0, 0.0]);
+
+        // Mode 1: skips Triangle 0 (v2 < 0) and picks Triangle 1 with normalized [2/7, 3/7, 6/7, 0].
+        let idx1 = unsafe { barycentric_basis_search_inner(1, &p, rows.as_ptr(), 2, &mut out) };
+        assert_eq!(idx1, 3);
+        assert!((out[0] - 2.0 / 7.0).abs() < 1e-6);
+        assert!((out[1] - 3.0 / 7.0).abs() < 1e-6);
+        assert!((out[2] - 6.0 / 7.0).abs() < 1e-6);
+        assert_eq!(out[3], 0.0);
+
+        // Mode 3 (unsupported): returns -1 and zeros out.
+        let idx3 = unsafe { barycentric_basis_search_inner(3, &p, rows.as_ptr(), 2, &mut out) };
+        assert_eq!(idx3, -1);
+        assert_eq!(out, [0.0; 4]);
+
+        // Accumulate across 2 points with weights [0.5, 1.5] -> total scale = (0.5 + 1.5) / 2 = 1.0.
+        let pts = [p, p];
+        let wts = [0.5f32, 1.5f32];
+        let idx_tbl: [u16; 6] = [0, 1, 2, 1, 2, 3];
+        let mut out_w = [0.0f32; 4];
+        unsafe {
+            accum_barycentric_weights_inner(
+                0,
+                pts.as_ptr(),
+                wts.as_ptr(),
+                2,
+                idx_tbl.as_ptr(),
+                rows.as_ptr(),
+                2,
+                out_w.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+        assert_eq!(out_w[0], 0.0);
+        assert!((out_w[1] - 2.0 / 7.0).abs() < 1e-6);
+        assert!((out_w[2] - 3.0 / 7.0).abs() < 1e-6);
+        assert!((out_w[3] - 6.0 / 7.0).abs() < 1e-6);
     }
 }

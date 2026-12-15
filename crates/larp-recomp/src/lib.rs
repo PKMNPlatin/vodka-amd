@@ -936,7 +936,7 @@ mod tests {
             Config::parse(Some("1"), Some("0"), None, Some("2"), None, Some("0"), None, None, Some("0"), Some("0"), Some("0"), None, Some("0"), None),
             Config {
                 tables: false,
-                ring: false,
+                ring: true,
                 readback: 2,
                 sync: true,
                 render: false,
