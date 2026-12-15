@@ -272,6 +272,13 @@ fn mirror(handle: u64, by: host::By) {
     });
 }
 
+/// [`mirror`] when the caller already holds `view` and its record `key`.
+fn mirror_known(handle: u64, by: host::By, key: u64, view: &View) {
+    with_host_or_pending(handle, |host, index| {
+        host.mirror_known(index, handle, by, key, view);
+    });
+}
+
 /// Makes the host slot for the record at `handle` now, inside a
 /// submission's drain (`crate::texevents`: after the copy of what it shows
 /// is submitted, or once a slot held on what it showed may show it, or its
@@ -339,6 +346,11 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
+}
+
+/// [`remake`] when the caller already holds `view` and its record `key`.
+fn remake_known(handle: u64, by: host::By, key: u64, view: &View) {
+    with_host_or_pending(handle, |host, index| host.remake_known(index, handle, by, key, view));
 }
 
 /// Whether `key` (`generation << 32 | entry_index`) stored in `HostHeap::made`
@@ -1434,19 +1446,35 @@ pub(crate) fn make_waiting() {
 }
 
 fn record(handle: u64, view: View) {
-    if write_record(handle, view) {
-        mirror(handle, host::By::Write);
+    if handle == 0 {
+        return;
     }
+    // A sampler's slot is 16 bytes; a view's 32, whose words past the
+    // record carry nothing.
+    let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
+    if let View::Constant(address, size) = &view
+        && let Some([i, generation]) = constant_words(*address, *size)
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        write_words(handle, i, generation, carried);
+        let key = u64::from(generation) << 32 | u64::from(i);
+        mirror_known(handle, host::By::Write, key, &view);
+        return;
+    }
+    let [i, generation] = words_for(view.clone());
+    write_words(handle, i, generation, carried);
+    let key = u64::from(generation) << 32 | u64::from(i);
+    mirror_known(handle, host::By::Write, key, &view);
 }
 
 /// Writes `view`'s record at `handle` without making the host slot. False
 /// for no slot.
+#[cfg(test)]
 fn write_record(handle: u64, view: View) -> bool {
     if handle == 0 {
         return false;
     }
-    // A sampler's slot is 16 bytes; a view's 32, whose words past the
-    // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
     let [i, generation] = words_for(view);
     write_words(handle, i, generation, carried);
@@ -2152,7 +2180,8 @@ fn placed_record(handle: u64, view: View) {
     // the old texture's copy, which the old texture's release then nulls
     // (`unmake_shown` -> black textures). Always remake on placed create,
     // queuing into `pending` if the shader-visible heap is not yet materialized.
-    remake(handle, host::By::Write);
+    let key = u64::from(generation) << 32 | u64::from(i);
+    remake_known(handle, host::By::Write, key, &view);
 }
 
 /// Device method.

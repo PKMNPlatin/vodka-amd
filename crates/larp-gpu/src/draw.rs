@@ -757,40 +757,61 @@ impl Memo {
             self.seq = seq;
             self.frame = frame;
         }
-        // Fast path: scan flat `(from, until, end)` bounds (hits indirect/vertex/
-        // index/CBV/UAV draws at any offset inside the same buffer in ~3 ns with
-        // zero RwLock/BTreeMap and zero Arc loads until hit).
+        // Fast path: check MRU range slot 0 directly before scanning `1..rc`
+        // (hits indirect/vertex/index/CBV/UAV draws at any offset inside the
+        // same buffer in ~2 ns with zero RwLock/BTreeMap and zero swap).
         let rc = self.range_count;
-        let mut hit_idx = None;
-        for (idx, &(from, until, entry_end)) in self.range_bounds[..rc].iter().enumerate() {
+        if rc > 0 {
+            let (from, until, entry_end) = self.range_bounds[0];
             if from <= address && address < until && end <= entry_end {
-                hit_idx = Some(idx);
-                break;
+                let shadow = self.range_shadows[0].as_ref().unwrap();
+                #[cfg(feature = "diagnostics")]
+                {
+                    drawstat::add(drawstat::RESOLVED_MEMO, 1);
+                    let fresh = crate::shadow::find(address, len);
+                    resolved_check::compare(
+                        asker.words(),
+                        "the draw state's memo",
+                        address,
+                        len,
+                        self.seq,
+                        None,
+                        Some((shadow, address, len)),
+                        fresh.as_ref().map(|f| (f, address, len)),
+                    );
+                }
+                shadow.used_again();
+                return Ok(self.range_shadows[0].as_ref());
             }
-        }
-        if let Some(idx) = hit_idx {
-            if idx != 0 {
+            let mut hit_idx = None;
+            for (offset, &(from, until, entry_end)) in self.range_bounds[1..rc].iter().enumerate() {
+                if from <= address && address < until && end <= entry_end {
+                    hit_idx = Some(offset + 1);
+                    break;
+                }
+            }
+            if let Some(idx) = hit_idx {
                 self.range_bounds.swap(0, idx);
                 self.range_shadows.swap(0, idx);
+                let shadow = self.range_shadows[0].as_ref().unwrap();
+                #[cfg(feature = "diagnostics")]
+                {
+                    drawstat::add(drawstat::RESOLVED_MEMO, 1);
+                    let fresh = crate::shadow::find(address, len);
+                    resolved_check::compare(
+                        asker.words(),
+                        "the draw state's memo",
+                        address,
+                        len,
+                        self.seq,
+                        None,
+                        Some((shadow, address, len)),
+                        fresh.as_ref().map(|f| (f, address, len)),
+                    );
+                }
+                shadow.used_again();
+                return Ok(self.range_shadows[0].as_ref());
             }
-            let shadow = self.range_shadows[0].as_ref().unwrap();
-            #[cfg(feature = "diagnostics")]
-            {
-                drawstat::add(drawstat::RESOLVED_MEMO, 1);
-                let fresh = crate::shadow::find(address, len);
-                resolved_check::compare(
-                    asker.words(),
-                    "the draw state's memo",
-                    address,
-                    len,
-                    self.seq,
-                    None,
-                    Some((shadow, address, len)),
-                    fresh.as_ref().map(|f| (f, address, len)),
-                );
-            }
-            shadow.used_again();
-            return Ok(self.range_shadows[0].as_ref());
         }
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);

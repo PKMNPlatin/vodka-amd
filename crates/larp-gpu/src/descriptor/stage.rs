@@ -1286,7 +1286,7 @@ struct Named {
     /// Entries never given out start here.
     next: u32,
 }
-static NAMED: Mutex<Option<Named>> = Mutex::new(None);
+static NAMED: RwLock<Option<Named>> = RwLock::new(None);
 
 /// The entry of [`PLACED_TABLE`] for the record words `key` of a view of
 /// what lies at `place` (a placed texture, a mip handle, a piece of a
@@ -1294,7 +1294,14 @@ static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 /// generation. Called at the title's write of the
 /// view; none when the table is full.
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
-    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let named = NAMED.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = named.as_ref().and_then(|n| n.by_record.get(&key).copied()) {
+            count(N::NamedAgain);
+            return Some(found);
+        }
+    }
+    let mut named = NAMED.write().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
     if let Some(&found) = named.by_record.get(&key) {
         count(N::NamedAgain);
@@ -1328,7 +1335,7 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 /// no lock a making holds: the view an entry holds goes at the next
 /// [`sweep`], or when the entry's next view is made.
 pub(crate) fn left(start: u64, end: u64) {
-    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut named = NAMED.write().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
     let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
     for place in places {
