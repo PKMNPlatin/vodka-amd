@@ -3858,20 +3858,15 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
             }
             let mut desc = desc.as_ref().map(uav_desc);
             // A depth texture's unordered access is its colour twin's: the
-            // host gives a depth texture none. Mark `colour_asked` / `plane_asked`
-            // only on the plane whose UAV format actually matches so unused
-            // twin planes never incur copy or plane-pass work.
-            let twin = crate::resource::twin_for_uav(resource).and_then(|twin| {
-                if let Some(view) = twin_uav(&twin.colour.texture, desc.as_ref()) {
-                    twin.mark_colour_asked();
-                    Some((&twin.colour.texture, view))
-                } else {
-                    let plane = twin.plane.as_ref()?;
-                    let view = twin_uav(&plane.texture, desc.as_ref())?;
-                    twin.mark_plane_asked();
-                    Some((&plane.texture, view))
-                }
-            });
+            // host gives a depth texture none.
+            let twin = crate::resource::twin_resource(resource)
+                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+                // A view of the depth plane of a texture with a stencil
+                // plane: of that plane's own twin.
+                .or_else(|| {
+                    let twin = crate::resource::twin_plane_resource(resource)?;
+                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                });
             let texture = match twin {
                 Some((twin, view)) => {
                     desc = Some(view);

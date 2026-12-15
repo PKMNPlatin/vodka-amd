@@ -1347,9 +1347,7 @@ impl Read {
         } else {
             None
         };
-        if let Some(twin) = twin
-            && twin.any_asked()
-        {
+        if let Some(twin) = twin {
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
             if emit_global {
                 // The shaders' unordered access is the twin's, a texture the
