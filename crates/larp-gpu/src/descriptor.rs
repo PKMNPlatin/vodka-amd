@@ -149,16 +149,18 @@ impl Heap {
     }
 
     /// The handle of descriptor `index` of this heap.
+    #[inline]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+        let shift = increment_shift(self.desc.kind)?;
+        (index < self.desc.count).then(|| self.start + (u64::from(index) << shift))
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -168,8 +170,9 @@ impl Heap {
     /// integers, floor((handle - start) / step) < count is
     /// handle - start < step * count. A run of handles from one that lies in
     /// the heap is so tested with no division.
+    #[inline]
     pub(crate) fn end(&self) -> u64 {
-        increment(self.desc.kind).map_or(self.start, |step| self.start + u64::from(step) * u64::from(self.desc.count))
+        increment_shift(self.desc.kind).map_or(self.start, |shift| self.start + (u64::from(self.desc.count) << shift))
     }
 }
 
@@ -468,8 +471,14 @@ impl Drop for Heap {
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
+#[inline(always)]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5u32, 4, 7, 7].get(kind as usize).copied()
+}
+
+#[inline(always)]
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    increment_shift(kind).map(|s| 1u32 << s)
 }
 
 /// Device method.
@@ -984,11 +993,17 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
 }
 
 /// The constant buffer view [`constant_words`] named.
-fn constant_of(i: u32, generation: u32) -> View {
+#[inline(always)]
+fn constant_parts(i: u32, generation: u32) -> (u64, u32) {
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
-    View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+    (payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+}
+
+fn constant_of(i: u32, generation: u32) -> View {
+    let (address, size) = constant_parts(i, generation);
+    View::Constant(address, size)
 }
 
 #[inline(always)]
@@ -1938,6 +1953,36 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     view_at(i, generation)
+}
+
+#[cold]
+#[inline(never)]
+fn direct_bytes_slow(i: u32, generation: u32, end: u32) -> Option<Option<(u64, u32)>> {
+    let view = view_at(i, generation)?;
+    Some(match view {
+        View::Constant(address, size) => Some((address, size)),
+        ref other => host::buffer_range(other)
+            .map(|(address, len)| (address, len.min(u64::from(end)) as u32)),
+    })
+}
+
+/// Fast path for `State::direct_constants`: extracts `(address, size)` directly
+/// from a `CONSTANT` record without constructing a 128-byte [`View`] on the
+/// caller's stack. Returns `None` if no live view is recorded at `handle`,
+/// `Some(None)` if the view holds no buffer, or `Some(Some((address, size)))`.
+#[inline]
+pub(crate) fn direct_bytes_at(handle: u64, end: u32) -> Option<Option<(u64, u32)>> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG {
+        return None;
+    }
+    if generation >> KIND_SHIFT == CONSTANT {
+        return Some(Some(constant_parts(i, generation)));
+    }
+    direct_bytes_slow(i, generation, end)
 }
 
 /// The address in the record words `i` and `generation`, if they name a

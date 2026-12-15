@@ -2243,6 +2243,26 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+static FED_GPU: OnceLock<(u64, u64)> = OnceLock::new();
+
+/// `(width, gpu_va)` of the fed heap's card buffer once it is made, cached
+/// after the first read so hot direct-constant binds avoid COM `AddRef`,
+/// `GetDesc`, `GetGPUVirtualAddress`, and `Release` roundtrips.
+#[inline]
+pub(crate) fn card_buffer_gpu() -> Option<(u64, u64)> {
+    if RANGE[1].load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    if let Some(&pair) = FED_GPU.get() {
+        return Some(pair);
+    }
+    let fed = FED.get()?;
+    Some(*FED_GPU.get_or_init(|| {
+        // SAFETY: `fed.buffer` is a live static buffer kept for the run.
+        unsafe { (fed.buffer.GetDesc().Width, fed.buffer.GetGPUVirtualAddress()) }
+    }))
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made. Lock-free: `fill` initializes [`FED`] and `RANGE[0]` before
 /// releasing `RANGE[1]`.

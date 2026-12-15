@@ -1416,9 +1416,28 @@ pub(crate) struct Quick {
     pub(crate) carried: bool,
 }
 
-/// The slot of the view record `r` names, if a kept view of the table
-/// answers for it or it carries the slot of a view of per-frame memory
-/// whose set still has it: one load each. (A bind whose list named the
+/// Internal source captured by [`quick_with_slot`] so a fallthrough to
+/// [`take_with_quick`] or [`find_with_quick`] skips recomputing `carried_entry`
+/// / `carried` splitmix and re-probing `TABLE` / `PLACED_TABLE`.
+#[derive(Clone, Copy)]
+enum QuickSource {
+    Table {
+        slot: &'static KeyView,
+        key: u64,
+        generation: u32,
+        words: Option<u64>,
+    },
+    Carried(Carried),
+}
+
+/// [`Quick`] together with the already-verified table slot or carried slot that
+/// answered for the record.
+#[derive(Clone, Copy)]
+pub(crate) struct QuickSlot {
+    pub(crate) quick: Quick,
+    source: QuickSource,
+}
+
 /// Prefetches the `TABLE` or `PLACED_TABLE` [`KeyView`] slot that a captured
 /// 32-byte record will probe in [`quick`] / [`take`], hiding L3 latency in
 /// `State::stand`.
@@ -1455,37 +1474,87 @@ pub(crate) fn prefetch_slot(words: &[u64; 4]) {
     let _ = words;
 }
 
-/// The staged view's slot and kind from the lockless table or carried record,
-/// when the entry already answers for `r` (a repeat use in a list whose view
-/// slot already names it so; the first use in a list asks [`take`].)
+/// Second-stage non-faulting prefetch for the `*const Kept` pointer stored
+/// inside a `TABLE` / `PLACED_TABLE` [`KeyView`] slot warmed by [`prefetch_slot`].
 #[inline(always)]
-pub(crate) fn quick(r: &Record) -> Option<Quick> {
+pub(crate) fn prefetch_kept(words: &[u64; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let w0 = words[0];
+        if (w0 as u32) != super::VIEW_TAG {
+            return;
+        }
+        let i = (w0 >> 32) as u32;
+        let w1 = words[1];
+        let kind = (w1 as u32) >> KIND_SHIFT;
+        let slot = if kind == 0 {
+            TABLE.slot_made(i)
+        } else if kind == PLACED || kind == MIP {
+            let w3 = words[3];
+            if (w3 as u32) == ENTRY && (words[2] >> 32) as u32 == 0 && (w3 >> 32) as u32 != 0 {
+                PLACED_TABLE.slot_made((w1 >> 32) as u32)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(slot) = slot {
+            let p = slot.view.load(Relaxed);
+            if !p.is_null() {
+                // SAFETY: `_mm_prefetch` is non-faulting on any address.
+                unsafe { _mm_prefetch(p.cast::<i8>(), _MM_HINT_T0) };
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = words;
+}
+
+/// [`quick`] plus the verified table slot or carried slot that answered,
+/// avoiding duplicate splitmix + table lookup when the caller falls through
+/// to [`take_with_quick`] or [`find_with_quick`].
+#[inline(always)]
+pub(crate) fn quick_with_slot(r: &Record) -> Option<QuickSlot> {
     let kind = r.generation >> KIND_SHIFT;
     match kind {
         0 => {
-            let key = TABLE.slot_made(r.i)?.key.load(Acquire);
+            let slot = TABLE.slot_made(r.i)?;
+            let key = slot.key.load(Acquire);
             let flags = (key >> 32) as u32;
-            answers(key, r.generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
+            answers(key, r.generation).then_some(QuickSlot {
+                quick: Quick {
+                    index: key as u32,
+                    texture: flags & TEXTURE != 0,
+                    carried: false,
+                },
+                source: QuickSource::Table { slot, key, generation: r.generation, words: None },
             })
         }
         PLACED | MIP => {
             if r.carried[3] == ENTRY {
                 let (i, generation) = carried_entry(r)?;
-                let key = PLACED_TABLE.slot_made(i)?.key.load(Acquire);
+                let slot = PLACED_TABLE.slot_made(i)?;
+                let key = slot.key.load(Acquire);
                 let flags = (key >> 32) as u32;
-                return answers(key, generation).then_some(Quick {
-                    index: key as u32,
-                    texture: flags & TEXTURE != 0,
-                    carried: false,
+                let words = u64::from(r.generation) << 32 | u64::from(r.i);
+                return answers(key, generation).then_some(QuickSlot {
+                    quick: Quick {
+                        index: key as u32,
+                        texture: flags & TEXTURE != 0,
+                        carried: false,
+                    },
+                    source: QuickSource::Table { slot, key, generation, words: Some(words) },
                 });
             }
             if kind == PLACED
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Some(QuickSlot {
+                    quick: Quick { index: c.index, texture: false, carried: true },
+                    source: QuickSource::Carried(c),
+                });
             }
             None
         }
@@ -1493,7 +1562,17 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
     }
 }
 
+/// The staged view's slot and kind from the lockless table or carried record,
+/// when the entry already answers for `r` (a repeat use in a list whose view
+/// slot already names it so; the first use in a list asks [`take`].)
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn quick(r: &Record) -> Option<Quick> {
+    quick_with_slot(r).map(|qs| qs.quick)
+}
+
 /// A slot carried in a record ([`carry`]).
+#[derive(Clone, Copy)]
 struct Carried {
     index: u32,
     slot: u32,
@@ -1733,6 +1812,52 @@ pub(crate) enum Got {
     Other(View),
 }
 
+/// [`take`] reusing a [`QuickSlot`] already verified by [`quick_with_slot`].
+#[inline]
+pub(crate) fn take_with_quick(r: &Record, qs: Option<&QuickSlot>, live: &Live) -> Got {
+    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+    if let Some(qs) = qs {
+        match qs.source {
+            QuickSource::Table { slot, key, generation, words } => {
+                if let Some(kept) = kept_from_loaded_key(slot, key, generation, words) {
+                    touch(&live_ref(kept).used, now());
+                    return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+                }
+            }
+            QuickSource::Carried(c) => {
+                if let Some(taken) = take_carried(&c) {
+                    return Got::Staged(taken);
+                }
+            }
+        }
+    }
+    take(r, live)
+}
+
+/// [`find`] reusing a [`QuickSlot`] already verified by [`quick_with_slot`].
+#[inline]
+pub(crate) fn find_with_quick(r: &Record, qs: Option<&QuickSlot>, live: &Live) -> Option<Taken> {
+    debug_assert!(live.serial() != 0, "a staged view found for a list not live");
+    if let Some(qs) = qs {
+        match qs.source {
+            QuickSource::Table { slot, key, generation, words } => {
+                if let Some(kept) = kept_from_loaded_key(slot, key, generation, words) {
+                    if words.is_some() {
+                        touch(&live_ref(kept).used, now());
+                    }
+                    return Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+                }
+            }
+            QuickSource::Carried(c) => {
+                if let Some(taken) = take_carried(&c) {
+                    return Some(taken);
+                }
+            }
+        }
+    }
+    find(r, live)
+}
+
 /// The entry of a table's list for record `r` (no constant buffer view:
 /// those are the draw's): its staged view, found or made now, for the list
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
@@ -1819,16 +1944,10 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
         }
 }
 
-/// The kept view slot `slot` answers with, as [`kept_answers`]: loads both
-/// `key` and `view` from the same 16-byte [`KeyView`] cache line with no lock.
-/// For a live list's look ([`take`], [`find`]): a view whose place it read is
-/// let go only after it ends.
+/// Validates `slot.view` against a `key` already loaded with `Acquire` and
+/// verified by [`answers`].
 #[inline(always)]
-fn kept_answering(slot: &KeyView, generation: u32, words: Option<u64>) -> Option<*const Kept> {
-    let key = slot.key.load(Acquire);
-    if !answers(key, generation) {
-        return None;
-    }
+fn kept_from_loaded_key(slot: &KeyView, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
     let kept = slot.view.load(Acquire).cast_const();
     if kept.is_null() {
         return None;
@@ -1840,6 +1959,19 @@ fn kept_answering(slot: &KeyView, generation: u32, words: Option<u64>) -> Option
             None => (k.key >> 32) as u32 == generation,
         };
     ok.then_some(kept)
+}
+
+/// The kept view slot `slot` answers with, as [`kept_answers`]: loads both
+/// `key` and `view` from the same 16-byte [`KeyView`] cache line with no lock.
+/// For a live list's look ([`take`], [`find`]): a view whose place it read is
+/// let go only after it ends.
+#[inline(always)]
+fn kept_answering(slot: &KeyView, generation: u32, words: Option<u64>) -> Option<*const Kept> {
+    let key = slot.key.load(Acquire);
+    if !answers(key, generation) {
+        return None;
+    }
+    kept_from_loaded_key(slot, key, generation, words)
 }
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
