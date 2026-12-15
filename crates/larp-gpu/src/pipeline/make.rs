@@ -354,6 +354,10 @@ impl DropEvidence {
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
+    /// Cached pointer to the `HostPipeline` inside `self.made`, published once
+    /// both `made` is `Some(HostPipeline)` and `asked` has been recorded. Keeps
+    /// [`ready`] to a single Acquire load without touching `OnceLock` or `asked`.
+    fast_ready: std::sync::atomic::AtomicPtr<HostPipeline>,
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
@@ -410,6 +414,7 @@ impl Pending {
             TIER_NO_DEPTH_OTHER
         };
         Pending {
+            fast_ready: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -431,6 +436,7 @@ impl Pending {
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
+            fast_ready: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -914,13 +920,32 @@ pub(crate) fn waiting() -> u64 {
 
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
+#[inline]
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    let ptr = p.fast_ready.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `fast_ready` points to the `HostPipeline` pinned inside `p.made`.
+        return Some(unsafe { &*ptr });
+    }
     p.made.get().and_then(Option::as_ref)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
+#[inline(always)]
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    let ptr = p.fast_ready.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `fast_ready` is published only after `p.made` holds
+        // `Some(HostPipeline)` inside `p` (whose heap address is pinned
+        // by `Arc<Pending>`), so the reference is valid for the borrow of `p`.
+        return Some(unsafe { &*ptr });
+    }
+    ready_slow(p)
+}
+
+#[cold]
+fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
@@ -934,7 +959,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
-        return made.as_ref();
+        if let Some(hp) = made.as_ref() {
+            p.fast_ready.store(std::ptr::from_ref(hp).cast_mut(), Ordering::Release);
+            return Some(hp);
+        }
+        return None;
     }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -984,7 +1013,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             );
         }
     }
-    result?.as_ref()
+    if let Some(hp) = result?.as_ref() {
+        p.fast_ready.store(std::ptr::from_ref(hp).cast_mut(), Ordering::Release);
+        return Some(hp);
+    }
+    None
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
