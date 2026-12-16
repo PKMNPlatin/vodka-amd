@@ -1097,14 +1097,25 @@ pub extern "win64" fn recomp_collect_crowd_vis_buckets(ctx: *mut u8, start: u32,
         let tag_idx_ptr = (base + CROWD_TAG_IDX_RVA) as *const u32;
 
         let count = (end - start) as usize;
+        let mut ent_arr = *(ctx.add(0x4d0) as *const *const *mut u8);
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Prime the first 16 entities before the loop so early `continue`
+            // skips (3-5 cycles each) don't outrun L3/DRAM latency.
+            let prime = count.min(16);
+            for p in 0..prime {
+                let pe = (*ent_arr.add((start as usize) + p)).cast::<i8>();
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(pe);
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(pe.add(0x80));
+            }
+        }
         for step in 0..count {
             let idx = (start as usize) + step;
-            let ent_arr = *(ctx.add(0x4d0) as *const *const *mut u8);
             #[cfg(target_arch = "x86_64")]
-            if step + 8 < count {
+            if step + 16 < count {
                 // Prefetch all 3 hot entity cache lines (+0x00/+0x31, +0x80/+0xb4, +0xc0/+0xc8)
-                // 8 entities ahead to hide L3/DRAM misses (87.5% of samples in 60s perf).
-                let next_ent = (*ent_arr.add(idx + 8)).cast::<i8>();
+                // 16 entities ahead to cover DRAM latency even across fast 3-cycle skips.
+                let next_ent = (*ent_arr.add(idx + 16)).cast::<i8>();
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent);
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent.add(0x80));
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent.add(0xc0));
@@ -1119,7 +1130,9 @@ pub extern "win64" fn recomp_collect_crowd_vis_buckets(ctx: *mut u8, start: u32,
             if (*(ent.add(0xb4) as *const u32) & 0x3e) != 0x18 {
                 let vt = *(ent as *const *const usize);
                 let pred: unsafe extern "win64" fn(*mut u8) -> u8 = std::mem::transmute(*vt.add(0x50 / 8));
-                if pred(ent) == 0 {
+                let ok = pred(ent);
+                ent_arr = *(ctx.add(0x4d0) as *const *const *mut u8);
+                if ok == 0 {
                     continue;
                 }
             }
@@ -5320,10 +5333,25 @@ unsafe fn anim_evaluate_motion_tree_inner(
                     obs_mask = *(node.add(0x16) as *const u16);
                     node_type = *node.add(0x14);
                     #[cfg(target_arch = "x86_64")]
-                    if (obs_mask & 0x38) != 0 {
-                        let obs = *(node.add(0x30) as *const *const i8);
-                        if !obs.is_null() {
-                            std::arch::x86_64::_mm_prefetch(obs, std::arch::x86_64::_MM_HINT_T0);
+                    {
+                        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                        if (obs_mask & 0x38) != 0 {
+                            let obs = *(node.add(0x30) as *const *const i8);
+                            if !obs.is_null() {
+                                _mm_prefetch(obs, _MM_HINT_T0);
+                            }
+                        }
+                        // Prefetch first child (and sibling if non-proxy) ahead of
+                        // frame-data allocation and callbacks to hide L3 misses at
+                        // DescendChildren (`*child.add(0x10)`) and AfterChildren.
+                        let fc = mt_decode_node(*(node.add(0x18) as *const u32), pool0, pool1);
+                        if !fc.is_null() {
+                            _mm_prefetch(fc as *const i8, _MM_HINT_T0);
+                        } else if (flag_bp & 1) == 0 {
+                            let ns = mt_decode_node(*(node.add(0x1c) as *const u32), pool0, pool1);
+                            if !ns.is_null() {
+                                _mm_prefetch(ns as *const i8, _MM_HINT_T0);
+                            }
                         }
                     }
 
@@ -6779,6 +6807,1105 @@ extern "win64" fn recomp_anim_eval_linear_expr_batch(batch: *const u8, ctx: *con
     let _ = (batch, ctx);
 }
 
+// ---------------------------------------------------------------------------
+// 36. `COMP_FindExtensionByTypeId` (`+0x50705d0`, 60 B, PURE LEAF).
+//
+// Bitmask-gated linear pointer-array search (`arr[i]->id_at_0x10 == type_id`).
+// 573/576 hits in Drop5 stalled on un-prefetched pointer chasing; priming the
+// first 8 pointers and prefetching `i + 8` ahead overlaps L3/DRAM misses.
+
+pub const COMP_FIND_EXTENSION_BY_TYPE_ID_RVA: usize = 0x507_05d0;
+pub const COMP_FIND_EXTENSION_BY_TYPE_ID_PROLOGUE: &[u8] = &[
+    0x48, 0x8b, 0x41, 0x10, // mov rax, qword ptr [rcx + 0x10]
+    0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, // mov r8d, 1
+    0xc4, 0x42, 0xe9, 0xf7, 0xc0, // shlx r8, r8, rdx
+];
+
+#[inline]
+unsafe fn comp_find_extension_by_type_id_inner(container: *const u8, type_id: u32) -> *mut u8 {
+    unsafe {
+        // Matches 64-bit `shlx r8, r8, rdx` (masks shift by 63) + `shr rax, 31` + `test r8d, eax`.
+        let bits = (*(container.add(0x10) as *const u64) >> 31) as u32;
+        let mask = (1u64 << (type_id & 63)) as u32;
+        if (bits & mask) == 0 {
+            return std::ptr::null_mut();
+        }
+        let count = *(container.add(0x04) as *const u32) as usize;
+        if count == 0 {
+            return std::ptr::null_mut();
+        }
+        let arr = *(container.add(0x08) as *const *const *mut u8);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let prime = count.min(8);
+            for p in 0..prime {
+                _mm_prefetch((*arr.add(p)).cast::<i8>(), _MM_HINT_T0);
+            }
+            for i in 0..count {
+                if i + 8 < count {
+                    _mm_prefetch((*arr.add(i + 8)).cast::<i8>(), _MM_HINT_T0);
+                }
+                let obj = *arr.add(i);
+                if *(obj.add(0x10) as *const u32) == type_id {
+                    return obj;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            for i in 0..count {
+                let obj = *arr.add(i);
+                if *(obj.add(0x10) as *const u32) == type_id {
+                    return obj;
+                }
+            }
+        }
+        std::ptr::null_mut()
+    }
+}
+
+/// Replacement for `COMP_FindExtensionByTypeId` (`+0x50705d0`, 60 B, PURE LEAF).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_comp_find_extension_by_type_id(container: *const u8, type_id: u32) -> *mut u8 {
+    unsafe { comp_find_extension_by_type_id_inner(container, type_id) }
+}
+
+// ---------------------------------------------------------------------------
+// 37. `TASK_DeduplicateAndMergeFlags32` (`+0x50a1190`, 207 B, PURE LEAF).
+//
+// Original executes an O(N^2) nested scan over 32-byte entries (`arr = *(list+0x28)`,
+// `n = *(list+0x24)`), reloading both `arr` and `key` on every inner iteration,
+// OR-ing 4 flag fields (`+0x12 u16`, `+0x14 u32`, `+0x1c u16`, `+0x1e u16 & 0x1f`)
+// from duplicate entries with `*(i16*)(ptr + 0x14) < 0` into the first occurrence
+// and zeroing duplicate `+0x08` pointers.
+//
+// Replaced with a bit-exact O(N) stack-allocated open-addressed hash table for
+// `24 <= n <= 1024` (zero heap allocation) and a hoisted-register fast path for
+// small/huge counts.
+
+pub const TASK_DEDUPLICATE_MERGE_FLAGS32_RVA: usize = 0x50a_1190;
+pub const TASK_DEDUPLICATE_MERGE_FLAGS32_PROLOGUE: &[u8] = &[
+    0x56, // push rsi
+    0x57, // push rdi
+    0x53, // push rbx
+    0x44, 0x8b, 0x49, 0x24, // mov r9d, dword ptr [rcx + 0x24]
+    0x41, 0x83, 0xf9, 0x02, // cmp r9d, 2
+    0x0f, 0x82, 0xba, 0x00, 0x00, 0x00, // jb +0xba
+];
+
+#[inline(always)]
+unsafe fn merge_entry32_flags(dst: *mut u8, src: *mut u8) {
+    unsafe {
+        *(dst.add(0x12) as *mut u16) |= *(src.add(0x12) as *const u16);
+        *(dst.add(0x14) as *mut u32) |= *(src.add(0x14) as *const u32);
+        *(dst.add(0x1c) as *mut u16) |= *(src.add(0x1c) as *const u16);
+        *(dst.add(0x1e) as *mut u16) |= *(src.add(0x1e) as *const u16) & 0x1f;
+        *(src.add(0x08) as *mut u64) = 0;
+    }
+}
+
+#[inline(never)]
+unsafe fn task_dedup_hash_pass<const CAP: usize>(arr: *mut u8, n: usize) {
+    debug_assert!(CAP.is_power_of_two());
+    let mask = CAP - 1;
+    let shift = 64 - CAP.trailing_zeros();
+    let mut keys = [0u64; CAP];
+    let mut first_idx = [std::mem::MaybeUninit::<u16>::uninit(); CAP];
+
+    unsafe {
+        for i in 0..n {
+            let entry = arr.add(i << 5);
+            let ptr = *(entry.add(0x08) as *const u64);
+            if ptr == 0 {
+                continue;
+            }
+            let mut slot = ((ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> shift) as usize;
+            loop {
+                let k = *keys.get_unchecked(slot);
+                if k == ptr {
+                    let idx = (*first_idx.get_unchecked(slot)).assume_init() as usize;
+                    let dst = arr.add(idx << 5);
+                    merge_entry32_flags(dst, entry);
+                    break;
+                }
+                if k == 0 {
+                    // Never dereference `arr[n - 1].ptr + 0x14` on a miss (matches original `0..n-1` outer loop).
+                    if i + 1 < n && *((ptr as *const u8).add(0x14) as *const i16) < 0 {
+                        *keys.get_unchecked_mut(slot) = ptr;
+                        first_idx.get_unchecked_mut(slot).write(i as u16);
+                    }
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+}
+
+#[inline]
+unsafe fn task_dedup_nested_hoisted(arr: *mut u8, n: usize) {
+    unsafe {
+        for i in 0..(n - 1) {
+            let dst = arr.add(i << 5);
+            let ptr = *(dst.add(0x08) as *const u64);
+            if ptr == 0 || *((ptr as *const u8).add(0x14) as *const i16) >= 0 {
+                continue;
+            }
+            let mut cur = dst.add(32);
+            let end = arr.add(n << 5);
+            while cur < end {
+                if *(cur.add(0x08) as *const u64) == ptr {
+                    merge_entry32_flags(dst, cur);
+                }
+                cur = cur.add(32);
+            }
+        }
+    }
+}
+
+unsafe fn task_deduplicate_merge_flags32_inner(list: *mut u8) {
+    unsafe {
+        let n = *(list.add(0x24) as *const u32) as usize;
+        if n < 2 {
+            return;
+        }
+        let arr = *(list.add(0x28) as *const *mut u8);
+        if n < 24 {
+            task_dedup_nested_hoisted(arr, n);
+        } else if n <= 256 {
+            task_dedup_hash_pass::<512>(arr, n);
+        } else if n <= 1024 {
+            task_dedup_hash_pass::<2048>(arr, n);
+        } else {
+            task_dedup_nested_hoisted(arr, n);
+        }
+    }
+}
+
+/// Replacement for `TASK_DeduplicateAndMergeFlags32` (`+0x50a1190`, 207 B, PURE LEAF).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_task_deduplicate_merge_flags32(list: *mut u8) {
+    unsafe { task_deduplicate_merge_flags32_inner(list) }
+}
+
+// ---------------------------------------------------------------------------
+// 38. `LIGHT_BuildLightDescFromPool` (`+0x4e50940`, 792 B).
+//
+// Builds a light descriptor from SoA light-pool arrays. Original makes 5–6
+// out-of-line calls (including 1-insn setters `+0x4e50c60`/`+0x4e50cb0`,
+// struct store `+0x4e50c70`, octahedral decode `+0x4e50d50`, and dual-normalize
+// `+0x4e50cc0` with 6× microcoded `vhaddps`) across a 200-byte stack frame.
+// Inlines all 5 helpers with AVX+FMA+F16C and zero `vhaddps`, calling only the
+// spotlight cone helper `+0x4e50e20` when `light_type == 2`.
+
+pub const LIGHT_BUILD_DESC_FROM_POOL_RVA: usize = 0x4e5_0940;
+pub const LIGHT_BUILD_DESC_FROM_POOL_PROLOGUE: &[u8] = &[
+    0x41, 0x57, // push r15
+    0x41, 0x56, // push r14
+    0x56, // push rsi
+    0x57, // push rdi
+    0x55, // push rbp
+    0x53, // push rbx
+    0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00, // sub rsp, 0xc8
+];
+const LIGHT_POOL_GLOBALS_RVA: usize = 0x898_1f90;
+const LIGHT_SET_SPOT_CONE_RVA: usize = 0x4e5_0e20;
+
+type LightSetSpotConeFn = unsafe extern "win64" fn(*mut u8, f32, f32, f32);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx", enable = "fma")]
+#[inline]
+unsafe fn load_vec3_12b_dup0(p: *const f32) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let xy = _mm_castpd_ps(_mm_load_sd(p as *const f64));
+        let z = _mm_load_ss(p.add(2));
+        let xyz0 = _mm_movelh_ps(xy, z);
+        _mm_insert_ps::<0x30>(xyz0, xy)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx", enable = "fma")]
+#[inline]
+unsafe fn normalize_vec3_rsqrt(v: std::arch::x86_64::__m128, zero: std::arch::x86_64::__m128, neg_half: std::arch::x86_64::__m128) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    let sq = _mm_blend_ps::<0x08>(_mm_mul_ps(v, v), zero);
+    let s01_20 = _mm_add_ps(sq, _mm_shuffle_ps::<0xb1>(sq, sq));
+    let dot = _mm_add_ps(s01_20, _mm_shuffle_ps::<0x4e>(s01_20, s01_20));
+    let r = _mm_rsqrt_ps(dot);
+    let dr2 = _mm_mul_ps(_mm_mul_ps(r, r), dot);
+    let nr = _mm_fmsub_ps(neg_half, dr2, neg_half);
+    let inv = _mm_fmadd_ps(nr, r, r);
+    let pos = _mm_cmplt_ps(zero, dot);
+    _mm_and_ps(pos, _mm_mul_ps(inv, v))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn light_build_desc_from_pool_avx(
+    extra: *const u8,
+    base_pool: *const u8,
+    idx: u32,
+    use_alt: u8,
+    out_light: *mut u8,
+    intensity_scale: f32,
+    flag_rad: u8,
+    g_base: *const u8,
+    spot_fn: LightSetSpotConeFn,
+) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let i = idx as usize;
+        let rad_flag_scale = if flag_rad != 0 { *(g_base.add(0x44) as *const f32) } else { 1.0f32 };
+        let force_emit = *(g_base.add(0x48) as *const f32);
+        let mut rad_mult = *(g_base.add(0x40) as *const f32);
+
+        let (inten_mult, c_scale, c_bias) = if use_alt == 0 {
+            (
+                *(g_base.add(0x0c) as *const f32),
+                _mm_loadu_ps(g_base as *const f32),
+                _mm_loadu_ps(g_base.add(0x20) as *const f32),
+            )
+        } else {
+            let flags_arr = *(base_pool.add(0x40) as *const *const u32);
+            let code = (*flags_arr.add(i) >> 22) & 7;
+            let f4 = if code <= 5 {
+                *(g_base.add(0x54 + (code as usize) * 4) as *const f32)
+            } else {
+                1.0f32
+            };
+            rad_mult *= f4;
+            (
+                *(g_base.add(0x1c) as *const f32),
+                _mm_loadu_ps(g_base.add(0x10) as *const f32),
+                _mm_loadu_ps(g_base.add(0x30) as *const f32),
+            )
+        };
+
+        let color_arr = *(base_pool.add(0x10) as *const *const u32);
+        let inten_arr = *(base_pool.add(0x20) as *const *const f32);
+        let pos_arr = *(base_pool as *const *const f32);
+        let type_arr = *(base_pool.add(0x90) as *const *const u8);
+
+        let c_rgba = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(*color_arr.add(i) as i32)));
+        let inv_255 = _mm_set1_ps(f32::from_bits(0x3b80_8081));
+        let color = _mm_fmadd_ps(c_rgba, _mm_mul_ps(c_scale, inv_255), c_bias);
+        let intensity = (inten_mult * intensity_scale) * *inten_arr.add(i);
+        let pos = load_vec3_12b_dup0(pos_arr.add(i * 3));
+        let light_type = u32::from(*type_arr.add(i));
+
+        // Inlined `+0x4e50c70` + `*(out_light + 0x7c) = 0u64` (4-byte aligned offset)
+        _mm_storeu_ps(out_light as *mut f32, pos);
+        _mm_storeu_ps(out_light.add(0x10) as *mut f32, color);
+        *(out_light.add(0x44) as *mut f32) = intensity;
+        *(out_light.add(0x74) as *mut u32) = 0;
+        std::ptr::write_unaligned(out_light.add(0x7c) as *mut u64, 0);
+        *(out_light.add(0x84) as *mut u32) = light_type;
+
+        if force_emit == 0.0f32 && 0.0f32 >= intensity {
+            return 0.0f32;
+        }
+
+        let dir_arr = *(extra as *const *const f32);
+        let dir = load_vec3_12b_dup0(dir_arr.add(i * 3));
+        let tang_packed = if u32::from(*(extra.add(0x68) as *const u16)) > idx {
+            *(*(extra.add(0x60) as *const *const u32)).add(i)
+        } else {
+            0u32
+        };
+
+        // Inlined `+0x4e50d50` (octahedral FP16x2 -> unit Vec3)
+        let zero = _mm_setzero_ps();
+        let neg_half = _mm_set1_ps(-0.5f32);
+        let sign_mask = _mm_set1_ps(-0.0f32);
+        let f16 = _mm_cvtph_ps(_mm_cvtsi32_si128(tang_packed as i32));
+        let e = _mm_fmadd_ps(_mm_set1_ps(2.0f32), f16, _mm_set1_ps(-1.0f32));
+        let abs_e = _mm_and_ps(e, _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff)));
+        let abs_sum = _mm_add_ss(abs_e, _mm_shuffle_ps::<0xf5>(abs_e, abs_e));
+        let z = _mm_sub_ss(_mm_set_ss(1.0f32), abs_sum);
+        let v = _mm_insert_ps::<0x20>(_mm_shuffle_ps::<0x24>(e, e), z);
+        let z_s = _mm_cvtss_f32(z);
+        let t = if 0.0f32 < z_s {
+            0.0f32
+        } else if -1.0f32 > z_s {
+            1.0f32
+        } else {
+            -z_s
+        };
+        let t_vec = _mm_set1_ps(t);
+        let adj = _mm_blendv_ps(t_vec, _mm_xor_ps(t_vec, sign_mask), _mm_cmple_ps(zero, e));
+        let adj_xy = _mm_insert_ps::<0x34>(adj, adj);
+        let tang_raw = _mm_add_ps(adj_xy, v);
+
+        // Inlined `+0x4e50c60` (radius) & `+0x4e50cc0` (normalize dir & tangent)
+        let rad_arr = *(extra.add(0x10) as *const *const f32);
+        *(out_light.add(0x40) as *mut f32) = (rad_mult * rad_flag_scale) * *rad_arr.add(i);
+
+        let dir_n = normalize_vec3_rsqrt(dir, zero, neg_half);
+        let tang_n = normalize_vec3_rsqrt(tang_raw, zero, neg_half);
+        _mm_storeu_ps(out_light.add(0x20) as *mut f32, dir_n);
+        _mm_storeu_ps(out_light.add(0x30) as *mut f32, tang_n);
+
+        match light_type {
+            2 => {
+                let inner_arr = *(extra.add(0x40) as *const *const u8);
+                let outer_arr = *(extra.add(0x50) as *const *const u8);
+                let k = f32::from_bits(0x3f34_b4b5);
+                let inner = f32::from(*inner_arr.add(i)) * k;
+                let outer = f32::from(*outer_arr.add(i)) * k;
+                spot_fn(out_light, inner, outer, 1.0f32);
+            }
+            4 => {
+                let cap_arr = *(extra.add(0x50) as *const *const u8);
+                *(out_light.add(0x70) as *mut f32) = f32::from(*cap_arr.add(i)) * f32::from_bits(0x3f0c_8c8d);
+            }
+            0x20 => {
+                let w_arr = *(extra.add(0x40) as *const *const u8);
+                let h_arr = *(extra.add(0x50) as *const *const u8);
+                let k = f32::from_bits(0x3e00_8081);
+                *(out_light.add(0x6c) as *mut f32) = f32::from(*w_arr.add(i)) * k;
+                *(out_light.add(0x70) as *mut f32) = f32::from(*h_arr.add(i)) * k;
+            }
+            _ => {}
+        }
+
+        let f = *(out_light.add(0x7c) as *const u32);
+        *(out_light.add(0x7c) as *mut u32) = (f & 0xffff_dffc) | 0x2000;
+        intensity
+    }
+}
+
+/// Replacement for `LIGHT_BuildLightDescFromPool` (`+0x4e50940`, 792 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_light_build_desc_from_pool(
+    extra: *const u8,
+    base_pool: *const u8,
+    idx: u32,
+    use_alt: u8,
+    out_light: *mut u8,
+    intensity_scale: f32,
+    flag_rad: u8,
+) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let g_base = (base + LIGHT_POOL_GLOBALS_RVA) as *const u8;
+        let spot_fn: LightSetSpotConeFn = std::mem::transmute(base + LIGHT_SET_SPOT_CONE_RVA);
+        light_build_desc_from_pool_avx(
+            extra,
+            base_pool,
+            idx,
+            use_alt,
+            out_light,
+            intensity_scale,
+            flag_rad,
+            g_base,
+            spot_fn,
+        )
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (extra, base_pool, idx, use_alt, out_light, intensity_scale, flag_rad);
+        0.0
+    }
+}
+
+/// Image RVA of `OCCL_ProjectBoxSilhouette` (`0x144e94350 - 0x140000000`).
+pub const OCCL_PROJECT_BOX_SILHOUETTE_RVA: usize = 0x4e9_4350;
+pub(crate) const OCCL_PROJECT_BOX_SILHOUETTE_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0xf8, 0x02, 0x00, 0x00, 0xc5, 0x78, 0x29, 0x9c, 0x24,
+];
+
+const OCCL_SIL_TABLE_RVA: usize = 0x668_0960;
+const OCCL_FACE_VERTS_RVA: usize = 0x668_0c40;
+const OCCL_CLIP_LEFT_RVA: usize = 0x4e9_4ab0;
+const OCCL_CLIP_RIGHT_RVA: usize = 0x4e9_4ba0;
+const OCCL_CLIP_TOP_RVA: usize = 0x4e9_4cc0;
+const OCCL_CLIP_BOTTOM_RVA: usize = 0x4e9_4db0;
+const OCCL_CLIP_NEAR_RVA: usize = 0x4e9_4ed0;
+
+/// Image RVA of `PHYS_ComputeBoundCompositeAabb` (`0x145383290 - 0x140000000`).
+pub const PHYS_COMPUTE_BOUND_COMPOSITE_AABB_RVA: usize = 0x538_3290;
+pub(crate) const PHYS_COMPUTE_BOUND_COMPOSITE_AABB_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
+    0x81, 0xec, 0x30, 0x02, 0x00, 0x00, 0xc5, 0x78, 0x29, 0xbc, 0x24, 0x20,
+];
+
+const PHYS_BOUND_FALLBACK_AABB_RVA: usize = 0x56d_1890;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct AlignedVec4([f32; 4]);
+
+type OcclClip3Fn = unsafe extern "win64" fn(*mut *mut AlignedVec4, *mut *mut AlignedVec4, *mut i32);
+type OcclClip4Fn = unsafe extern "win64" fn(
+    *mut *mut AlignedVec4,
+    *mut *mut AlignedVec4,
+    *mut i32,
+    *const AlignedVec4,
+);
+
+/// Inner helper for `OCCL_ProjectBoxSilhouette` (`+0x4e94350`, 1,884 B):
+/// eliminates the original's per-vertex aliasing reloads/stores of `out_min`,
+/// `out_max`, `out_count`, and `out_verts[i]`, removes the redundant
+/// `transformed[vi]` store-to-load stall, and replaces the 2-step Newton-Raphson
+/// reciprocal loop with direct scalar `1.0 / w`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn occl_project_box_silhouette_avx2(
+    mat: *const [f32; 4],
+    box_verts: *const [f32; 4],
+    packed_code: u16,
+    depth_scale: *const [f32; 4],
+    near_z: f32,
+    out_min: *mut [f32; 4],
+    out_max: *mut [f32; 4],
+    out_min_z: *mut [f32; 4],
+    out_verts: *mut [f32; 4],
+    out_count: *mut i32,
+    sil_table: *const u8,
+    face_verts: *const u8,
+    clip_left: OcclClip3Fn,
+    clip_right: OcclClip4Fn,
+    clip_top: OcclClip3Fn,
+    clip_bottom: OcclClip4Fn,
+    clip_near: OcclClip4Fn,
+) -> u8 {
+    use core::arch::x86_64::*;
+
+    unsafe {
+        let sil_idx = usize::from(packed_code & 0xff);
+        let n_verts = usize::from(packed_code >> 8);
+        let row = sil_table.add(sil_idx * 17);
+        let n_front_faces = usize::from(row.add(7).read());
+        let v_center = usize::from(row.add(11).read());
+
+        let m0 = _mm_load_ps(mat.cast());
+        let m1 = _mm_load_ps(mat.add(1).cast());
+        let m2 = _mm_load_ps(mat.add(2).cast());
+        let m3 = _mm_load_ps(mat.add(3).cast());
+        let d_scale = _mm_load_ps(depth_scale.cast());
+        let sign_mask = _mm_set1_ps(-0.0f32);
+        let bounds_mul = _mm_setr_ps(0.0, 64.0, 0.0, 36.0);
+        let near_ss = _mm_set_ss(near_z);
+
+        let mut transformed = [AlignedVec4([0.0; 4]); 8];
+        let mut codes = [0u32; 8];
+        let mut poly_a = [AlignedVec4([0.0; 4]); 12];
+        let mut poly_b = [AlignedVec4([0.0; 4]); 12];
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn xform_and_code(
+            v_ptr: *const f32,
+            m0: __m128,
+            m1: __m128,
+            m2: __m128,
+            m3: __m128,
+            sign_mask: __m128,
+            bounds_mul: __m128,
+            near_ss: __m128,
+        ) -> (__m128, u32) {
+            unsafe {
+                let vx = _mm_broadcast_ss(&*v_ptr);
+                let vy = _mm_broadcast_ss(&*v_ptr.add(1));
+                let vz = _mm_broadcast_ss(&*v_ptr.add(2));
+                let p = _mm_fmadd_ps(m2, vz, _mm_fmadd_ps(m1, vy, _mm_fmadd_ps(m0, vx, m3)));
+                let w_splat = _mm_shuffle_ps(p, p, 0xff);
+                let w_lim = _mm_mul_ps(w_splat, bounds_mul);
+                let neg_p = _mm_xor_ps(p, sign_mask);
+                let test_xy = _mm_unpacklo_ps(neg_p, p);
+                let xy_code = _mm_movemask_ps(_mm_cmple_ps(w_lim, test_xy)) as u32;
+                let z_lo = _mm_shuffle_ps(p, p, 0xaa);
+                let near_bit = u32::from(_mm_ucomige_ss(near_ss, z_lo) != 0) << 4;
+                (p, xy_code | near_bit)
+            }
+        }
+
+        let (p_center, code_center) = xform_and_code(
+            box_verts.add(v_center).cast(),
+            m0,
+            m1,
+            m2,
+            m3,
+            sign_mask,
+            bounds_mul,
+            near_ss,
+        );
+        _mm_store_ps(transformed[v_center].0.as_mut_ptr(), p_center);
+        codes[v_center] = code_center;
+
+        let z_center_scaled = _mm_mul_ps(d_scale, _mm_shuffle_ps(p_center, p_center, 0xaa));
+        let mut min_depth = _mm_cvtss_f32(_mm_shuffle_ps(z_center_scaled, z_center_scaled, 0xaa));
+        let mut min_depth_code = code_center;
+
+        let (start_i, mut and_mask, mut or_mask) = if n_front_faces == 3 {
+            (0usize, u32::MAX, 0u32)
+        } else {
+            _mm_store_ps(poly_a[0].0.as_mut_ptr(), p_center);
+            (1usize, code_center, code_center)
+        };
+
+        for i in start_i..n_verts {
+            let vi = usize::from(row.add(1 + i).read());
+            let (p, code) = xform_and_code(
+                box_verts.add(vi).cast(),
+                m0,
+                m1,
+                m2,
+                m3,
+                sign_mask,
+                bounds_mul,
+                near_ss,
+            );
+            _mm_store_ps(transformed[vi].0.as_mut_ptr(), p);
+            _mm_store_ps(poly_a[i].0.as_mut_ptr(), p);
+            codes[vi] = code;
+            and_mask &= code;
+            or_mask |= code;
+
+            let sz = _mm_mul_ps(_mm_shuffle_ps(p, p, 0xaa), d_scale);
+            let z_val = _mm_cvtss_f32(_mm_shuffle_ps(sz, sz, 0xaa));
+            if z_val < min_depth {
+                min_depth = z_val;
+                min_depth_code = code;
+            }
+        }
+
+        if and_mask != 0 {
+            out_count.write(0);
+            _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
+            return u8::from((and_mask & 0x0f) == 0);
+        }
+
+        let mut src_ptr: *mut AlignedVec4 = poly_a.as_mut_ptr();
+        let mut dst_ptr: *mut AlignedVec4 = poly_b.as_mut_ptr();
+        let mut count: i32 = n_verts as i32;
+        let near_vec = AlignedVec4([0.0, 0.0, near_z, 0.0]);
+        let limits = AlignedVec4([64.0, 36.0, 0.0, 0.0]);
+
+        if or_mask != 0 {
+            if (or_mask & 0x10) != 0 {
+                clip_near(&mut dst_ptr, &mut src_ptr, &mut count, &near_vec);
+                if count < 3 {
+                    out_count.write(0);
+                    _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
+                    return 1;
+                }
+            }
+            if (or_mask & 0x01) != 0 {
+                clip_left(&mut dst_ptr, &mut src_ptr, &mut count);
+                if count < 3 {
+                    out_count.write(0);
+                    _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
+                    return 1;
+                }
+            }
+            if (or_mask & 0x02) != 0 {
+                clip_right(&mut dst_ptr, &mut src_ptr, &mut count, &limits);
+                if count < 3 {
+                    out_count.write(0);
+                    _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
+                    return 1;
+                }
+            }
+            if (or_mask & 0x04) != 0 {
+                clip_top(&mut dst_ptr, &mut src_ptr, &mut count);
+                if count < 3 {
+                    out_count.write(0);
+                    _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
+                    return 1;
+                }
+            }
+            if (or_mask & 0x08) != 0 {
+                clip_bottom(&mut dst_ptr, &mut src_ptr, &mut count, &limits);
+                if count < 3 {
+                    out_count.write(0);
+                    _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
+                    return 1;
+                }
+            }
+        }
+
+        out_count.write(count);
+        let one_ss = _mm_set_ss(1.0f32);
+        let n_out = count.max(0) as usize;
+
+        let mut min_v = _mm_setzero_ps();
+        if n_out > 0 {
+            let v0 = _mm_load_ps((*src_ptr).0.as_ptr());
+            let w0 = _mm_shuffle_ps(v0, v0, 0xff);
+            let inv_w0 = _mm_shuffle_ps(_mm_div_ss(one_ss, w0), _mm_div_ss(one_ss, w0), 0x00);
+            let proj0 = _mm_blend_ps::<0x4>(_mm_mul_ps(inv_w0, v0), _mm_mul_ps(v0, d_scale));
+            _mm_store_ps(out_verts.cast(), proj0);
+            min_v = proj0;
+            let mut max_v = proj0;
+
+            for i in 1..n_out {
+                let vi = _mm_load_ps((*src_ptr.add(i)).0.as_ptr());
+                let wi = _mm_shuffle_ps(vi, vi, 0xff);
+                let inv_wi_s = _mm_div_ss(one_ss, wi);
+                let inv_wi = _mm_shuffle_ps(inv_wi_s, inv_wi_s, 0x00);
+                let proji = _mm_blend_ps::<0x4>(_mm_mul_ps(inv_wi, vi), _mm_mul_ps(vi, d_scale));
+                _mm_store_ps(out_verts.add(i).cast(), proji);
+                min_v = _mm_min_ps(min_v, proji);
+                max_v = _mm_max_ps(max_v, proji);
+            }
+            _mm_store_ps(out_min.cast(), min_v);
+            _mm_store_ps(out_max.cast(), max_v);
+        }
+
+        if min_depth_code == 0 {
+            _mm_store_ps(out_min_z.cast(), _mm_set1_ps(min_depth));
+            return 1;
+        }
+        if n_front_faces == 1 {
+            _mm_store_ps(out_min_z.cast(), _mm_shuffle_ps(min_v, min_v, 0xaa));
+            return 1;
+        }
+        if n_front_faces == 0 {
+            _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
+            return 1;
+        }
+
+        let mut face_min_z = _mm_set1_ps(f32::MAX);
+        let mut any_visible = false;
+        for f in 0..n_front_faces {
+            let face_id = usize::from(row.add(8 + f).read());
+            let fv = face_verts.add(face_id * 4);
+            let c0 = usize::from(fv.read());
+            let c1 = usize::from(fv.add(1).read());
+            let c2 = usize::from(fv.add(2).read());
+            let c3 = usize::from(fv.add(3).read());
+
+            let k0 = codes[c0];
+            let k1 = codes[c1];
+            let k2 = codes[c2];
+            let k3 = codes[c3];
+            if (k0 & k1 & k2 & k3) != 0 {
+                continue;
+            }
+            poly_a[0] = transformed[c0];
+            poly_a[1] = transformed[c1];
+            poly_a[2] = transformed[c2];
+            poly_a[3] = transformed[c3];
+            let f_or = k0 | k1 | k2 | k3;
+            let mut f_src: *mut AlignedVec4 = poly_a.as_mut_ptr();
+            let mut f_dst: *mut AlignedVec4 = poly_b.as_mut_ptr();
+            let mut f_cnt: i32 = 4;
+
+            if (f_or & 0x10) != 0 {
+                clip_near(&mut f_dst, &mut f_src, &mut f_cnt, &near_vec);
+                if f_cnt < 3 {
+                    continue;
+                }
+            }
+            if (f_or & 0x01) != 0 {
+                clip_left(&mut f_dst, &mut f_src, &mut f_cnt);
+                if f_cnt < 3 {
+                    continue;
+                }
+            }
+            if (f_or & 0x02) != 0 {
+                clip_right(&mut f_dst, &mut f_src, &mut f_cnt, &limits);
+                if f_cnt < 3 {
+                    continue;
+                }
+            }
+            if (f_or & 0x08) != 0 {
+                clip_bottom(&mut f_dst, &mut f_src, &mut f_cnt, &limits);
+                if f_cnt < 3 {
+                    continue;
+                }
+            }
+            if (f_or & 0x04) != 0 {
+                clip_top(&mut f_dst, &mut f_src, &mut f_cnt);
+                if f_cnt < 3 {
+                    continue;
+                }
+            }
+
+            for k in 0..(f_cnt as usize) {
+                let zk = _mm_broadcast_ss(&(*f_src.add(k)).0[2]);
+                face_min_z = _mm_min_ps(face_min_z, _mm_mul_ps(zk, d_scale));
+            }
+            any_visible = true;
+        }
+
+        _mm_store_ps(
+            out_min_z.cast(),
+            if any_visible { face_min_z } else { _mm_setzero_ps() },
+        );
+        1
+    }
+}
+
+/// Replacement for `OCCL_ProjectBoxSilhouette` (`+0x4e94350`, 1,884 B).
+#[allow(clippy::too_many_arguments)]
+pub extern "win64" fn recomp_occl_project_box_silhouette(
+    mat: *const [f32; 4],
+    box_verts: *const [f32; 4],
+    packed_code: u16,
+    depth_scale: *const [f32; 4],
+    near_z: f32,
+    out_min: *mut [f32; 4],
+    out_max: *mut [f32; 4],
+    out_min_z: *mut [f32; 4],
+    out_verts: *mut [f32; 4],
+    out_count: *mut i32,
+) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        occl_project_box_silhouette_avx2(
+            mat,
+            box_verts,
+            packed_code,
+            depth_scale,
+            near_z,
+            out_min,
+            out_max,
+            out_min_z,
+            out_verts,
+            out_count,
+            (base + OCCL_SIL_TABLE_RVA) as *const u8,
+            (base + OCCL_FACE_VERTS_RVA) as *const u8,
+            std::mem::transmute::<usize, OcclClip3Fn>(base + OCCL_CLIP_LEFT_RVA),
+            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_RIGHT_RVA),
+            std::mem::transmute::<usize, OcclClip3Fn>(base + OCCL_CLIP_TOP_RVA),
+            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_BOTTOM_RVA),
+            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_NEAR_RVA),
+        )
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (mat, box_verts, packed_code, depth_scale, near_z, out_min, out_max, out_min_z, out_verts, out_count);
+        0
+    }
+}
+
+type PhysBoundFallbackFn =
+    unsafe extern "win64" fn(*const u8, *const [AlignedVec4; 4], *mut [f32; 4], *mut [f32; 4], u8);
+type PhysSupportFn = unsafe extern "win64" fn(*const u8, *const AlignedVec4, *mut AlignedVec4);
+
+/// Inner helper for `PHYS_ComputeBoundCompositeAabb` (`+0x5383290`, 2,320 B):
+/// replaces the 9 horizontal `vhaddps` setup instructions with a clean transpose
+/// + FMA transform, hoists `child_mats` outside the child loop, and prefetches
+/// `child_ptrs[i - 2]` (`+0x20`) and `child_mats[i - 2]` to hide LLC misses.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn phys_compute_bound_composite_aabb_avx2(
+    inst: *const u8,
+    parent_mat: *const [f32; 4],
+    out_min: *mut [f32; 4],
+    out_max: *mut [f32; 4],
+    use_support_mapping: u8,
+    fallback_fn: PhysBoundFallbackFn,
+) {
+    use core::arch::x86_64::*;
+
+    unsafe {
+        let ir0 = _mm_load_ps(inst.add(0x50).cast());
+        let ir1 = _mm_load_ps(inst.add(0x60).cast());
+        let ir2 = _mm_load_ps(inst.add(0x70).cast());
+        let pos_raw = _mm_load_ps(inst.add(0x80).cast());
+
+        // Add 32-meter world sector offset packed as two `i16` values in lane 3 (`+0x8c`).
+        let sx = (inst.add(0x8c) as *const i16).read() as f32;
+        let sy = (inst.add(0x8e) as *const i16).read() as f32;
+        let sector = _mm_setr_ps(sx * 32.0, sy * 32.0, 0.0, 0.0);
+        let world_pos = _mm_add_ps(pos_raw, sector);
+
+        let p0 = _mm_load_ps(parent_mat.cast());
+        let p1 = _mm_load_ps(parent_mat.add(1).cast());
+        let p2 = _mm_load_ps(parent_mat.add(2).cast());
+        let p3 = _mm_load_ps(parent_mat.add(3).cast());
+        let delta = _mm_sub_ps(world_pos, p3);
+
+        // Transpose `[p0, p1, p2, p1]` (matching original lane 3 = `dot3(p1, v)`).
+        let t_lo0 = _mm_unpacklo_ps(p0, p2);
+        let t_lo1 = _mm_unpacklo_ps(p1, p1);
+        let t_hi0 = _mm_unpackhi_ps(p0, p2);
+        let t_hi1 = _mm_unpackhi_ps(p1, p1);
+        let col_x = _mm_unpacklo_ps(t_lo0, t_lo1);
+        let col_y = _mm_unpackhi_ps(t_lo0, t_lo1);
+        let col_z = _mm_unpacklo_ps(t_hi0, t_hi1);
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn mul_pt(col_x: __m128, col_y: __m128, col_z: __m128, v: __m128) -> __m128 {
+            let vx = _mm_shuffle_ps(v, v, 0x00);
+            let vy = _mm_shuffle_ps(v, v, 0x55);
+            let vz = _mm_shuffle_ps(v, v, 0xaa);
+            _mm_fmadd_ps(col_z, vz, _mm_fmadd_ps(col_y, vy, _mm_mul_ps(col_x, vx)))
+        }
+
+        let lm0 = mul_pt(col_x, col_y, col_z, ir0);
+        let lm1 = mul_pt(col_x, col_y, col_z, ir1);
+        let lm2 = mul_pt(col_x, col_y, col_z, ir2);
+        let lm3 = mul_pt(col_x, col_y, col_z, delta);
+
+        let arch = (inst.add(0x8) as *const *const u8).read();
+        let bound = (arch.add(0x20) as *const *const u8).read();
+        if bound.add(0x10).read() != 6 {
+            let mut local_mat = [AlignedVec4([0.0; 4]); 4];
+            _mm_store_ps(local_mat[0].0.as_mut_ptr(), lm0);
+            _mm_store_ps(local_mat[1].0.as_mut_ptr(), lm1);
+            _mm_store_ps(local_mat[2].0.as_mut_ptr(), lm2);
+            _mm_store_ps(local_mat[3].0.as_mut_ptr(), lm3);
+            fallback_fn(bound, &local_mat, out_min, out_max, use_support_mapping);
+            return;
+        }
+
+        let count = usize::from((bound.add(0x9a) as *const u16).read());
+        if count == 0 {
+            let z = _mm_setzero_ps();
+            _mm_store_ps(out_min.cast(), z);
+            _mm_store_ps(out_max.cast(), z);
+            return;
+        }
+
+        let child_ptrs = (bound.add(0x70) as *const *const *const u8).read();
+        let child_mats = (bound.add(0x78) as *const *const [f32; 4]).read();
+
+        let mut acc_min = _mm_set1_ps(f32::MAX);
+        let mut acc_max = _mm_set1_ps(-f32::MAX);
+        let mut any = false;
+
+        if use_support_mapping == 0 {
+            let half = _mm_set1_ps(0.5f32);
+            let abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff));
+
+            let mut i = count;
+            while i > 0 {
+                i -= 1;
+                if i >= 2 {
+                    let p_child = child_ptrs.add(i - 2).read();
+                    if !p_child.is_null() {
+                        _mm_prefetch(p_child.add(0x20) as *const i8, _MM_HINT_T0);
+                    }
+                    _mm_prefetch(child_mats.add((i - 2) * 4) as *const i8, _MM_HINT_T0);
+                } else if i == 1 {
+                    let p_child = child_ptrs.read();
+                    if !p_child.is_null() {
+                        _mm_prefetch(p_child.add(0x20) as *const i8, _MM_HINT_T0);
+                    }
+                }
+
+                let child = child_ptrs.add(i).read();
+                if child.is_null() {
+                    continue;
+                }
+                let cm = child_mats.add(i * 4);
+                let cm0 = _mm_load_ps(cm.cast());
+                let cm1 = _mm_load_ps(cm.add(1).cast());
+                let cm2 = _mm_load_ps(cm.add(2).cast());
+                let cm3 = _mm_load_ps(cm.add(3).cast());
+
+                let ax0 = mul_pt(lm0, lm1, lm2, cm0);
+                let ax1 = mul_pt(lm0, lm1, lm2, cm1);
+                let ax2 = mul_pt(lm0, lm1, lm2, cm2);
+                let pos = _mm_add_ps(mul_pt(lm0, lm1, lm2, cm3), lm3);
+
+                let c_max = _mm_load_ps(child.add(0x20).cast());
+                let c_min = _mm_load_ps(child.add(0x30).cast());
+                let ctr = _mm_mul_ps(_mm_add_ps(c_max, c_min), half);
+                let ext = _mm_sub_ps(c_max, ctr);
+
+                let abs0 = _mm_and_ps(ax0, abs_mask);
+                let abs1 = _mm_and_ps(ax1, abs_mask);
+                let abs2 = _mm_and_ps(ax2, abs_mask);
+
+                let world_ext = _mm_fmadd_ps(
+                    abs2,
+                    _mm_shuffle_ps(ext, ext, 0xaa),
+                    _mm_fmadd_ps(
+                        abs0,
+                        _mm_shuffle_ps(ext, ext, 0x00),
+                        _mm_mul_ps(abs1, _mm_shuffle_ps(ext, ext, 0x55)),
+                    ),
+                );
+                let world_ctr = _mm_fmadd_ps(
+                    ax2,
+                    _mm_shuffle_ps(ctr, ctr, 0xaa),
+                    _mm_fmadd_ps(
+                        ax1,
+                        _mm_shuffle_ps(ctr, ctr, 0x55),
+                        _mm_fmadd_ps(ax0, _mm_shuffle_ps(ctr, ctr, 0x00), pos),
+                    ),
+                );
+
+                acc_min = _mm_min_ps(_mm_sub_ps(world_ctr, world_ext), acc_min);
+                acc_max = _mm_max_ps(_mm_add_ps(world_ctr, world_ext), acc_max);
+                any = true;
+            }
+        } else {
+            let zero = _mm_setzero_ps();
+            let neg_half = _mm_set1_ps(-0.5f32);
+            let sign_mask = _mm_set1_ps(-0.0f32);
+            let fallback_dir = _mm_setr_ps(1.0, 0.0, 0.0, 1.0);
+            let mut dir_buf = AlignedVec4([0.0; 4]);
+            let mut pt_buf = AlignedVec4([0.0; 4]);
+
+            #[inline]
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn norm_info(
+                v: __m128,
+                zero: __m128,
+                neg_half: __m128,
+            ) -> (__m128, __m128) {
+                let sq = _mm_mul_ps(v, v);
+                let sum = _mm_add_ps(
+                    _mm_add_ps(_mm_shuffle_ps(sq, sq, 0x00), _mm_shuffle_ps(sq, sq, 0x55)),
+                    _mm_shuffle_ps(sq, sq, 0xaa),
+                );
+                let y = _mm_rsqrt_ps(sum);
+                let nr = _mm_fmadd_ps(
+                    _mm_fmsub_ps(_mm_mul_ps(_mm_mul_ps(y, y), sum), neg_half, neg_half),
+                    y,
+                    y,
+                );
+                let mask = _mm_cmplt_ps(zero, sum);
+                (nr, mask)
+            }
+
+            #[inline]
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn query_support(
+                child: *const u8,
+                support: PhysSupportFn,
+                dir: __m128,
+                dir_buf: &mut AlignedVec4,
+                pt_buf: &mut AlignedVec4,
+                c0: __m128,
+                c1: __m128,
+                c2: __m128,
+                c3: __m128,
+            ) -> __m128 {
+                unsafe {
+                    _mm_store_ps(dir_buf.0.as_mut_ptr(), dir);
+                    support(child, dir_buf, pt_buf);
+                    let margin = _mm_broadcast_ss(&*(child.add(0x2c) as *const f32));
+                    let p = _mm_fmadd_ps(dir, margin, _mm_load_ps(pt_buf.0.as_ptr()));
+                    _mm_fmadd_ps(
+                        c2,
+                        _mm_shuffle_ps(p, p, 0xaa),
+                        _mm_fmadd_ps(
+                            c1,
+                            _mm_shuffle_ps(p, p, 0x55),
+                            _mm_fmadd_ps(c0, _mm_shuffle_ps(p, p, 0x00), c3),
+                        ),
+                    )
+                }
+            }
+
+            let mut i = count;
+            while i > 0 {
+                i -= 1;
+                if i >= 1 {
+                    let p_child = child_ptrs.add(i - 1).read();
+                    if !p_child.is_null() {
+                        _mm_prefetch(p_child as *const i8, _MM_HINT_T0);
+                    }
+                    _mm_prefetch(child_mats.add((i - 1) * 4) as *const i8, _MM_HINT_T0);
+                }
+
+                let child = child_ptrs.add(i).read();
+                if child.is_null() {
+                    continue;
+                }
+                let cm = child_mats.add(i * 4);
+                let c0 = mul_pt(lm0, lm1, lm2, _mm_load_ps(cm.cast()));
+                let c1 = mul_pt(lm0, lm1, lm2, _mm_load_ps(cm.add(1).cast()));
+                let c2 = mul_pt(lm0, lm1, lm2, _mm_load_ps(cm.add(2).cast()));
+                let c3 = _mm_add_ps(mul_pt(lm0, lm1, lm2, _mm_load_ps(cm.add(3).cast())), lm3);
+
+                let u0 = _mm_unpacklo_ps(c0, c2);
+                let u1 = _mm_unpacklo_ps(c1, zero);
+                let u2 = _mm_unpackhi_ps(c0, c2);
+                let u3 = _mm_unpackhi_ps(c1, zero);
+                let row_x = _mm_unpacklo_ps(u0, u1);
+                let row_y = _mm_unpackhi_ps(u0, u1);
+                let row_z = _mm_unpacklo_ps(u2, u3);
+
+                let (nr_x, mask_x) = norm_info(row_x, zero, neg_half);
+                let (nr_y, mask_y) = norm_info(row_y, zero, neg_half);
+                let (nr_z, mask_z) = norm_info(row_z, zero, neg_half);
+
+                let vtbl = (child as *const *const usize).read();
+                let support: PhysSupportFn = std::mem::transmute(vtbl.add(0xa0 / 8).read());
+
+                let dir_pz = _mm_blendv_ps(fallback_dir, _mm_mul_ps(nr_z, row_z), mask_z);
+                let dir_py = _mm_blendv_ps(fallback_dir, _mm_mul_ps(nr_y, row_y), mask_y);
+                let dir_px = _mm_blendv_ps(fallback_dir, _mm_mul_ps(nr_x, row_x), mask_x);
+                let dir_nz =
+                    _mm_blendv_ps(fallback_dir, _mm_mul_ps(_mm_xor_ps(row_z, sign_mask), nr_z), mask_z);
+                let dir_ny =
+                    _mm_blendv_ps(fallback_dir, _mm_mul_ps(_mm_xor_ps(row_y, sign_mask), nr_y), mask_y);
+                let dir_nx =
+                    _mm_blendv_ps(fallback_dir, _mm_mul_ps(_mm_xor_ps(row_x, sign_mask), nr_x), mask_x);
+
+                let pz = query_support(child, support, dir_pz, &mut dir_buf, &mut pt_buf, c0, c1, c2, c3);
+                let py = query_support(child, support, dir_py, &mut dir_buf, &mut pt_buf, c0, c1, c2, c3);
+                let px = query_support(child, support, dir_px, &mut dir_buf, &mut pt_buf, c0, c1, c2, c3);
+                let py_dup = _mm_movehdup_ps(py);
+                let cand_max = _mm_unpacklo_ps(_mm_insert_ps::<0x9c>(px, pz), py_dup);
+
+                let nz = query_support(child, support, dir_nz, &mut dir_buf, &mut pt_buf, c0, c1, c2, c3);
+                let ny = query_support(child, support, dir_ny, &mut dir_buf, &mut pt_buf, c0, c1, c2, c3);
+                let nx = query_support(child, support, dir_nx, &mut dir_buf, &mut pt_buf, c0, c1, c2, c3);
+                let ny_dup = _mm_movehdup_ps(ny);
+                let cand_min = _mm_unpacklo_ps(_mm_insert_ps::<0x9c>(nx, nz), ny_dup);
+
+                acc_min = _mm_min_ps(cand_min, acc_min);
+                acc_max = _mm_max_ps(cand_max, acc_max);
+                any = true;
+            }
+        }
+
+        if !any {
+            acc_min = _mm_setzero_ps();
+            acc_max = _mm_setzero_ps();
+        }
+        _mm_store_ps(out_min.cast(), acc_min);
+        _mm_store_ps(out_max.cast(), acc_max);
+    }
+}
+
+/// Replacement for `PHYS_ComputeBoundCompositeAabb` (`+0x5383290`, 2,320 B).
+pub extern "win64" fn recomp_phys_compute_bound_composite_aabb(
+    inst: *const u8,
+    parent_mat: *const [f32; 4],
+    out_min: *mut [f32; 4],
+    out_max: *mut [f32; 4],
+    use_support_mapping: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let fallback_fn: PhysBoundFallbackFn = std::mem::transmute(base + PHYS_BOUND_FALLBACK_AABB_RVA);
+        phys_compute_bound_composite_aabb_avx2(
+            inst,
+            parent_mat,
+            out_min,
+            out_max,
+            use_support_mapping,
+            fallback_fn,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (inst, parent_mat, out_min, out_max, use_support_mapping);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -6995,6 +8122,36 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: ANIM_EVAL_LINEAR_EXPR_BATCH_RVA,
             prologue: ANIM_EVAL_LINEAR_EXPR_BATCH_PROLOGUE,
             replacement: recomp_anim_eval_linear_expr_batch as *const () as usize,
+        },
+        FunctionTarget {
+            name: "COMP_FindExtensionByTypeId",
+            offset: COMP_FIND_EXTENSION_BY_TYPE_ID_RVA,
+            prologue: COMP_FIND_EXTENSION_BY_TYPE_ID_PROLOGUE,
+            replacement: recomp_comp_find_extension_by_type_id as *const () as usize,
+        },
+        FunctionTarget {
+            name: "TASK_DeduplicateAndMergeFlags32",
+            offset: TASK_DEDUPLICATE_MERGE_FLAGS32_RVA,
+            prologue: TASK_DEDUPLICATE_MERGE_FLAGS32_PROLOGUE,
+            replacement: recomp_task_deduplicate_merge_flags32 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "LIGHT_BuildLightDescFromPool",
+            offset: LIGHT_BUILD_DESC_FROM_POOL_RVA,
+            prologue: LIGHT_BUILD_DESC_FROM_POOL_PROLOGUE,
+            replacement: recomp_light_build_desc_from_pool as *const () as usize,
+        },
+        FunctionTarget {
+            name: "OCCL_ProjectBoxSilhouette",
+            offset: OCCL_PROJECT_BOX_SILHOUETTE_RVA,
+            prologue: OCCL_PROJECT_BOX_SILHOUETTE_PROLOGUE,
+            replacement: recomp_occl_project_box_silhouette as *const () as usize,
+        },
+        FunctionTarget {
+            name: "PHYS_ComputeBoundCompositeAabb",
+            offset: PHYS_COMPUTE_BOUND_COMPOSITE_AABB_RVA,
+            prologue: PHYS_COMPUTE_BOUND_COMPOSITE_AABB_PROLOGUE,
+            replacement: recomp_phys_compute_bound_composite_aabb as *const () as usize,
         },
     ];
     let mut replaced = 0usize;
@@ -8944,5 +10101,464 @@ mod tests {
         unsafe {
             anim_eval_linear_expr_batch_avx(empty.as_ptr(), std::ptr::null());
         }
+    }
+
+    #[test]
+    fn comp_find_extension_by_type_id_handles_mask_shift_and_hits() {
+        let mut objs = [[0u8; 32]; 12];
+        for (i, o) in objs.iter_mut().enumerate() {
+            let id = (i as u32) * 2 + 1;
+            o[0x10..0x14].copy_from_slice(&id.to_le_bytes());
+        }
+        let mut ptrs: Vec<*mut u8> = objs.iter_mut().map(|o| o.as_mut_ptr()).collect();
+        let mut container = [0u8; 0x20];
+        let mut bitmask = 0u32;
+        for i in 0..12u32 {
+            bitmask |= 1u32 << (i * 2 + 1);
+        }
+        unsafe {
+            *(container.as_mut_ptr().add(0x04) as *mut u32) = ptrs.len() as u32;
+            *(container.as_mut_ptr().add(0x08) as *mut *mut *mut u8) = ptrs.as_mut_ptr();
+            *(container.as_mut_ptr().add(0x10) as *mut u64) = u64::from(bitmask) << 31;
+
+            // Hit each present ID
+            for i in 0..12 {
+                let id = (i as u32) * 2 + 1;
+                let got = comp_find_extension_by_type_id_inner(container.as_ptr(), id);
+                assert_eq!(got, ptrs[i], "mismatch for id={id}");
+            }
+            // Bit not set in mask
+            assert!(comp_find_extension_by_type_id_inner(container.as_ptr(), 2).is_null());
+            // Shift >= 32 must produce low-32 mask 0 (`shlx r8, r8, rdx` + `test r8d, eax`), NOT wrap!
+            assert!(comp_find_extension_by_type_id_inner(container.as_ptr(), 33).is_null());
+            // Bit set in mask but absent from array
+            *(container.as_mut_ptr().add(0x10) as *mut u64) = u64::from(bitmask | (1 << 2)) << 31;
+            assert!(comp_find_extension_by_type_id_inner(container.as_ptr(), 2).is_null());
+        }
+    }
+
+    #[test]
+    fn task_deduplicate_merge_flags32_matches_quadratic_reference_small_and_large() {
+        // Test across small (<24), medium (24..=256), and large (>256) paths
+        for &n in &[0usize, 1, 2, 15, 64, 300] {
+            let mut targets = [[0u8; 32]; 40];
+            for (k, t) in targets.iter_mut().enumerate() {
+                // Half negative (< 0 -> mergeable), half non-negative (>= 0 -> untouched)
+                let flag: i16 = if k % 2 == 0 { -1 } else { 7 };
+                t[0x14..0x16].copy_from_slice(&flag.to_le_bytes());
+            }
+
+            let mut buf_got = vec![0u8; n.max(1) * 32];
+            for i in 0..n {
+                let e = &mut buf_got[i * 32..(i + 1) * 32];
+                let ptr = if i % 11 == 0 {
+                    0u64
+                } else {
+                    targets[(i * 7 + 3) % targets.len()].as_mut_ptr() as u64
+                };
+                e[0x08..0x10].copy_from_slice(&ptr.to_le_bytes());
+                let f12 = ((i as u16).wrapping_mul(13) & 0x0fff) | 1;
+                let f14 = (i as u32).wrapping_mul(0x10101);
+                let f1c = ((i as u16) << 3) ^ 0x55;
+                let f1e = ((i as u16) * 19) | 0x80e0; // upper bits must NOT be OR'd!
+                e[0x12..0x14].copy_from_slice(&f12.to_le_bytes());
+                e[0x14..0x18].copy_from_slice(&f14.to_le_bytes());
+                e[0x1c..0x1e].copy_from_slice(&f1c.to_le_bytes());
+                e[0x1e..0x20].copy_from_slice(&f1e.to_le_bytes());
+            }
+            let mut buf_ref = buf_got.clone();
+
+            // Exact O(N^2) reference matching +0x50a1190
+            unsafe {
+                if n >= 2 {
+                    let arr = buf_ref.as_mut_ptr();
+                    for i in 0..(n - 1) {
+                        let di = arr.add(i * 32);
+                        let p = *(di.add(0x08) as *const u64);
+                        if p == 0 || *((p as *const u8).add(0x14) as *const i16) >= 0 {
+                            continue;
+                        }
+                        for j in (i + 1)..n {
+                            let dj = arr.add(j * 32);
+                            if *(dj.add(0x08) as *const u64) == p {
+                                *(di.add(0x12) as *mut u16) |= *(dj.add(0x12) as *const u16);
+                                *(di.add(0x14) as *mut u32) |= *(dj.add(0x14) as *const u32);
+                                *(di.add(0x1c) as *mut u16) |= *(dj.add(0x1c) as *const u16);
+                                *(di.add(0x1e) as *mut u16) |= *(dj.add(0x1e) as *const u16) & 0x1f;
+                                *(dj.add(0x08) as *mut u64) = 0;
+                            }
+                        }
+                    }
+                }
+
+                let mut list = [0u8; 0x30];
+                *(list.as_mut_ptr().add(0x24) as *mut u32) = n as u32;
+                *(list.as_mut_ptr().add(0x28) as *mut *mut u8) = buf_got.as_mut_ptr();
+                task_deduplicate_merge_flags32_inner(list.as_mut_ptr());
+            }
+
+            assert_eq!(buf_got, buf_ref, "dedup mismatch for n={n}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn light_build_desc_from_pool_covers_point_spot_capsule_area_and_zero_exit() {
+        #[repr(align(16))]
+        struct A16([u8; 0x100]);
+
+        let mut g = A16([0u8; 0x100]);
+        let mut extra = A16([0u8; 0x100]);
+        let mut pool = A16([0u8; 0x100]);
+        let mut out = A16([0u8; 0x100]);
+
+        let pos = [10.0f32, -20.0, 30.0, 1.0, 2.0, 3.0];
+        let dir = [0.0f32, 3.0, 4.0, 1.0, 0.0, 0.0];
+        let colors = [0xff80_4020u32, 0x00ff_8000u32];
+        let intens = [4.0f32, 0.0f32];
+        let radii = [5.0f32, 8.0f32];
+        let flags = [3u32 << 22, 0u32];
+        let types = [2u8, 0x20u8];
+        let inner = [40u8, 100u8];
+        let outer = [80u8, 200u8];
+        // Packed FP16 (0.5, 0.5) = 0x3800_3800 -> octahedral (0, 0, 1)
+        let tangs = [0x3800_3800u32, 0x3800_3800u32];
+
+        static SPOT_CALLED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        extern "win64" fn fake_spot(dst: *mut u8, inner_v: f32, outer_v: f32, _one: f32) {
+            SPOT_CALLED.fetch_add(1, Relaxed);
+            unsafe {
+                *(dst.add(0x58) as *mut f32) = inner_v;
+                *(dst.add(0x5c) as *mut f32) = outer_v;
+            }
+        }
+
+        unsafe {
+            let gp = g.0.as_mut_ptr();
+            // color_scale_0 = [2, 2, 2, 2], inten_mult_0 = 1.5
+            *(gp as *mut [f32; 4]) = [2.0, 2.0, 2.0, 1.5];
+            // color_scale_1 = [1, 1, 1, 1], inten_mult_1 = 2.0
+            *(gp.add(0x10) as *mut [f32; 4]) = [1.0, 1.0, 1.0, 2.0];
+            *(gp.add(0x20) as *mut [f32; 4]) = [0.1, 0.2, 0.3, 0.4];
+            *(gp.add(0x30) as *mut [f32; 4]) = [0.0, 0.0, 0.0, 0.0];
+            *(gp.add(0x40) as *mut f32) = 2.0; // rad_mult
+            *(gp.add(0x44) as *mut f32) = 0.5; // rad_flag_scale
+            *(gp.add(0x48) as *mut f32) = 0.0; // force_emit = 0
+            *(gp.add(0x54 + 3 * 4) as *mut f32) = 3.0; // alt_rad_table[3]
+
+            *(pool.0.as_mut_ptr() as *mut *const f32) = pos.as_ptr();
+            *(pool.0.as_mut_ptr().add(0x10) as *mut *const u32) = colors.as_ptr();
+            *(pool.0.as_mut_ptr().add(0x20) as *mut *const f32) = intens.as_ptr();
+            *(pool.0.as_mut_ptr().add(0x40) as *mut *const u32) = flags.as_ptr();
+            *(pool.0.as_mut_ptr().add(0x90) as *mut *const u8) = types.as_ptr();
+
+            *(extra.0.as_mut_ptr() as *mut *const f32) = dir.as_ptr();
+            *(extra.0.as_mut_ptr().add(0x10) as *mut *const f32) = radii.as_ptr();
+            *(extra.0.as_mut_ptr().add(0x40) as *mut *const u8) = inner.as_ptr();
+            *(extra.0.as_mut_ptr().add(0x50) as *mut *const u8) = outer.as_ptr();
+            *(extra.0.as_mut_ptr().add(0x60) as *mut *const u32) = tangs.as_ptr();
+            *(extra.0.as_mut_ptr().add(0x68) as *mut u16) = 2;
+
+            SPOT_CALLED.store(0, Relaxed);
+            let ret = light_build_desc_from_pool_avx(
+                extra.0.as_ptr(),
+                pool.0.as_ptr(),
+                0,
+                1, // use_alt -> inten_mult_1=2.0, alt_rad_table[3]=3.0
+                out.0.as_mut_ptr(),
+                0.5, // intensity_scale -> 2.0 * 0.5 * 4.0 = 4.0
+                1,   // flag_rad -> rad_flag_scale = 0.5 -> radius = (2.0*3.0*0.5)*5.0 = 15.0
+                g.0.as_ptr(),
+                fake_spot,
+            );
+            assert!((ret - 4.0).abs() < 1e-6);
+            assert_eq!(SPOT_CALLED.load(Relaxed), 1);
+            let op = out.0.as_ptr();
+            assert_eq!(*(op as *const [f32; 4]), [10.0, -20.0, 30.0, 10.0]);
+            let d = *(op.add(0x20) as *const [f32; 3]);
+            assert!((d[0] - 0.0).abs() < 1e-5 && (d[1] - 0.6).abs() < 1e-5 && (d[2] - 0.8).abs() < 1e-5);
+            let t = *(op.add(0x30) as *const [f32; 3]);
+            assert!(t[0].abs() < 1e-5 && t[1].abs() < 1e-5 && (t[2] - 1.0).abs() < 1e-5);
+            assert!((*(op.add(0x40) as *const f32) - 15.0).abs() < 1e-5);
+            assert_eq!(*(op.add(0x7c) as *const u32), 0x2000);
+            assert_eq!(*(op.add(0x84) as *const u32), 2);
+
+            // Zero intensity + force_emit==0 -> early exit returning 0.0 without touching radius/flags
+            out.0.fill(0);
+            let ret0 = light_build_desc_from_pool_avx(
+                extra.0.as_ptr(),
+                pool.0.as_ptr(),
+                1,
+                0,
+                out.0.as_mut_ptr(),
+                1.0,
+                0,
+                g.0.as_ptr(),
+                fake_spot,
+            );
+            assert_eq!(ret0, 0.0);
+            assert_eq!(*(op.add(0x7c) as *const u32), 0);
+
+            // Force emit on idx=1 (type 0x20 area light)
+            *(gp.add(0x48) as *mut f32) = 1.0;
+            let _ = light_build_desc_from_pool_avx(
+                extra.0.as_ptr(),
+                pool.0.as_ptr(),
+                1,
+                0,
+                out.0.as_mut_ptr(),
+                1.0,
+                0,
+                g.0.as_ptr(),
+                fake_spot,
+            );
+            let k_area = f32::from_bits(0x3e00_8081);
+            assert!((*(op.add(0x6c) as *const f32) - 100.0 * k_area).abs() < 1e-5);
+            assert!((*(op.add(0x70) as *const f32) - 200.0 * k_area).abs() < 1e-5);
+            assert_eq!(*(op.add(0x7c) as *const u32), 0x2000);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn occl_project_box_silhouette_projects_unclipped_and_rejects_correctly() {
+        if !std::is_x86_feature_detected!("avx2") || !std::is_x86_feature_detected!("fma") {
+            return;
+        }
+        unsafe extern "win64" fn panic_clip3(
+            _: *mut *mut AlignedVec4,
+            _: *mut *mut AlignedVec4,
+            _: *mut i32,
+        ) {
+            panic!("unexpected clip3");
+        }
+        unsafe extern "win64" fn panic_clip4(
+            _: *mut *mut AlignedVec4,
+            _: *mut *mut AlignedVec4,
+            _: *mut i32,
+            _: *const AlignedVec4,
+        ) {
+            panic!("unexpected clip4");
+        }
+
+        // Identity-like projection matrix placing a box well inside 64x36 with w=2.0.
+        let mat = [
+            AlignedVec4([2.0, 0.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 2.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 0.0, 1.0, 0.0]),
+            AlignedVec4([20.0, 16.0, 10.0, 2.0]),
+        ];
+        let box_verts = [
+            AlignedVec4([0.0, 0.0, 0.0, 1.0]),
+            AlignedVec4([4.0, 0.0, 0.0, 1.0]),
+            AlignedVec4([4.0, 3.0, 0.0, 1.0]),
+            AlignedVec4([0.0, 3.0, 0.0, 1.0]),
+            AlignedVec4([0.0, 0.0, 5.0, 1.0]),
+            AlignedVec4([4.0, 0.0, 5.0, 1.0]),
+            AlignedVec4([4.0, 3.0, 5.0, 1.0]),
+            AlignedVec4([0.0, 3.0, 5.0, 1.0]),
+        ];
+        // Silhouette row 0: 1 front face (n_front_faces=1), center vertex = 0, silhouette = [0, 1, 2, 3]
+        let mut sil_table = [0u8; 34];
+        sil_table[1] = 0;
+        sil_table[2] = 1;
+        sil_table[3] = 2;
+        sil_table[4] = 3;
+        sil_table[7] = 1;
+        sil_table[11] = 0;
+        let face_verts = [0u8; 16];
+        let depth_scale = AlignedVec4([1.0, 1.0, 0.5, 1.0]);
+        let mut out_min = AlignedVec4([0.0; 4]);
+        let mut out_max = AlignedVec4([0.0; 4]);
+        let mut out_min_z = AlignedVec4([0.0; 4]);
+        let mut out_verts = [AlignedVec4([0.0; 4]); 12];
+        let mut out_count = -1i32;
+
+        let ret = unsafe {
+            occl_project_box_silhouette_avx2(
+                mat[0].0.as_ptr().cast(),
+                box_verts[0].0.as_ptr().cast(),
+                (4u16 << 8) | 0u16,
+                depth_scale.0.as_ptr().cast(),
+                1.0,
+                out_min.0.as_mut_ptr().cast(),
+                out_max.0.as_mut_ptr().cast(),
+                out_min_z.0.as_mut_ptr().cast(),
+                out_verts[0].0.as_mut_ptr().cast(),
+                &mut out_count,
+                sil_table.as_ptr(),
+                face_verts.as_ptr(),
+                panic_clip3,
+                panic_clip4,
+                panic_clip3,
+                panic_clip4,
+                panic_clip4,
+            )
+        };
+        assert_eq!(ret, 1);
+        assert_eq!(out_count, 4);
+        // x in [20/2, 28/2] = [10, 14], y in [16/2, 22/2] = [8, 11], z*0.5 = 5.0
+        assert!((out_min.0[0] - 10.0).abs() < 1e-5);
+        assert!((out_min.0[1] - 8.0).abs() < 1e-5);
+        assert!((out_max.0[0] - 14.0).abs() < 1e-5);
+        assert!((out_max.0[1] - 11.0).abs() < 1e-5);
+        assert!((out_min_z.0[0] - 5.0).abs() < 1e-5);
+
+        // Trivial reject behind near plane only (near_z = 20.0 > z=10.0) -> count=0, ret=1
+        let ret_near = unsafe {
+            occl_project_box_silhouette_avx2(
+                mat[0].0.as_ptr().cast(),
+                box_verts[0].0.as_ptr().cast(),
+                (4u16 << 8) | 0u16,
+                depth_scale.0.as_ptr().cast(),
+                20.0,
+                out_min.0.as_mut_ptr().cast(),
+                out_max.0.as_mut_ptr().cast(),
+                out_min_z.0.as_mut_ptr().cast(),
+                out_verts[0].0.as_mut_ptr().cast(),
+                &mut out_count,
+                sil_table.as_ptr(),
+                face_verts.as_ptr(),
+                panic_clip3,
+                panic_clip4,
+                panic_clip3,
+                panic_clip4,
+                panic_clip4,
+            )
+        };
+        assert_eq!(ret_near, 1);
+        assert_eq!(out_count, 0);
+        assert_eq!(out_min_z.0, [0.0; 4]);
+
+        // Trivial reject off-screen left (x < 0) -> count=0, ret=0
+        let mat_left = [
+            AlignedVec4([2.0, 0.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 2.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 0.0, 1.0, 0.0]),
+            AlignedVec4([-50.0, 16.0, 10.0, 2.0]),
+        ];
+        let ret_left = unsafe {
+            occl_project_box_silhouette_avx2(
+                mat_left[0].0.as_ptr().cast(),
+                box_verts[0].0.as_ptr().cast(),
+                (4u16 << 8) | 0u16,
+                depth_scale.0.as_ptr().cast(),
+                1.0,
+                out_min.0.as_mut_ptr().cast(),
+                out_max.0.as_mut_ptr().cast(),
+                out_min_z.0.as_mut_ptr().cast(),
+                out_verts[0].0.as_mut_ptr().cast(),
+                &mut out_count,
+                sil_table.as_ptr(),
+                face_verts.as_ptr(),
+                panic_clip3,
+                panic_clip4,
+                panic_clip3,
+                panic_clip4,
+                panic_clip4,
+            )
+        };
+        assert_eq!(ret_left, 0);
+        assert_eq!(out_count, 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn phys_compute_bound_composite_aabb_handles_sector_offset_and_children() {
+        if !std::is_x86_feature_detected!("avx2") || !std::is_x86_feature_detected!("fma") {
+            return;
+        }
+        unsafe extern "win64" fn panic_fallback(
+            _: *const u8,
+            _: *const [AlignedVec4; 4],
+            _: *mut [f32; 4],
+            _: *mut [f32; 4],
+            _: u8,
+        ) {
+            panic!("unexpected fallback");
+        }
+
+        #[repr(C, align(16))]
+        struct AlignedBuf([u8; 0x100]);
+
+        let mut child0 = AlignedBuf([0; 0x100]);
+        let mut child1 = AlignedBuf([0; 0x100]);
+        let mut bound = AlignedBuf([0; 0x100]);
+        let mut arch = AlignedBuf([0; 0x100]);
+        let mut inst = AlignedBuf([0; 0x100]);
+
+        // child0: local AABB [-1, -2, -3] .. [1, 2, 3]
+        // child1: local AABB [0, 0, 0] .. [2, 4, 6]
+        let c_mats = [
+            // child0 at (+5, 0, 0)
+            AlignedVec4([1.0, 0.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 1.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 0.0, 1.0, 0.0]),
+            AlignedVec4([5.0, 0.0, 0.0, 1.0]),
+            // child1 at (0, +10, 0), rotated 90 deg around Z: (x, y) -> (-y, x)
+            AlignedVec4([0.0, 1.0, 0.0, 0.0]),
+            AlignedVec4([-1.0, 0.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 0.0, 1.0, 0.0]),
+            AlignedVec4([0.0, 10.0, 0.0, 1.0]),
+            // child2 null slot
+            AlignedVec4([1.0, 0.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 1.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 0.0, 1.0, 0.0]),
+            AlignedVec4([0.0, 0.0, 0.0, 1.0]),
+        ];
+        let c_ptrs: [*const u8; 3] = [child0.0.as_ptr(), child1.0.as_ptr(), std::ptr::null()];
+
+        unsafe {
+            (child0.0.as_mut_ptr().add(0x20) as *mut [f32; 4]).write([1.0, 2.0, 3.0, 0.0]);
+            (child0.0.as_mut_ptr().add(0x30) as *mut [f32; 4]).write([-1.0, -2.0, -3.0, 0.0]);
+            (child1.0.as_mut_ptr().add(0x20) as *mut [f32; 4]).write([2.0, 4.0, 6.0, 0.0]);
+            (child1.0.as_mut_ptr().add(0x30) as *mut [f32; 4]).write([0.0, 0.0, 0.0, 0.0]);
+
+            bound.0[0x10] = 6; // phBoundComposite
+            (bound.0.as_mut_ptr().add(0x9a) as *mut u16).write(3);
+            (bound.0.as_mut_ptr().add(0x70) as *mut *const *const u8).write(c_ptrs.as_ptr());
+            (bound.0.as_mut_ptr().add(0x78) as *mut *const [f32; 4]).write(c_mats[0].0.as_ptr().cast());
+
+            (arch.0.as_mut_ptr().add(0x20) as *mut *const u8).write(bound.0.as_ptr());
+            (inst.0.as_mut_ptr().add(0x08) as *mut *const u8).write(arch.0.as_ptr());
+            // Identity rotation, pos=(2, 3, 4) with sector (sx=1, sy=-1) -> world=(34, -29, 4)
+            (inst.0.as_mut_ptr().add(0x50) as *mut [f32; 4]).write([1.0, 0.0, 0.0, 0.0]);
+            (inst.0.as_mut_ptr().add(0x60) as *mut [f32; 4]).write([0.0, 1.0, 0.0, 0.0]);
+            (inst.0.as_mut_ptr().add(0x70) as *mut [f32; 4]).write([0.0, 0.0, 1.0, 0.0]);
+            (inst.0.as_mut_ptr().add(0x80) as *mut [f32; 4]).write([2.0, 3.0, 4.0, 0.0]);
+            (inst.0.as_mut_ptr().add(0x8c) as *mut i16).write(1);
+            (inst.0.as_mut_ptr().add(0x8e) as *mut i16).write(-1);
+        }
+
+        // Parent frame at (30, -30, 0) -> local_pos = (4, 1, 4)
+        let parent_mat = [
+            AlignedVec4([1.0, 0.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 1.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 0.0, 1.0, 0.0]),
+            AlignedVec4([30.0, -30.0, 0.0, 1.0]),
+        ];
+        let mut out_min = AlignedVec4([0.0; 4]);
+        let mut out_max = AlignedVec4([0.0; 4]);
+
+        unsafe {
+            phys_compute_bound_composite_aabb_avx2(
+                inst.0.as_ptr(),
+                parent_mat[0].0.as_ptr().cast(),
+                out_min.0.as_mut_ptr().cast(),
+                out_max.0.as_mut_ptr().cast(),
+                0,
+                panic_fallback,
+            );
+        }
+        // child0 world in parent: ctr=(9,1,4), ext=(1,2,3) -> [8,-1,1]..[10,3,7]
+        // child1 world in parent: m0=(0,1,0), m1=(-1,0,0), ctr_l=(1,2,3), pos=(4,11,4)
+        //   world_ctr = (4-2, 11+1, 4+3) = (2, 12, 7), world_ext = (2, 1, 3) -> [0,11,4]..[4,13,10]
+        // Combined: [0, -1, 1] .. [10, 13, 10]
+        assert!((out_min.0[0] - 0.0).abs() < 1e-5);
+        assert!((out_min.0[1] - (-1.0)).abs() < 1e-5);
+        assert!((out_min.0[2] - 1.0).abs() < 1e-5);
+        assert!((out_max.0[0] - 10.0).abs() < 1e-5);
+        assert!((out_max.0[1] - 13.0).abs() < 1e-5);
+        assert!((out_max.0[2] - 10.0).abs() < 1e-5);
     }
 }

@@ -40,6 +40,17 @@ pub const ANIM_CHECK_CLIP_ACTIVE_DISPATCH_RVA: usize = 0x4f9_7ea0;
 pub const ANIM_CHECK_CLIP_ACTIVE_BASE_RVA: usize = 0x4f9_7ff0;
 pub const UNLINK_POOL_LIST_NODE_RVA: usize = 0x50c_b0e0;
 pub const ADD_WEAK_REF_NODE_TO_OBJECT_RVA: usize = 0x50c_af90;
+pub const POOL_GET_HANDLE_SLOT_PTR_RVA: usize = 0x4da_2450;
+pub const FW_EXTENSION_LIST_GET_RVA: usize = 0x4e8_f440;
+pub const STREAM_FLUSH_DEFERRED_LIST_RVA: usize = 0x520_5220;
+
+const STREAM_FLUSH_CS_RVA: usize = 0x91f_9470;
+const STREAM_FLUSH_ITER_CNT_RVA: usize = 0x924_7e38;
+const STREAM_FLUSH_FREE_CNT_RVA: usize = 0x924_7e3c;
+const STREAM_FLUSH_MASK_RVA: usize = 0x924_7e40;
+const STREAM_FLUSH_ITEM_PREP_RVA: usize = 0x4f5_4cd0;
+const STREAM_FLUSH_ITEM_ENQUEUE_RVA: usize = 0x520_5340;
+const STREAM_FLUSH_ITEM_FREE_RVA: usize = 0x034_c5a0;
 
 const TLS_BITSET_CTX_OFFSET: usize = 0x128;
 const PLANE_GUARD_MASKS_RVA: usize = 0x764_a8c0;
@@ -113,6 +124,21 @@ pub(crate) const UNLINK_POOL_LIST_NODE_PROLOGUE: &[u8] = &[
 pub(crate) const ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8d,
     0x0d, 0xaf, 0x43, 0xaf,
+];
+
+pub(crate) const POOL_GET_HANDLE_SLOT_PTR_PROLOGUE: &[u8] = &[
+    0x48, 0x83, 0xec, 0x28, 0xe8, 0x47, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x00,
+    0x48, 0x83, 0xc4, 0x28, 0xc3,
+];
+
+pub(crate) const FW_EXTENSION_LIST_GET_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x89, 0xd6, 0x48, 0x89, 0xcf,
+    0xe8, 0x3f, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x1f, 0x48, 0x85, 0xdb, 0x0f,
+];
+
+pub(crate) const STREAM_FLUSH_DEFERRED_LIST_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xec, 0x28, 0x8a, 0x82, 0xdc, 0xa6, 0x1d, 0x00, 0x48, 0x89,
 ];
 
 // ---------------------------------------------------------------------------
@@ -659,6 +685,151 @@ pub extern "win64" fn recomp_add_weak_ref_node_to_object(obj: *mut u8, target: u
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7. High-frequency pool handle lookup, extension list lookup, and deferred
+//    list flush (`+0x4da2450`, `+0x4e8f440`, `+0x5205220`).
+
+/// Replacement for `POOL_GetHandleSlotPtr` (`+0x4da2450`, 17 B):
+/// inlines the callee `+0x4da24a0` directly to eliminate the stack frame,
+/// extra call/ret, and redundant bit-shift instructions.
+pub extern "win64" fn recomp_pool_get_handle_slot_ptr(pool: *const u8, handle: u32) -> usize {
+    // SAFETY: verified instruction-by-instruction against `+0x4da2450` and `+0x4da24a0`.
+    unsafe {
+        let masked = handle & 0x003f_ffff;
+        let idx = if masked == 0x003f_ffff { u32::MAX } else { masked };
+        let bitmap = (pool.add(0x60) as *const *const u8).read();
+        let byte = bitmap.add((idx >> 3) as usize).read();
+        if (byte & (1u8 << (idx & 7))) == 0 {
+            return 0;
+        }
+        let stride = (pool.add(0x40) as *const u32).read();
+        let base_ptr = (pool.add(0x38) as *const usize).read();
+        let slot = base_ptr.wrapping_add(idx.wrapping_mul(stride) as usize);
+        (slot as *const usize).read()
+    }
+}
+
+/// Replacement for `FW_ExtensionListGet` (`+0x4e8f440`, 80 B):
+/// inlines the 62-bit bitset filter `+0x4e8f490` directly (fast leaf return on
+/// miss without spilling callee-saved registers) and prefetches `node->next`
+/// while dispatching each virtual `GetExtensionId()` call.
+pub extern "win64" fn recomp_fw_extension_list_get(list: *const u8, ext_id: u32) -> *mut u8 {
+    if ext_id > 0x3d {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: verified instruction-by-instruction against `+0x4e8f440` and `+0x4e8f490`.
+    unsafe {
+        let bitset = (list.add(0x8) as *const u64).read();
+        if ((bitset >> ext_id) & 1) == 0 {
+            return std::ptr::null_mut();
+        }
+        let mut node = (list as *const *const usize).read();
+        while !node.is_null() {
+            let ext = node.read() as *mut u8;
+            let next = node.add(1).read() as *const usize;
+            #[cfg(target_arch = "x86_64")]
+            if !next.is_null() {
+                core::arch::x86_64::_mm_prefetch(next as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            }
+            let vtbl = (ext as *const *const usize).read();
+            let get_id: unsafe extern "win64" fn(*mut u8) -> u32 =
+                std::mem::transmute(vtbl.add(1).read());
+            if get_id(ext) == ext_id {
+                return ext;
+            }
+            node = next;
+        }
+        std::ptr::null_mut()
+    }
+}
+
+type StreamFlushPrepFn = unsafe extern "win64" fn(*mut u8, u32) -> *mut u8;
+type StreamFlushEnqueueFn = unsafe extern "win64" fn(*mut u8, *mut u8);
+type StreamFlushFreeFn = unsafe extern "win64" fn(*mut u8, *mut u8);
+
+/// Replacement for `STREAM_FlushDeferredSceneList` (`+0x5205220`, 287 B):
+/// fast early-out on idle mask before spilling 8 registers, direct Rust CS
+/// lock/unlock, and dual cache-line prefetch (`+0x528` next link and `+0x690`
+/// state line) on the next node to hide the LLC pointer-chase stalls.
+pub extern "win64" fn recomp_stream_flush_deferred_list(owner: *mut u8, ctx: *const u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `+0x5205220`.
+    unsafe {
+        let shift = ctx.add(0x1da6dc).read();
+        let bit_u32 = 1u32 << (shift & 31);
+        let mask_u8 = bit_u32 as u8;
+        let mask_u32 = u32::from(mask_u8);
+        let global_mask = &*((base + STREAM_FLUSH_MASK_RVA) as *const AtomicU32);
+        if (global_mask.load(Relaxed) & mask_u32) == 0 {
+            return;
+        }
+
+        let cs = (base + STREAM_FLUSH_CS_RVA) as *mut u8;
+        super::sync::recomp_critical_section_lock(cs);
+
+        let head_slot = owner.add(0x18) as *mut *mut u8;
+        let pool_arg = owner.add(0x20);
+        let iter_cnt = (base + STREAM_FLUSH_ITER_CNT_RVA) as *mut u32;
+        let free_cnt = (base + STREAM_FLUSH_FREE_CNT_RVA) as *mut u32;
+
+        let mut cur = head_slot.read();
+        let mut prev: *mut u8 = std::ptr::null_mut();
+        while !cur.is_null() {
+            let next_hint = (cur.add(0x528) as *const *mut u8).read();
+            #[cfg(target_arch = "x86_64")]
+            if !next_hint.is_null() {
+                core::arch::x86_64::_mm_prefetch(
+                    next_hint.add(0x528) as *const i8,
+                    core::arch::x86_64::_MM_HINT_T0,
+                );
+                core::arch::x86_64::_mm_prefetch(
+                    next_hint.add(0x690) as *const i8,
+                    core::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+
+            if cur.add(0x690).read() == 1 {
+                let flags_ptr = cur.add(0x695);
+                if (u32::from(flags_ptr.read()) & bit_u32) == 0 {
+                    let flags_atom = &*(flags_ptr as *const AtomicU8);
+                    flags_atom.fetch_or(mask_u8, AcqRel);
+                    let prep: StreamFlushPrepFn =
+                        std::mem::transmute(base + STREAM_FLUSH_ITEM_PREP_RVA);
+                    let idx_u32 = (ctx.add(0x1da6dc) as *const u32).read();
+                    let prepared = prep(cur, idx_u32);
+                    let enqueue: StreamFlushEnqueueFn =
+                        std::mem::transmute(base + STREAM_FLUSH_ITEM_ENQUEUE_RVA);
+                    let queue_obj = (ctx.add(0x1ca040) as *const *mut u8).read();
+                    enqueue(queue_obj, prepared);
+                }
+                if flags_ptr.read() == 0x0f {
+                    let next = (cur.add(0x528) as *const *mut u8).read();
+                    if prev.is_null() {
+                        head_slot.write(next);
+                    } else {
+                        (prev.add(0x528) as *mut *mut u8).write(next);
+                    }
+                    let free_fn: StreamFlushFreeFn =
+                        std::mem::transmute(base + STREAM_FLUSH_ITEM_FREE_RVA);
+                    free_fn(pool_arg, cur);
+                    free_cnt.write(free_cnt.read().wrapping_add(1));
+                    iter_cnt.write(iter_cnt.read().wrapping_add(1));
+                    cur = next;
+                    continue;
+                }
+            }
+
+            let next = (cur.add(0x528) as *const *mut u8).read();
+            prev = cur;
+            iter_cnt.write(iter_cnt.read().wrapping_add(1));
+            cur = next;
+        }
+
+        global_mask.fetch_and(!mask_u32, AcqRel);
+        super::sync::recomp_critical_section_unlock(cs);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -729,6 +900,24 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: ADD_WEAK_REF_NODE_TO_OBJECT_RVA,
             prologue: ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE,
             replacement: recomp_add_weak_ref_node_to_object as *const () as usize,
+        },
+        FunctionTarget {
+            name: "POOL_GetHandleSlotPtr",
+            offset: POOL_GET_HANDLE_SLOT_PTR_RVA,
+            prologue: POOL_GET_HANDLE_SLOT_PTR_PROLOGUE,
+            replacement: recomp_pool_get_handle_slot_ptr as *const () as usize,
+        },
+        FunctionTarget {
+            name: "FW_ExtensionListGet",
+            offset: FW_EXTENSION_LIST_GET_RVA,
+            prologue: FW_EXTENSION_LIST_GET_PROLOGUE,
+            replacement: recomp_fw_extension_list_get as *const () as usize,
+        },
+        FunctionTarget {
+            name: "STREAM_FlushDeferredSceneList",
+            offset: STREAM_FLUSH_DEFERRED_LIST_RVA,
+            prologue: STREAM_FLUSH_DEFERRED_LIST_PROLOGUE,
+            replacement: recomp_stream_flush_deferred_list as *const () as usize,
         },
     ];
 
@@ -814,6 +1003,52 @@ mod tests {
         assert_eq!(recomp_ai_search_task_tree_dfs(-5, root.as_mut_ptr()), gc0.as_mut_ptr());
         assert_eq!(recomp_ai_search_task_tree_dfs(30, root.as_mut_ptr()), c1.as_mut_ptr());
         assert_eq!(recomp_ai_search_task_tree_dfs(99, root.as_mut_ptr()), std::ptr::null_mut());
+    }
+
+    #[test]
+    fn pool_get_handle_slot_ptr_checks_bitmap_and_reads_slot() {
+        let mut pool = [0u8; 0x70];
+        let mut bitmap = [0u8; 8];
+        let mut storage = [0usize; 16];
+        storage[10] = 0xdead_beef_cafe_1234;
+        bitmap[10 >> 3] |= 1u8 << (10 & 7);
+        unsafe {
+            (pool.as_mut_ptr().add(0x38) as *mut usize).write(storage.as_ptr() as usize);
+            (pool.as_mut_ptr().add(0x40) as *mut u32).write(std::mem::size_of::<usize>() as u32);
+            (pool.as_mut_ptr().add(0x60) as *mut *const u8).write(bitmap.as_ptr());
+        }
+        // High bits above bit 21 are generation/tag bits masked off by `& 0x3fffff`.
+        assert_eq!(
+            recomp_pool_get_handle_slot_ptr(pool.as_ptr(), (0xab << 22) | 10),
+            0xdead_beef_cafe_1234
+        );
+        // Unset bit returns 0.
+        assert_eq!(recomp_pool_get_handle_slot_ptr(pool.as_ptr(), 11), 0);
+    }
+
+    #[test]
+    fn fw_extension_list_get_filters_bitset_and_walks_nodes() {
+        extern "win64" fn get_id_5(_: *mut u8) -> u32 {
+            5
+        }
+        extern "win64" fn get_id_42(_: *mut u8) -> u32 {
+            42
+        }
+        let vt5: [usize; 2] = [0, get_id_5 as *const () as usize];
+        let vt42: [usize; 2] = [0, get_id_42 as *const () as usize];
+        let mut ext5: [usize; 1] = [vt5.as_ptr() as usize];
+        let mut ext42: [usize; 1] = [vt42.as_ptr() as usize];
+        let node2: [usize; 2] = [ext42.as_mut_ptr() as usize, 0];
+        let node1: [usize; 2] = [ext5.as_mut_ptr() as usize, node2.as_ptr() as usize];
+        let mut list = [0u8; 16];
+        unsafe {
+            (list.as_mut_ptr() as *mut usize).write(node1.as_ptr() as usize);
+            (list.as_mut_ptr().add(8) as *mut u64).write((1u64 << 5) | (1u64 << 42));
+        }
+        assert_eq!(recomp_fw_extension_list_get(list.as_ptr(), 5), ext5.as_mut_ptr() as *mut u8);
+        assert_eq!(recomp_fw_extension_list_get(list.as_ptr(), 42), ext42.as_mut_ptr() as *mut u8);
+        assert_eq!(recomp_fw_extension_list_get(list.as_ptr(), 7), std::ptr::null_mut());
+        assert_eq!(recomp_fw_extension_list_get(list.as_ptr(), 0x3e), std::ptr::null_mut());
     }
 
     #[test]
