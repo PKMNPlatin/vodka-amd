@@ -22,6 +22,12 @@
 //! unexported here so `HleResolver` passes them straight to the host DLL.
 //!
 //! Set `LARP_FAST_MEMCPY=0` (or `off`) to fall back to host `VCRUNTIME140.dll`.
+//!
+//! When enabled, we also patch `vodka.exe`'s own PE Import Address Table for
+//! `VCRUNTIME140.dll` (`memcpy`, `memmove`, `memset`) once at startup so
+//! `dstorage`, `larp-list`, `larp-land`, `larp-apu`, and `larp-gpu` also stop
+//! falling through to Microsoft's ERMS `rep movsb`/`rep stosb` and 1.5 MiB NT
+//! paths (~1.4% total CPU in a 5-minute Vice City drive).
 
 use crate::HleModule;
 
@@ -460,11 +466,119 @@ fn enabled() -> bool {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn patch_self_iat(memmove_addr: usize, memset_addr: usize) {
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+
+    static PATCHED: Once = Once::new();
+    PATCHED.call_once(|| unsafe {
+        let base = GetModuleHandleW(std::ptr::null()) as usize;
+        if base == 0 {
+            return;
+        }
+        // Validate MZ / PE64 headers.
+        if (base as *const u16).read_unaligned() != 0x5a4d {
+            return;
+        }
+        let e_lfanew = ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        let nt = base + e_lfanew;
+        if (nt as *const u32).read_unaligned() != 0x0000_4550 {
+            return;
+        }
+        // PE32+ OptionalHeader starts at nt + 0x18; Magic == 0x20b.
+        if ((nt + 0x18) as *const u16).read_unaligned() != 0x020b {
+            return;
+        }
+        // DataDirectory[1] (IMAGE_DIRECTORY_ENTRY_IMPORT) is at nt + 0x18 + 0x70 + 8 = nt + 0x90.
+        let import_rva = ((nt + 0x90) as *const u32).read_unaligned() as usize;
+        let import_size = ((nt + 0x94) as *const u32).read_unaligned() as usize;
+        if import_rva == 0 || import_size < 20 {
+            return;
+        }
+
+        let mut patched = 0usize;
+        let mut desc = base + import_rva;
+        let desc_end = desc + import_size;
+        while desc + 20 <= desc_end {
+            let orig_first_thunk = (desc as *const u32).read_unaligned() as usize;
+            let name_rva = ((desc + 12) as *const u32).read_unaligned() as usize;
+            let first_thunk = ((desc + 16) as *const u32).read_unaligned() as usize;
+            if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+                break;
+            }
+            desc += 20;
+            if name_rva == 0 || first_thunk == 0 {
+                continue;
+            }
+            let dll_cstr = std::ffi::CStr::from_ptr((base + name_rva) as *const std::ffi::c_char);
+            let Ok(dll_name) = dll_cstr.to_str() else {
+                continue;
+            };
+            if !dll_name.eq_ignore_ascii_case("vcruntime140.dll") {
+                continue;
+            }
+            let mut int_ptr = (base + if orig_first_thunk != 0 { orig_first_thunk } else { first_thunk }) as *const u64;
+            let mut iat_ptr = (base + first_thunk) as *mut usize;
+            loop {
+                let thunk = int_ptr.read_unaligned();
+                if thunk == 0 {
+                    break;
+                }
+                // Named import (high bit 63 clear).
+                if (thunk & (1u64 << 63)) == 0 {
+                    let hint_name = (base + (thunk as usize) + 2) as *const std::ffi::c_char;
+                    if let Ok(sym) = std::ffi::CStr::from_ptr(hint_name).to_str() {
+                        let target = match sym {
+                            "memcpy" | "memmove" => Some(memmove_addr),
+                            "memset" => Some(memset_addr),
+                            _ => None,
+                        };
+                        if let Some(replacement) = target {
+                            let mut old = 0u32;
+                            if VirtualProtect(
+                                iat_ptr.cast(),
+                                std::mem::size_of::<usize>(),
+                                PAGE_READWRITE,
+                                &mut old,
+                            ) != 0
+                            {
+                                (*(iat_ptr as *const AtomicUsize))
+                                    .store(replacement, Ordering::Release);
+                                let mut ignored = 0u32;
+                                VirtualProtect(
+                                    iat_ptr.cast(),
+                                    std::mem::size_of::<usize>(),
+                                    old,
+                                    &mut ignored,
+                                );
+                                patched += 1;
+                            }
+                        }
+                    }
+                }
+                int_ptr = int_ptr.add(1);
+                iat_ptr = iat_ptr.add(1);
+            }
+        }
+        if patched > 0 {
+            tracing::info!(
+                patched,
+                "vcruntime: patched host vodka.exe VCRUNTIME140.dll IAT (memcpy/memmove/memset)"
+            );
+        }
+    });
+}
+
 pub fn module() -> HleModule {
     #[cfg(target_arch = "x86_64")]
     let exports = if enabled() {
         let memmove_addr = larp_vcruntime_memmove_avx2 as *const () as usize;
         let memset_addr = larp_vcruntime_memset_avx2 as *const () as usize;
+        #[cfg(windows)]
+        patch_self_iat(memmove_addr, memset_addr);
         vec![
             crate::HleExport { name: "memcpy", address: memmove_addr },
             crate::HleExport { name: "memmove", address: memmove_addr },
