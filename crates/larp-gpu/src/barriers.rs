@@ -1482,6 +1482,10 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    /// After a dispatch of the title's distant-window emissive cull
+    /// ([`WINDOW_CULL`]), before anything later on the queue reads what it
+    /// wrote ([`Wait::after_dispatch`]).
+    WindowCull,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1494,10 +1498,39 @@ pub(crate) enum Wait {
     Dump,
 }
 
+/// `CS_DistanceWindowEmissivesCulling`, by the hash it is known by: the
+/// title's cull of the lit windows of distant buildings, whose output the
+/// draws of the windows (interior-mapped rooms at night) read.
+pub(crate) const WINDOW_CULL: &str = "a1f6cdf8874960a9";
+
+/// Whether the window cull's writes are ordered before later work
+/// (`LARP_EXP_WINDOW_CULL_ORDER`, on unless `0` or `off`).
+pub(crate) fn window_cull_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EXP_WINDOW_CULL_ORDER")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+        tracing::info!(on, "window cull: its writes ordered before later work (LARP_EXP_WINDOW_CULL_ORDER)");
+        on
+    })
+}
+
 impl Wait {
+    /// The wait after a dispatch of the program known by `hash`, if it has
+    /// one: the window cull's ([`WINDOW_CULL`]), with [`window_cull_order`].
+    /// Building windows at night flickered on and off, a whole building at
+    /// once and changing tint with it, at a rate that went with the camera's
+    /// place: what the cull wrote was read before it was all there
+    /// (larpcity/larp#5243 / issue #3622, iceboerg00/larp-amd#1127).
+    pub(crate) fn after_dispatch(hash: &str) -> Option<Self> {
+        (hash == WINDOW_CULL && window_cull_order()).then_some(Wait::WindowCull)
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
+    /// - After the window cull: its compute writes before; any access after
+    ///   (its list and counts are read by shaders and as indirect arguments).
     /// - Before a copy: earlier accesses, including copies and uploads
     ///   recorded outside this helper; the copy after, named by its sync.
     /// - Between the two copies through a list buffer: the first copy's
@@ -1510,6 +1543,10 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
+            Wait::WindowCull => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1521,6 +1558,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::WindowCull => "after the window cull",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1531,6 +1569,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
+            Wait::WindowCull => stats::SITE_WINDOW_CULL,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -2291,7 +2330,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_CULL: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// All entries by their four values, and buffer entries by object.
@@ -2470,7 +2510,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} after the window cull; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2480,6 +2520,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_CULL],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2490,6 +2531,16 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_cull_alone_orders_its_writes_for_everything_after() {
+        let wait = Wait::after_dispatch(WINDOW_CULL).expect("the window cull waits");
+        assert!(wait == Wait::WindowCull);
+        let g = wait.global();
+        assert_eq!(g.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(g.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(Wait::after_dispatch("0000000000000000").is_none());
+    }
 
     #[test]
     fn only_discard_or_undefined_layout_invalidates_twin_contents_at_a_barrier() {
