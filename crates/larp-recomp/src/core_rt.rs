@@ -931,6 +931,24 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             prologue: VIS_DECREMENT_NODE_PENDING_PROLOGUE,
             replacement: recomp_vis_decrement_node_pending as *const () as usize,
         },
+        FunctionTarget {
+            name: "ENTITY_HasActiveChildFlag",
+            offset: ENTITY_HAS_ACTIVE_CHILD_FLAG_RVA,
+            prologue: ENTITY_HAS_ACTIVE_CHILD_FLAG_PROLOGUE,
+            replacement: recomp_entity_has_active_child_flag as *const () as usize,
+        },
+        FunctionTarget {
+            name: "STREAM_IsHandleFlagBitSet",
+            offset: STREAM_IS_HANDLE_FLAG_BIT_SET_RVA,
+            prologue: STREAM_IS_HANDLE_FLAG_BIT_SET_PROLOGUE,
+            replacement: recomp_stream_is_handle_flag_bit_set as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ENTITY_DispatchRangeVfunc4",
+            offset: ENTITY_DISPATCH_RANGE_VFUNC4_RVA,
+            prologue: ENTITY_DISPATCH_RANGE_VFUNC4_PROLOGUE,
+            replacement: recomp_entity_dispatch_range_vfunc4 as *const () as usize,
+        },
     ];
 
     let mut replaced = 0usize;
@@ -1102,6 +1120,122 @@ pub extern "win64" fn recomp_vis_decrement_node_pending(
             return 0;
         }
         vis_decrement_node_zero(mgr, node)
+    }
+}
+
+/// `ENTITY_HasActiveChildFlag` (`+0x00116200`, 86 B, 0.11% of 10m drive).
+pub const ENTITY_HAS_ACTIVE_CHILD_FLAG_RVA: usize = 0x0011_6200;
+pub const ENTITY_HAS_ACTIVE_CHILD_FLAG_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x31, 0xc0, 0x48, 0x83, 0x79, 0x18, 0x00, 0x74, 0x3e,
+];
+
+/// Replacement for `ENTITY_HasActiveChildFlag` (`+0x00116200`, 86 B):
+/// inlines the 18-byte flag predicate `+0x4f48c60` (`(b & 7) == 2`), turning the
+/// entire loop into a zero-push, zero-call leaf with next-element prefetch.
+pub extern "win64" fn recomp_entity_has_active_child_flag(entity: *const u8) -> u8 {
+    // SAFETY: verified instruction-by-instruction against `+0x00116200` and `+0x4f48c60`.
+    unsafe {
+        if (entity.add(0x18) as *const usize).read() == 0 || entity.add(0x3c).read() == 2 {
+            return 0;
+        }
+        let list = (entity.add(0x70) as *const *const u8).read();
+        let count = (list.add(4) as *const u32).read() as usize;
+        if count == 0 {
+            return 0;
+        }
+        let arr = list.add(8) as *const *const u8;
+        for i in 0..count {
+            #[cfg(target_arch = "x86_64")]
+            if i + 1 < count {
+                let next = arr.add(i + 1).read();
+                core::arch::x86_64::_mm_prefetch(
+                    next.add(0x8c) as *const i8,
+                    core::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+            let item = arr.add(i).read();
+            if (item.add(0x8c).read() & 0x7) == 0x2 {
+                return 1;
+            }
+        }
+        0
+    }
+}
+
+/// `STREAM_IsHandleFlagBitSet` (`+0x04e51f40`, 115 B, 0.12% of 10m drive).
+pub const STREAM_IS_HANDLE_FLAG_BIT_SET_RVA: usize = 0x04e5_1f40;
+pub const STREAM_IS_HANDLE_FLAG_BIT_SET_PROLOGUE: &[u8] = &[
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8, 0x54, 0xce, 0xf4, 0xff, 0x81, 0xe6, 0xff, 0xff,
+];
+
+const STREAM_HANDLE_MGR_PTR_RVA: usize = 0x0764_b240;
+
+/// Replacement for `STREAM_IsHandleFlagBitSet` (`+0x04e51f40`, 115 B):
+/// inlines the 1-instruction singleton getter `+0x4d9eda0` (`mov rax, [rip+...]`)
+/// to turn the bitset probe into a zero-push, zero-call leaf function.
+pub extern "win64" fn recomp_stream_is_handle_flag_bit_set(handle: u32) -> u8 {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `+0x04e51f40` and `+0x4d9eda0`.
+    unsafe {
+        let mgr = ((base + STREAM_HANDLE_MGR_PTR_RVA) as *const *const u8).read();
+        let masked = handle & 0x0fff_ffff;
+        if masked == 0x0fff_ffff {
+            let sub = (mgr.add(0x7688) as *const *const u8).read();
+            let v = (sub.add(0x10_4948) as *const u32).read();
+            return u8::from((v & 0x4000) != 0);
+        }
+        let prod = u64::from(masked).wrapping_mul(0x1049_49cd);
+        let word_idx = (prod >> 42) as usize;
+        let q = (prod >> 37) as u32;
+        let bucket = masked.wrapping_sub(q.wrapping_mul(0x1f7)) as usize;
+        let bitset = (mgr.add(bucket * 160 + 0x68) as *const *const u32).read();
+        let word = bitset.add(word_idx).read();
+        u8::from((word & (1u32 << (q & 31))) != 0)
+    }
+}
+
+/// `ENTITY_DispatchRangeVfunc4` (`+0x02678660`, 93 B, 0.10% of 10m drive).
+pub const ENTITY_DISPATCH_RANGE_VFUNC4_RVA: usize = 0x0267_8660;
+pub const ENTITY_DISPATCH_RANGE_VFUNC4_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x39, 0xd1, 0x74, 0x4b, 0x48, 0x89, 0xcf, 0x48, 0x89,
+];
+
+/// Replacement for `ENTITY_DispatchRangeVfunc4` (`+0x02678660`, 93 B):
+/// replaces cache-bypassing `prefetchnta [next_obj + 0x20]` with temporal
+/// `prefetcht0` so dispatched entity headers stay warm in L1/L2/L3.
+pub extern "win64" fn recomp_entity_dispatch_range_vfunc4(
+    mut cur: *const u8,
+    end: *const u8,
+) {
+    if cur == end {
+        return;
+    }
+    // SAFETY: verified instruction-by-instruction against `+0x02678660..+0x026786bc`.
+    unsafe {
+        while cur != end {
+            let next = cur.add(0x20);
+            #[cfg(target_arch = "x86_64")]
+            if next < end && (next.add(0xc).read() & 1) != 0 {
+                let next_obj = (next as *const *const u8).read();
+                if !next_obj.is_null() {
+                    core::arch::x86_64::_mm_prefetch(
+                        next_obj.add(0x20) as *const i8,
+                        core::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+            let obj = if (cur.add(0xc).read() & 1) != 0 {
+                (cur as *const *mut u8).read()
+            } else {
+                std::ptr::null_mut()
+            };
+            let target = (obj.add(0x28) as *const *mut u8).read();
+            let vtbl = (target as *const *const usize).read();
+            let vfunc: unsafe extern "win64" fn(*mut u8, *mut u8) =
+                std::mem::transmute(vtbl.add(4).read());
+            vfunc(target, obj);
+            cur = next;
+        }
     }
 }
 
