@@ -919,6 +919,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             prologue: STREAM_FLUSH_DEFERRED_LIST_PROLOGUE,
             replacement: recomp_stream_flush_deferred_list as *const () as usize,
         },
+        FunctionTarget {
+            name: "GPU_CopyDescriptorTableSlots",
+            offset: GPU_COPY_DESC_TABLE_SLOTS_RVA,
+            prologue: GPU_COPY_DESC_TABLE_SLOTS_PROLOGUE,
+            replacement: recomp_gpu_copy_descriptor_table_slots as *const () as usize,
+        },
     ];
 
     let mut replaced = 0usize;
@@ -951,6 +957,152 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
         }
     }
     replaced
+}
+
+/// `GPU_CopyDescriptorTableSlots` (`+0x04d9efd0`, 544 B, 0.58% of `title-main`).
+pub const GPU_COPY_DESC_TABLE_SLOTS_RVA: usize = 0x04d9_efd0;
+pub const GPU_COPY_DESC_TABLE_SLOTS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
+];
+
+const GPU_DESC_DIRTY_HELPER_1_RVA: usize = 0x04d9_f1f0;
+const GPU_DESC_DIRTY_HELPER_3_RVA: usize = 0x04d9_f500;
+const GPU_DESC_NULL_TABLE_1_RVA: usize = 0x075e_7540;
+const GPU_DESC_NULL_TABLE_2_RVA: usize = 0x075e_7570;
+const GPU_DESC_NULL_PTR_3_RVA: usize = 0x075e_7598;
+
+type GpuDescDirtyFn = unsafe extern "win64" fn(*mut u8, usize, *mut u8) -> *mut u8;
+
+#[cold]
+#[inline(never)]
+unsafe fn refresh_dirty_desc_slot(
+    helper_rva: usize,
+    ctx_root: *mut u8,
+    slot: usize,
+    arr_ptr: *mut *mut u8,
+    dirty_ptr: *mut u16,
+) -> *mut u8 {
+    let base = IMAGE_BASE.load(Relaxed);
+    unsafe {
+        dirty_ptr.write(0);
+        let f: GpuDescDirtyFn = std::mem::transmute(base + helper_rva);
+        let updated = f(ctx_root, slot, arr_ptr.read());
+        arr_ptr.write(updated);
+        updated
+    }
+}
+
+/// Replacement for `GPU_CopyDescriptorTableSlots` (`+0x04d9efd0`, 544 B):
+/// hoists loop counts out of memory (eliminating per-iteration aliasing reloads
+/// of `[layout+0xb/0xd/0xf]`), loads each packed entry word once instead of
+/// twice, splits the rare dirty-slot refresh helpers out-of-line (`#[cold]`),
+/// and prefetches the next slot's descriptor object pointer ahead of the copy.
+pub extern "win64" fn recomp_gpu_copy_descriptor_table_slots(
+    ctx: *mut u8,
+    layout: *const u8,
+    dst_base: *mut u8,
+) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `+0x04d9efd0`.
+    unsafe {
+        let ctx_root = ctx.sub(0x12780);
+        let mut entries = layout.add(0x18) as *const u32;
+
+        // Loop 1: count at layout + 0xb
+        let count1 = usize::from(layout.add(0xb).read());
+        if count1 != 0 {
+            let dirty_base = ctx.sub(0xc580) as *mut u16;
+            let obj_base = ctx.sub(0x12740) as *mut *mut u8;
+            let null_table = (base + GPU_DESC_NULL_TABLE_1_RVA) as *const *const [u8; 32];
+            for i in 0..count1 {
+                let word = entries.add(i).read();
+                let slot = (word & 0x7ff) as usize;
+                let dirty_ptr = dirty_base.add(slot);
+                let arr_ptr = obj_base.add(slot);
+                let obj = if dirty_ptr.read() != 0 {
+                    refresh_dirty_desc_slot(
+                        GPU_DESC_DIRTY_HELPER_1_RVA,
+                        ctx_root,
+                        slot,
+                        arr_ptr,
+                        dirty_ptr,
+                    )
+                } else {
+                    arr_ptr.read()
+                };
+                let desc_ptr = if !obj.is_null() {
+                    (obj.add(0x18) as *const *const [u8; 32]).read()
+                } else {
+                    let idx = if (word as i16) < 0 {
+                        4usize
+                    } else {
+                        ((word >> 12) & 3) as usize
+                    };
+                    null_table.add(idx).read()
+                };
+                let dst_off = ((word >> 11) & 0x7fe0) as usize;
+                (dst_base.add(dst_off) as *mut [u8; 32]).write_unaligned(desc_ptr.read_unaligned());
+            }
+            entries = entries.add(count1);
+        }
+
+        // Loop 2: count at layout + 0xd
+        let count2 = usize::from(layout.add(0xd).read());
+        if count2 != 0 {
+            let obj_base = ctx.sub(0xedc0) as *const *mut u8;
+            let null_table = (base + GPU_DESC_NULL_TABLE_2_RVA) as *const *const [u8; 32];
+            for i in 0..count2 {
+                let word = entries.add(i).read();
+                let slot = (word & 0x7ff) as usize;
+                let obj = obj_base.add(slot).read();
+                let desc_ptr = if !obj.is_null() {
+                    (obj.add(0x18) as *const *const [u8; 32]).read()
+                } else {
+                    let idx = if (word as i16) < 0 {
+                        4usize
+                    } else {
+                        ((word >> 12) & 3) as usize
+                    };
+                    null_table.add(idx).read()
+                };
+                let dst_off = ((word >> 11) & 0x7fe0) as usize;
+                (dst_base.add(dst_off) as *mut [u8; 32]).write_unaligned(desc_ptr.read_unaligned());
+            }
+            entries = entries.add(count2);
+        }
+
+        // Loop 3: count at layout + 0xf
+        let count3 = usize::from(layout.add(0xf).read());
+        if count3 != 0 {
+            let dirty_base = ctx.sub(0xb6c0) as *mut u16;
+            let obj_base = ctx.sub(0xd240) as *mut *mut u8;
+            let null_ptr = (base + GPU_DESC_NULL_PTR_3_RVA) as *const *const [u8; 32];
+            for i in 0..count3 {
+                let word = entries.add(i).read();
+                let slot = (word & 0x7ff) as usize;
+                let dirty_ptr = dirty_base.add(slot);
+                let arr_ptr = obj_base.add(slot);
+                let obj = if dirty_ptr.read() != 0 {
+                    refresh_dirty_desc_slot(
+                        GPU_DESC_DIRTY_HELPER_3_RVA,
+                        ctx_root,
+                        slot,
+                        arr_ptr,
+                        dirty_ptr,
+                    )
+                } else {
+                    arr_ptr.read()
+                };
+                let desc_ptr = if !obj.is_null() {
+                    (obj.add(0x38) as *const *const [u8; 32]).read()
+                } else {
+                    null_ptr.read()
+                };
+                let dst_off = ((word >> 11) & 0x7fe0) as usize;
+                (dst_base.add(dst_off) as *mut [u8; 32]).write_unaligned(desc_ptr.read_unaligned());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

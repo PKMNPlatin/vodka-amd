@@ -1160,6 +1160,7 @@ mod tests {
             ("POOL_GetHandleSlotPtr", core_rt::POOL_GET_HANDLE_SLOT_PTR_RVA, core_rt::POOL_GET_HANDLE_SLOT_PTR_PROLOGUE),
             ("FW_ExtensionListGet", core_rt::FW_EXTENSION_LIST_GET_RVA, core_rt::FW_EXTENSION_LIST_GET_PROLOGUE),
             ("STREAM_FlushDeferredSceneList", core_rt::STREAM_FLUSH_DEFERRED_LIST_RVA, core_rt::STREAM_FLUSH_DEFERRED_LIST_PROLOGUE),
+            ("GPU_CopyDescriptorTableSlots", core_rt::GPU_COPY_DESC_TABLE_SLOTS_RVA, core_rt::GPU_COPY_DESC_TABLE_SLOTS_PROLOGUE),
             ("JOB_AllocDependencySlotRing", jobs::ALLOC_DEPENDENCY_SLOT_RING_RVA, jobs::ALLOC_DEPENDENCY_SLOT_RING_PROLOGUE),
             ("JOB_EnqueueLockFreeNode16", jobs::ENQUEUE_LOCK_FREE_NODE16_RVA, jobs::ENQUEUE_LOCK_FREE_NODE16_PROLOGUE),
             ("STREAM_FindOrCreateResourceSlot", stream_gc::STREAM_FIND_OR_CREATE_SLOT_RVA, stream_gc::STREAM_FIND_OR_CREATE_SLOT_PROLOGUE),
