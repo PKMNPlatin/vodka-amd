@@ -13584,13 +13584,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -13605,7 +13609,15 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && !self.x.native.wave64 {
+                    // Ported from larpcity/larp#2257 (popgirl993) via VGLALALA/vodka-rdna#141:
+                    // the lane's own number in a wave32 program is 0..31, and a 64-lane host wave
+                    // (AMD on Windows, Mesa RADV) holds two console waves. Masking with 31 stops
+                    // the glass shader `b37565055f2f7d3b` from clamping lanes 32..63 to one light-
+                    // grid corner (horizontal 4-of-8-row bands on windows).
+                    lane = m31(self, lane);
+                }
                 let wave64 = self.x.native.wave64;
                 if name == "v_mbcnt_hi_u32_b32" && !wave64 {
                     return Ok(b);
