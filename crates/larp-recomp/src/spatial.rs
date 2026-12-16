@@ -1100,9 +1100,11 @@ pub extern "win64" fn recomp_collect_crowd_vis_buckets(ctx: *mut u8, start: u32,
         let mut ent_arr = *(ctx.add(0x4d0) as *const *const *mut u8);
         #[cfg(target_arch = "x86_64")]
         {
-            // Prime the first 16 entities before the loop so early `continue`
-            // skips (3-5 cycles each) don't outrun L3/DRAM latency.
-            let prime = count.min(16);
+            // Keep outstanding prefetches <= 12 cache lines (6 entities × 2 lines)
+            // so we stay comfortably inside Zen 3's 22-entry L1D fill buffer
+            // instead of overflowing it and dropping prefetches.
+            const PREFETCH_AHEAD: usize = 6;
+            let prime = count.min(PREFETCH_AHEAD);
             for p in 0..prime {
                 let pe = (*ent_arr.add((start as usize) + p)).cast::<i8>();
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(pe);
@@ -1112,13 +1114,12 @@ pub extern "win64" fn recomp_collect_crowd_vis_buckets(ctx: *mut u8, start: u32,
         for step in 0..count {
             let idx = (start as usize) + step;
             #[cfg(target_arch = "x86_64")]
-            if step + 16 < count {
-                // Prefetch all 3 hot entity cache lines (+0x00/+0x31, +0x80/+0xb4, +0xc0/+0xc8)
-                // 16 entities ahead to cover DRAM latency even across fast 3-cycle skips.
-                let next_ent = (*ent_arr.add(idx + 16)).cast::<i8>();
+            if step + 6 < count {
+                // Only prefetch the two filter-critical lines (+0x00/+0x31, +0x80/+0xb4)
+                // 6 entities ahead; +0xc8 is only read for entities passing all filters.
+                let next_ent = (*ent_arr.add(idx + 6)).cast::<i8>();
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent);
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent.add(0x80));
-                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent.add(0xc0));
             }
             let ent = *ent_arr.add(idx);
             if (*ent.add(0x31) as i8) < 0 {
