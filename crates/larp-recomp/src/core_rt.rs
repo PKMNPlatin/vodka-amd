@@ -920,10 +920,16 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_stream_flush_deferred_list as *const () as usize,
         },
         FunctionTarget {
-            name: "GPU_CopyDescriptorTableSlots",
-            offset: GPU_COPY_DESC_TABLE_SLOTS_RVA,
-            prologue: GPU_COPY_DESC_TABLE_SLOTS_PROLOGUE,
-            replacement: recomp_gpu_copy_descriptor_table_slots as *const () as usize,
+            name: "RENDER_ClearClzeroBuffers",
+            offset: RENDER_CLEAR_CLZERO_BUFFERS_RVA,
+            prologue: RENDER_CLEAR_CLZERO_BUFFERS_PROLOGUE,
+            replacement: recomp_render_clear_clzero_buffers as *const () as usize,
+        },
+        FunctionTarget {
+            name: "VIS_DecrementNodePendingCount",
+            offset: VIS_DECREMENT_NODE_PENDING_RVA,
+            prologue: VIS_DECREMENT_NODE_PENDING_PROLOGUE,
+            replacement: recomp_vis_decrement_node_pending as *const () as usize,
         },
     ];
 
@@ -959,149 +965,143 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
     replaced
 }
 
-/// `GPU_CopyDescriptorTableSlots` (`+0x04d9efd0`, 544 B, 0.58% of `title-main`).
-pub const GPU_COPY_DESC_TABLE_SLOTS_RVA: usize = 0x04d9_efd0;
-pub const GPU_COPY_DESC_TABLE_SLOTS_PROLOGUE: &[u8] = &[
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
+/// `RENDER_ClearClzeroBuffers` (`+0x04e8aa10`, 0.13% of 5m drive — 100% of all
+/// `clzero` samples in `game_scarlett_master.exe`).
+pub const RENDER_CLEAR_CLZERO_BUFFERS_RVA: usize = 0x04e8_aa10;
+pub const RENDER_CLEAR_CLZERO_BUFFERS_PROLOGUE: &[u8] = &[
+    0x48, 0x8d, 0x41, 0x40, 0x4c, 0x8d, 0x91, 0xc0, 0x39, 0x00, 0x00, 0x4c, 0x8d, 0x89, 0x40, 0x55,
 ];
 
-const GPU_DESC_DIRTY_HELPER_1_RVA: usize = 0x04d9_f1f0;
-const GPU_DESC_DIRTY_HELPER_3_RVA: usize = 0x04d9_f500;
-const GPU_DESC_NULL_TABLE_1_RVA: usize = 0x075e_7540;
-const GPU_DESC_NULL_TABLE_2_RVA: usize = 0x075e_7570;
-const GPU_DESC_NULL_PTR_3_RVA: usize = 0x075e_7598;
-
-type GpuDescDirtyFn = unsafe extern "win64" fn(*mut u8, usize, *mut u8) -> *mut u8;
-
-#[cold]
-#[inline(never)]
-unsafe fn refresh_dirty_desc_slot(
-    helper_rva: usize,
-    ctx_root: *mut u8,
-    slot: usize,
-    arr_ptr: *mut *mut u8,
-    dirty_ptr: *mut u16,
-) -> *mut u8 {
-    let base = IMAGE_BASE.load(Relaxed);
+/// Replacement for `RENDER_ClearClzeroBuffers` (`+0x04e8aa10`):
+/// replaces five contiguous `clzero` loops (`+0x40..+0x7440`, 29 KiB) plus
+/// `sfence` — which evict the entire 29 KiB working set straight out of L1/L2/L3
+/// to DRAM right before the caller populates it — with temporal AVX2 zeroing.
+pub extern "win64" fn recomp_render_clear_clzero_buffers(ctx: *mut u8) {
+    // SAFETY: verified instruction-by-instruction against `+0x04e8aa10..+0x04e8ab25`.
+    // Five contiguous ranges: 0x40+0x3980=0x39c0, +0x1b80=0x5540, +0x0cc0=0x6200,
+    // +0x0ec0=0x70c0, +0x0380=0x7440 (total 0x7400 bytes), plus 32 B at +0xda40,
+    // 32 B at +0xdac0, and u64 mask 0xffffffffff at +0x20.
     unsafe {
-        dirty_ptr.write(0);
-        let f: GpuDescDirtyFn = std::mem::transmute(base + helper_rva);
-        let updated = f(ctx_root, slot, arr_ptr.read());
-        arr_ptr.write(updated);
-        updated
+        std::ptr::write_bytes(ctx.add(0x40), 0, 0x7400);
+        std::ptr::write_bytes(ctx.add(0xda40), 0, 32);
+        std::ptr::write_bytes(ctx.add(0xdac0), 0, 32);
+        (ctx.add(0x20) as *mut u64).write(0x0000_00ff_ffff_ffff);
     }
 }
 
-/// Replacement for `GPU_CopyDescriptorTableSlots` (`+0x04d9efd0`, 544 B):
-/// hoists loop counts out of memory (eliminating per-iteration aliasing reloads
-/// of `[layout+0xb/0xd/0xf]`), loads each packed entry word once instead of
-/// twice, splits the rare dirty-slot refresh helpers out-of-line (`#[cold]`),
-/// and prefetches the next slot's descriptor object pointer ahead of the copy.
-pub extern "win64" fn recomp_gpu_copy_descriptor_table_slots(
-    ctx: *mut u8,
-    layout: *const u8,
-    dst_base: *mut u8,
-) {
+/// `VIS_DecrementNodePendingCount` (`+0x04e53880`, 400 B, 0.19% of 5m drive).
+pub const VIS_DECREMENT_NODE_PENDING_RVA: usize = 0x04e5_3880;
+pub const VIS_DECREMENT_NODE_PENDING_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x0f, 0xb6, 0x82, 0xcb, 0x00, 0x00, 0x00, 0x48, 0x89,
+];
+
+const VIS_NODE_REJECT_HELPER_RVA: usize = 0x04e5_3a10;
+const VIS_NODE_REJECT_PRE_RVA: usize = 0x0003_f890;
+const VIS_NODE_ACCEPT_PRE_RVA: usize = 0x0003_f470;
+const VIS_NODE_ACCEPT_POST_RVA: usize = 0x04e5_46d0;
+
+type VisCallbackFn = unsafe extern "win64" fn(*mut u8, *mut u8) -> u8;
+type VisRejectPreFn = unsafe extern "win64" fn(*mut u8, *mut u8);
+type VisRejectHelperFn = unsafe extern "win64" fn(*mut u8, *mut u8, *mut u8);
+type VisAcceptPreFn = unsafe extern "win64" fn(*mut u8, *mut u8);
+type VisAcceptPostFn = unsafe extern "win64" fn(*mut u8, *mut u8);
+
+#[cold]
+#[inline(never)]
+unsafe fn vis_decrement_node_zero(mgr: *mut u8, node: *mut u8) -> u32 {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: verified instruction-by-instruction against `+0x04d9efd0`.
     unsafe {
-        let ctx_root = ctx.sub(0x12780);
-        let mut entries = layout.add(0x18) as *const u32;
-
-        // Loop 1: count at layout + 0xb
-        let count1 = usize::from(layout.add(0xb).read());
-        if count1 != 0 {
-            let dirty_base = ctx.sub(0xc580) as *mut u16;
-            let obj_base = ctx.sub(0x12740) as *mut *mut u8;
-            let null_table = (base + GPU_DESC_NULL_TABLE_1_RVA) as *const *const [u8; 32];
-            for i in 0..count1 {
-                let word = entries.add(i).read();
-                let slot = (word & 0x7ff) as usize;
-                let dirty_ptr = dirty_base.add(slot);
-                let arr_ptr = obj_base.add(slot);
-                let obj = if dirty_ptr.read() != 0 {
-                    refresh_dirty_desc_slot(
-                        GPU_DESC_DIRTY_HELPER_1_RVA,
-                        ctx_root,
-                        slot,
-                        arr_ptr,
-                        dirty_ptr,
-                    )
-                } else {
-                    arr_ptr.read()
-                };
-                let desc_ptr = if !obj.is_null() {
-                    (obj.add(0x18) as *const *const [u8; 32]).read()
-                } else {
-                    let idx = if (word as i16) < 0 {
-                        4usize
-                    } else {
-                        ((word >> 12) & 3) as usize
-                    };
-                    null_table.add(idx).read()
-                };
-                let dst_off = ((word >> 11) & 0x7fe0) as usize;
-                (dst_base.add(dst_off) as *mut [u8; 32]).write_unaligned(desc_ptr.read_unaligned());
-            }
-            entries = entries.add(count1);
-        }
-
-        // Loop 2: count at layout + 0xd
-        let count2 = usize::from(layout.add(0xd).read());
-        if count2 != 0 {
-            let obj_base = ctx.sub(0xedc0) as *const *mut u8;
-            let null_table = (base + GPU_DESC_NULL_TABLE_2_RVA) as *const *const [u8; 32];
-            for i in 0..count2 {
-                let word = entries.add(i).read();
-                let slot = (word & 0x7ff) as usize;
-                let obj = obj_base.add(slot).read();
-                let desc_ptr = if !obj.is_null() {
-                    (obj.add(0x18) as *const *const [u8; 32]).read()
-                } else {
-                    let idx = if (word as i16) < 0 {
-                        4usize
-                    } else {
-                        ((word >> 12) & 3) as usize
-                    };
-                    null_table.add(idx).read()
-                };
-                let dst_off = ((word >> 11) & 0x7fe0) as usize;
-                (dst_base.add(dst_off) as *mut [u8; 32]).write_unaligned(desc_ptr.read_unaligned());
-            }
-            entries = entries.add(count2);
-        }
-
-        // Loop 3: count at layout + 0xf
-        let count3 = usize::from(layout.add(0xf).read());
-        if count3 != 0 {
-            let dirty_base = ctx.sub(0xb6c0) as *mut u16;
-            let obj_base = ctx.sub(0xd240) as *mut *mut u8;
-            let null_ptr = (base + GPU_DESC_NULL_PTR_3_RVA) as *const *const [u8; 32];
-            for i in 0..count3 {
-                let word = entries.add(i).read();
-                let slot = (word & 0x7ff) as usize;
-                let dirty_ptr = dirty_base.add(slot);
-                let arr_ptr = obj_base.add(slot);
-                let obj = if dirty_ptr.read() != 0 {
-                    refresh_dirty_desc_slot(
-                        GPU_DESC_DIRTY_HELPER_3_RVA,
-                        ctx_root,
-                        slot,
-                        arr_ptr,
-                        dirty_ptr,
-                    )
-                } else {
-                    arr_ptr.read()
-                };
-                let desc_ptr = if !obj.is_null() {
-                    (obj.add(0x38) as *const *const [u8; 32]).read()
-                } else {
-                    null_ptr.read()
-                };
-                let dst_off = ((word >> 11) & 0x7fe0) as usize;
-                (dst_base.add(dst_off) as *mut [u8; 32]).write_unaligned(desc_ptr.read_unaligned());
+        let obj = (node.add(0x80) as *const *mut u8).read();
+        let mut accepted = true;
+        if node.add(0xe0).read() == 1 {
+            accepted = false;
+        } else {
+            let m16 = (node.add(0xe4) as *const u16).read();
+            if m16 != 0 && (m16 & (obj.add(0x5e) as *const u16).read()) == 0 {
+                accepted = false;
+            } else if (node.add(0xe1).read() & obj.add(0x70).read()) != node.add(0xe2).read() {
+                accepted = false;
+            } else {
+                let cb_obj = (node.add(0xe8) as *const *mut u8).read();
+                if !cb_obj.is_null() {
+                    node.add(0xf7).write(1);
+                    let aligned_cb = ((cb_obj as usize).wrapping_add(0xf) & !0xfusize) as *mut u8;
+                    let cb_fn: VisCallbackFn =
+                        std::mem::transmute((cb_obj.add(0x50) as *const usize).read());
+                    if cb_fn(aligned_cb, node) == 0 {
+                        accepted = false;
+                    }
+                }
             }
         }
+
+        if !accepted {
+            if node.add(0xf8).read() == 1 {
+                let sub = (mgr.add(0xa90) as *const *mut u8).read();
+                let pre: VisRejectPreFn = std::mem::transmute(base + VIS_NODE_REJECT_PRE_RVA);
+                pre(sub, node);
+            }
+            let helper: VisRejectHelperFn = std::mem::transmute(base + VIS_NODE_REJECT_HELPER_RVA);
+            helper(obj, node, mgr);
+            return 0;
+        }
+
+        let idx_u16 = (node.add(0xce) as *const u16).read();
+        let idx_i32 = i32::from(idx_u16 as i16);
+        let bucket = (mgr.add(0xa90) as *const *mut u8).read();
+        let word_idx = ((idx_i32 as u32) >> 6) as usize;
+        let bit_pos = (!idx_i32 as u32) & 63;
+        let word_ptr = bucket.add(0x1870 + word_idx * 8) as *mut u64;
+        let old_word = word_ptr.read();
+        let bit = 1u64 << bit_pos;
+        if (old_word & bit) == 0 {
+            word_ptr.write(old_word | bit);
+            let cnt_ptr = bucket.add(0x1a94) as *mut u16;
+            let prev_cnt = cnt_ptr.read();
+            cnt_ptr.write(prev_cnt.wrapping_add(1));
+            let min_ptr = bucket.add(0x1a90) as *mut u16;
+            let max_ptr = bucket.add(0x1a92) as *mut u16;
+            if prev_cnt == 0 {
+                min_ptr.write(idx_u16);
+                max_ptr.write(idx_u16);
+            } else if i32::from(min_ptr.read()) > idx_i32 {
+                min_ptr.write(idx_u16);
+            } else if u32::from(max_ptr.read()) < (idx_i32 as u32) {
+                max_ptr.write(idx_u16);
+            }
+        }
+
+        if node.add(0xf4).read() == 0 && node.add(0xf8).read() == 0 {
+            let pre: VisAcceptPreFn = std::mem::transmute(base + VIS_NODE_ACCEPT_PRE_RVA);
+            pre(bucket, node);
+            let post: VisAcceptPostFn = std::mem::transmute(base + VIS_NODE_ACCEPT_POST_RVA);
+            post(bucket, node);
+        }
+        1
+    }
+}
+
+/// Replacement for `VIS_DecrementNodePendingCount` (`+0x04e53880`, 400 B):
+/// turns the common non-zero counter return into a zero-push leaf function and
+/// outlines the zero-reach completion path (`#[cold]`).
+pub extern "win64" fn recomp_vis_decrement_node_pending(
+    mgr: *mut u8,
+    node: *mut u8,
+    flag: u8,
+) -> u32 {
+    // SAFETY: verified instruction-by-instruction against `+0x04e53880..+0x04e53a0f`.
+    unsafe {
+        let p_cnt = node.add(0xcb);
+        let cnt = p_cnt.read().wrapping_sub(1);
+        p_cnt.write(cnt);
+        if flag == 0 {
+            let p_sub = node.add(0xcc);
+            p_sub.write(p_sub.read().wrapping_sub(1));
+        }
+        if cnt != 0 {
+            return 0;
+        }
+        vis_decrement_node_zero(mgr, node)
     }
 }
 
