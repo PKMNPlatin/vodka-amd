@@ -12,7 +12,7 @@
 #   --fast            use thin LTO and 16 codegen units for much faster local builds (still builds both zips)
 set -euo pipefail
 
-usage() { sed -n '5,11p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '5,12p' "$0" | sed 's/^# \{0,1\}//'; }
 fail() {
     printf 'error: %s\n' "$*" >&2
     exit 1
@@ -70,8 +70,37 @@ assertBuildId() {
         fail "$name has build ID ${ids:-none (a build made outside this script)}, expected $expected. Refusing to package a stale or foreign build."
 }
 
-executable="$targetDir/$triple/release/vodka.exe"
+if [ "${PGO_GEN:-0}" = "1" ]; then
+    vodkaTargetDir="$targetDir/pgo-gen"
+elif $fast; then
+    vodkaTargetDir="$targetDir/fast"
+else
+    vodkaTargetDir="$targetDir"
+fi
+executable="$vodkaTargetDir/$triple/release/vodka.exe"
 launcherExecutable="$launcherTargetDir/$triple/release/larp-launcher.exe"
+
+launcherLog=""
+launcherPid=""
+stage=""
+backup=""
+release=""
+cleanup() {
+    if [ -n "$launcherPid" ] && kill -0 "$launcherPid" 2>/dev/null; then
+        pkill -P "$launcherPid" 2>/dev/null || true
+        kill "$launcherPid" 2>/dev/null || true
+        wait "$launcherPid" 2>/dev/null || true
+    fi
+    if [ -n "$launcherLog" ] && [ -f "$launcherLog" ]; then
+        rm -f -- "$launcherLog"
+    fi
+    if [ -n "$backup" ] && [ -d "$backup" ] && [ ! -e "$release" ]; then
+        printf 'warning: the previous release folder is still at %s\n' "$backup" >&2
+    elif [ -n "$stage" ] && [ -d "$stage" ]; then
+        rm -rf -- "$stage"
+    fi
+}
+trap cleanup EXIT
 
 if $skipBuild; then
     requiredBins=("$executable")
@@ -103,7 +132,9 @@ else
     # opus includes <Intsafe.h>, the SDK ships intsafe.h, and Linux is case sensitive
     caseShims="$targetDir/xwin-case-shims"
     mkdir -p "$caseShims"
-    printf '#include <intsafe.h>\n' >"$caseShims/Intsafe.h"
+    if [ ! -f "$caseShims/Intsafe.h" ] || [ "$(cat "$caseShims/Intsafe.h")" != '#include <intsafe.h>' ]; then
+        printf '#include <intsafe.h>\n' >"$caseShims/Intsafe.h"
+    fi
     # Target CPU microarchitecture: auto-detect host CPU by default (e.g. znver3),
     # or use portable x86-64-v3 when --portable is passed (or fallback if undetected).
     detectHostCpu() {
@@ -164,6 +195,10 @@ else
         rustFlags="$rustFlags -C profile-generate=$pgoRawWin --cfg vodka_pgo_gen"
         pgoEnv=(VODKA_PGO_RAW_WIN_DIR="$pgoRawWin")
         pgoMode="generate ($pgoRawDir)"
+    elif $fast && [ -z "${PGO_USE:-}" ]; then
+        # --fast uses thin LTO / 16 CGUs whose crate metadata hashes do not match
+        # the default cgu=1 fat-LTO PGO profile; skip auto-use to avoid 30k+ miss warnings.
+        pgoMode="off (skipped for --fast)"
     elif [ "$pgoData" != "0" ] && [ "$pgoData" != "off" ] && [ "$pgoData" != "none" ]; then
         shopt -s nullglob
         rawProfiles=("$pgoRawDir"/*.profraw)
@@ -186,6 +221,11 @@ else
                 mkdir -p "$pgoDir"
                 printf 'Merging %d PGO profile(s) into %s...\n' "${#rawProfiles[@]}" "$pgoData"
                 "$llvmProfdata" merge -o "$pgoData" "${rawProfiles[@]}"
+                # Cargo does not hash `-C profile-use` file contents; clean workspace
+                # crates so they recompile against the newly merged profdata.
+                printf 'Cleaning cached workspace crates so Cargo rebuilds with fresh PGO data...\n'
+                CARGO_TARGET_DIR="$vodkaTargetDir" cargo clean --release --target "$triple" \
+                    -p larp -p larp-gpu -p larp-recomp -p larp-shader 2>/dev/null || true
             fi
         fi
         if [ -f "$pgoData" ]; then
@@ -202,17 +242,46 @@ else
         printf 'NOTE: Instrumented PGO training build. Play in-game (~30-60s), exit cleanly, then re-run %s without PGO_GEN to auto-merge and build the final PGO+Fat-LTO release.\n' "$0"
     fi
 
-    (cd "$repository" && env -u CARGO_ENCODED_RUSTFLAGS "${pgoEnv[@]}" DXC="$dxc" RUSTFLAGS="$rustFlags" \
-        CARGO_TARGET_DIR="$targetDir" CARGO_PROFILE_RELEASE_LTO="$ltoMode" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$codegenUnits" \
-        VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked -p larp --target "$triple")
-
+    # Build vodka-launcher.exe concurrently with vodka.exe so its ~20s pnpm+tauri
+    # work runs on otherwise-idle cores during vodka.exe's fat LTO step.
     if ! $viLauncherOnly; then
-        # vodka-launcher.exe: the web UI, then the Tauri program that embeds it
-        # pnpm 12 stops on esbuild's install script, which vite does not need: left unrun
-        # --ignore-scripts also stops pnpm 12 from adding an allowBuilds placeholder to pnpm-workspace.yaml
-        (cd "$launcherDir" && "${pnpm[@]}" install --frozen-lockfile --config.strict-dep-builds=false --ignore-scripts && "${pnpm[@]}" build)
-        (cd "$launcherDir/src-tauri" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR="$launcherTargetDir" \
-            VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked --target "$triple")
+        launcherLog="$(mktemp)"
+        (
+            set -euo pipefail
+            # pnpm 12 stops on esbuild's install script, which vite does not need: left unrun
+            # --ignore-scripts also stops pnpm 12 from adding an allowBuilds placeholder to pnpm-workspace.yaml
+            lockStamp="$launcherDir/node_modules/.vodka-lock.sha256"
+            lockHash="$(sha256sum "$launcherDir/pnpm-lock.yaml" | awk '{print $1}')"
+            if [ ! -d "$launcherDir/node_modules" ] || [ ! -f "$lockStamp" ] || [ "$(cat "$lockStamp" 2>/dev/null || true)" != "$lockHash" ]; then
+                (cd "$launcherDir" && "${pnpm[@]}" install --frozen-lockfile --config.strict-dep-builds=false --ignore-scripts)
+                printf '%s\n' "$lockHash" >"$lockStamp"
+            fi
+            (cd "$launcherDir" && "${pnpm[@]}" build)
+            (cd "$launcherDir/src-tauri" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR="$launcherTargetDir" \
+                VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked --target "$triple")
+        ) >"$launcherLog" 2>&1 &
+        launcherPid=$!
+    fi
+
+    vodkaStatus=0
+    (cd "$repository" && env -u CARGO_ENCODED_RUSTFLAGS "${pgoEnv[@]}" DXC="$dxc" RUSTFLAGS="$rustFlags" \
+        CARGO_TARGET_DIR="$vodkaTargetDir" CARGO_PROFILE_RELEASE_LTO="$ltoMode" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$codegenUnits" \
+        VODKA_BUILD_ID="$buildId" cargo xwin build --release --locked -p larp --target "$triple") || vodkaStatus=$?
+
+    if [ "$vodkaStatus" -ne 0 ]; then
+        exit "$vodkaStatus"
+    fi
+
+    if [ -n "$launcherPid" ]; then
+        launcherStatus=0
+        wait "$launcherPid" || launcherStatus=$?
+        launcherPid=""
+        if [ "$launcherStatus" -ne 0 ]; then
+            cat "$launcherLog" >&2
+            fail "vodka-launcher.exe build failed (exit $launcherStatus)"
+        fi
+        rm -f -- "$launcherLog"
+        launcherLog=""
     fi
 fi
 
@@ -279,14 +348,7 @@ copyNames=(LICENSE README.md CHANGELOG.md scripts/get-runtimes.ps1 licenses/D3D1
 copySources=(LICENSE README.md CHANGELOG.md scripts/get-runtimes.ps1 crates/larp-gpu/d3d12ma/LICENSE.txt
     crates/larp-gpu/d3d12ma/NOTICES.txt crates/larp-ultrawide/CREDITS.txt)
 
-cleanup() {
-    if [ -d "$backup" ] && [ ! -e "$release" ]; then
-        printf 'warning: the previous release folder is still at %s\n' "$backup" >&2
-    elif [ -d "$stage" ]; then
-        rm -rf -- "$stage"
-    fi
-}
-trap cleanup EXIT
+# cleanup trap registered above also cleans up $stage / warns about $backup
 
 # a release folder where someone installed runtimes or copied personal data is in use
 if [ -e "$release" ] || [ -L "$release" ]; then
@@ -337,17 +399,30 @@ with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compre
 verifyZip() {
     local archive="$1" checkLauncher="$2"
     shift 2
-    local zipped missing=() entryName name
-    zipped="$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$archive")"
-    for entryName in "$@"; do
-        grep -qxF -- "$entryName" <<<"$zipped" || missing+=("$entryName")
-    done
-    [ ${#missing[@]} -eq 0 ] || fail "the zip '${archive##*/}' is missing: ${missing[*]}"
-    local bins=(vodka.exe)
-    $checkLauncher && bins+=(vodka-launcher.exe)
-    for name in "${bins[@]}"; do
-        assertBuildId "zipped $name" "$(python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$archive" "$name" | buildIds)" "$buildId"
-    done
+    python3 - "$archive" "$checkLauncher" "$buildId" "$@" <<'PY'
+import re, sys, zipfile
+
+archive, check_launcher, expected = sys.argv[1], sys.argv[2] == "true", sys.argv[3]
+entries = sys.argv[4:]
+pattern = re.compile(rb"VODKA-BUILD-ID:([0-9a-f]{12}-[0-9]{14});")
+
+with zipfile.ZipFile(archive) as zf:
+    names = set(zf.namelist())
+    missing = [e for e in entries if e not in names]
+    if missing:
+        print(f"error: the zip '{archive.rsplit('/', 1)[-1]}' is missing: {' '.join(missing)}", file=sys.stderr)
+        sys.exit(1)
+    bins = ["vodka.exe"] + (["vodka-launcher.exe"] if check_launcher else [])
+    for b in bins:
+        ids = sorted({m.decode("ascii") for m in pattern.findall(zf.read(b))})
+        got = "\n".join(ids)
+        if got != expected:
+            print(
+                f"error: zipped {b} has build ID {got or 'none (a build made outside this script)'}, expected {expected}. Refusing to package a stale or foreign build.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+PY
 }
 
 shaderEntries=()
@@ -359,15 +434,24 @@ done
 # does not reject it for having multiple possible launch executables
 viEntryNames=(vodka.exe "${copyNames[@]}" "${shaderEntries[@]}")
 viZip="$stage/$viZipName"
-makeZip "$viZip" "${viEntryNames[@]}"
-verifyZip "$viZip" false "${viEntryNames[@]}"
 
-writtenZips=("$viZipName")
-if ! $viLauncherOnly; then
+if $viLauncherOnly; then
+    makeZip "$viZip" "${viEntryNames[@]}"
+    verifyZip "$viZip" false "${viEntryNames[@]}"
+    writtenZips=("$viZipName")
+else
     entryNames=(vodka.exe vodka-launcher.exe "${copyNames[@]}" "${shaderEntries[@]}")
     zip="$stage/$zipName"
-    makeZip "$zip" "${entryNames[@]}"
-    verifyZip "$zip" true "${entryNames[@]}"
+    (makeZip "$viZip" "${viEntryNames[@]}" && verifyZip "$viZip" false "${viEntryNames[@]}") &
+    viZipPid=$!
+    (makeZip "$zip" "${entryNames[@]}" && verifyZip "$zip" true "${entryNames[@]}") &
+    fullZipPid=$!
+    viZipStatus=0
+    fullZipStatus=0
+    wait "$viZipPid" || viZipStatus=$?
+    wait "$fullZipPid" || fullZipStatus=$?
+    [ "$viZipStatus" -eq 0 ] || exit "$viZipStatus"
+    [ "$fullZipStatus" -eq 0 ] || exit "$fullZipStatus"
     writtenZips=("$zipName" "$viZipName")
 fi
 
