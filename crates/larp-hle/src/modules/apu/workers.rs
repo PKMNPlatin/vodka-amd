@@ -131,7 +131,12 @@ where
     F: FnMut(J) + Send + 'static,
 {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    let apu_priority = match std::env::var("LARP_AUDIO_PRIORITY").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "normal" | "NORMAL") => None,
+        Some("below_normal" | "low" | "BELOW_NORMAL" | "LOW") => Some(THREAD_PRIORITY_BELOW_NORMAL),
+        _ => Some(THREAD_PRIORITY_HIGHEST),
     };
     (0..count)
         .map(|i| {
@@ -141,15 +146,16 @@ where
                 .name(format!("larp-{name}-{i}"))
                 .spawn(move || {
                     crate::modules::placement::console_float_mode();
-                    // SAFETY: this thread's own pseudo handle.
-                    let raised =
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-                    if raised == 0 && Config::get().timing {
-                        tracing::warn!(
-                            pool = name,
-                            worker = i,
-                            "audio: could not raise worker priority"
-                        );
+                    if let Some(prio) = apu_priority {
+                        // SAFETY: this thread's own pseudo handle.
+                        let raised = unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+                        if raised == 0 && Config::get().timing {
+                            tracing::warn!(
+                                pool = name,
+                                worker = i,
+                                "audio: could not set worker priority"
+                            );
+                        }
                     }
                     while let Ok(job) = rx.recv() {
                         run(job);

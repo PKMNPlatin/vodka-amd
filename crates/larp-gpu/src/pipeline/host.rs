@@ -568,28 +568,37 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
 
 /// Pre-classified host root SRV binding computed once at pipeline creation so
 /// `State::bind` dispatches directly without checking 6 synthetic slot ranges
-/// or chasing `Plan::direct_by_slot` / `Plan::biased` per draw.
+/// or chasing `Plan::direct_by_slot` / `Plan::biased` per draw. Packed to 12 B
+/// (down from 20 B) by splitting `DirectNull` so ops fit densely in one cache line.
 #[derive(Clone, Copy)]
 pub(crate) enum RootSrv {
     Memory { param: u32 },
     Rtas { param: u32, k: u32 },
     Tables { param: u32 },
-    Direct { param: u32, direct: Option<larp_shader::emit::DirectConstant> },
+    Direct { param: u16, table_param: u8, entry: u32, end: u32 },
+    DirectNull { param: u32 },
     Strides { param: u32 },
     Shifts { param: u32 },
     Title { slot: u8, param: u32, biased: bool },
 }
+
+const _: () = assert!(std::mem::size_of::<RootSrv>() == 12);
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// True when `user_data` has `1..=64` dwords and `t.host.user_data` writes
+    /// every index `0..dwords`, so `State::bind` can skip zero-filling the
+    /// stack buffer before populating it.
+    pub(crate) user_data_dense: bool,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
-    /// Pre-classified root SRV operations mirroring `root_srvs` for `State::bind`.
-    pub(crate) root_srv_ops: Vec<RootSrv>,
+    /// Pre-classified root SRV operations mirroring `root_srvs` for `State::bind`
+    /// (up to 4 ops stored inline in `Stage`, avoiding a heap pointer chase).
+    pub(crate) root_srv_ops: smallvec::SmallVec<[RootSrv; 4]>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
@@ -1053,12 +1062,26 @@ impl HostPipeline {
                 let t = &translated.host;
                 let stage_fallback = fallback && !quad && !lists && shader.translated().is_some_and(|t| t.replaced);
                 let plan = translated.plan();
+                let dwords = t.user_data_dwords();
+                let user_data_dense = if dwords > 0 && dwords <= 64 {
+                    let mut covered = 0u64;
+                    for u in &t.user_data {
+                        if u.index < 64 {
+                            covered |= 1u64 << u.index;
+                        }
+                    }
+                    let want = if dwords == 64 { u64::MAX } else { (1u64 << dwords) - 1 };
+                    covered == want
+                } else {
+                    false
+                };
                 let mut stage = Stage {
                     shader: shader.clone(),
                     user_data: hoisted_user_data[k],
+                    user_data_dense,
                     root_cbvs: Vec::new(),
                     root_srvs: Vec::new(),
-                    root_srv_ops: Vec::new(),
+                    root_srv_ops: smallvec::SmallVec::new(),
                     root_uavs: Vec::new(),
                     walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
@@ -1073,7 +1096,6 @@ impl HostPipeline {
                     translated: std::ptr::from_ref(translated),
                     plan,
                 };
-                let dwords = t.user_data_dwords();
                 if dwords > 0 && stage.user_data.is_none() {
                     stage.user_data = Some((params.len() as u32, dwords));
                     params.push(user_data_param(dwords, visibility));
@@ -1195,8 +1217,15 @@ impl HostPipeline {
                         } else if slot == larp_shader::emit::SLOT_TABLES {
                             RootSrv::Tables { param }
                         } else if larp_shader::emit::is_direct_constant_slot(slot) {
-                            let direct = stage.plan.direct.iter().copied().find(|d| d.root_slot == slot);
-                            RootSrv::Direct { param, direct }
+                            match stage.plan.direct.iter().copied().find(|d| d.root_slot == slot) {
+                                Some(d) => RootSrv::Direct {
+                                    param: u16::try_from(param).expect("root parameter fits u16"),
+                                    table_param: d.table_param,
+                                    entry: d.entry,
+                                    end: d.end,
+                                },
+                                None => RootSrv::DirectNull { param },
+                            }
                         } else if slot == larp_shader::emit::SLOT_STRIDES {
                             RootSrv::Strides { param }
                         } else if slot == larp_shader::emit::SLOT_SHIFTS {

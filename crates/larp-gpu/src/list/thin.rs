@@ -58,9 +58,15 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads (384:
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
-/// Larger chunk threshold when `LARP_COALESCE_THIN_LISTS` is active so small
-/// single-chunk lists stay whole until `close()` for submit-time coalescing.
-const COALESCE_CHUNK: usize = 4096;
+/// First-chunk threshold when `LARP_COALESCE_THIN_LISTS` is active: small
+/// lists (<= 768 words) stay whole until `close()` for submit-time coalescing,
+/// while larger draw lists stream to `larp-list-*` workers immediately during
+/// title recording instead of stalling `ExecuteCommandLists`.
+const COALESCE_CHUNK: usize = 768;
+/// Word budget per coalesced host command list so many tiny lists still merge
+/// onto one RADV command buffer while heavier held-back lists split across
+/// parallel translator threads instead of serializing onto one worker.
+const COALESCE_GROUP_WORDS: usize = 2048;
 
 fn chunk() -> usize {
     if coalesce_group_size() >= 2 { COALESCE_CHUNK } else { CHUNK }
@@ -218,6 +224,9 @@ pub(super) struct Front {
     /// Last object retained for this recording (avoids redundant atomics on
     /// repeated binds of the same PSO/heap).
     last_ref: usize,
+    /// True once at least one chunk of the current recording has been handed off
+    /// so subsequent chunks stream every [`CHUNK`] words.
+    handed_any: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -268,6 +277,7 @@ impl Front {
         }
         self.words.clear();
         self.last_ref = 0;
+        self.handed_any = false;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -280,10 +290,16 @@ impl Front {
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
+        self.handed_any = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    #[inline]
+    fn chunk_limit(&self) -> usize {
+        if self.handed_any { CHUNK } else { chunk() }
     }
 
     #[inline]
@@ -293,7 +309,7 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.chunk_limit() {
             self.hand_over();
         }
     }
@@ -316,7 +332,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.chunk_limit() {
             self.hand_over();
         }
     }
@@ -330,6 +346,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
+        self.handed_any = true;
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         let refs = std::mem::take(&mut self.refs);
@@ -1192,12 +1209,12 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
-    let mut active_group: Option<(Arc<Recording>, Vec<Arc<Recording>>)> = None;
-    let flush_group = |active_group: &mut Option<(Arc<Recording>, Vec<Arc<Recording>>)>,
+    let mut active_group: Option<(Arc<Recording>, Vec<Arc<Recording>>, usize)> = None;
+    let flush_group = |active_group: &mut Option<(Arc<Recording>, Vec<Arc<Recording>>, usize)>,
                        out: &mut Vec<This>,
                        slots: &mut Vec<Option<Arc<Recording>>>,
                        pending: &mut Vec<Arc<Recording>>| {
-        let Some((head, tail)) = active_group.take() else { return };
+        let Some((head, tail, _)) = active_group.take() else { return };
         {
             let mut inner = held(&head.inner);
             inner.coalesced_tail = tail;
@@ -1205,6 +1222,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         head.required.store(true, Release);
         held(&READY).push_back(head.clone());
+        WORK.notify_one();
         pending.push(head.clone());
         out.push(std::ptr::null());
         slots.push(Some(head));
@@ -1226,22 +1244,34 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         front.close();
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
-            let can_coalesce = group_max >= 2
+            let coalesce_words = if group_max >= 2
                 && !was_submitted
                 && !recording.done()
                 && recording.back_ptr.load(Acquire) == 0
-                && !held(&recording.inner).scheduled;
-            if can_coalesce {
-                let fits = active_group
-                    .as_ref()
-                    .is_some_and(|(head, tail)| head.kind == recording.kind && 1 + tail.len() < group_max);
+            {
+                let inner = held(&recording.inner);
+                if !inner.scheduled {
+                    Some(inner.chunks.iter().map(Vec::len).sum::<usize>())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(rec_words) = coalesce_words {
+                let fits = active_group.as_ref().is_some_and(|(head, tail, words)| {
+                    head.kind == recording.kind
+                        && 1 + tail.len() < group_max
+                        && *words + rec_words <= COALESCE_GROUP_WORDS
+                });
                 if fits {
-                    if let Some((_, tail)) = active_group.as_mut() {
+                    if let Some((_, tail, words)) = active_group.as_mut() {
                         tail.push(recording);
+                        *words += rec_words;
                     }
                 } else {
                     flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
-                    active_group = Some((recording, Vec::with_capacity(group_max - 1)));
+                    active_group = Some((recording, Vec::with_capacity(group_max - 1), rec_words));
                 }
             } else {
                 flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
@@ -1253,6 +1283,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                         };
                         if need_sched {
                             held(&READY).push_back(recording.clone());
+                            WORK.notify_one();
                         }
                     }
                     pending.push(recording.clone());
@@ -1263,9 +1294,6 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
-    if group_max >= 2 && !pending.is_empty() {
-        WORK.notify_all();
-    }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
     if !pending.is_empty() {

@@ -139,15 +139,18 @@ std::arch::global_asm!(
     "larp_read_in_place_avx2_at:",
     "cmp r8, 128",
     "jb 3f",
-    // Align `dst` (`rcx`) to 32 bytes so every 32 B store stays within a single
-    // cache line / WC write-combining buffer (overlapping head copy is safe for len >= 128).
-    "test rcx, 31",
+    // Align `dst` (`rcx`) to a 64-byte cache line / WC write-combining buffer
+    // boundary so each 128 B iteration fills two full 64 B lines/WCBs cleanly
+    // without splitting across three (overlapping 64 B head copy is safe for len >= 128).
+    "test rcx, 63",
     "jz 1f",
     "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
     "mov rax, rcx",
-    "and rax, 31",
-    "mov r10, 32",
+    "and rax, 63",
+    "mov r10, 64",
     "sub r10, rax",
     "add rcx, r10",
     "add rdx, r10",
@@ -156,12 +159,17 @@ std::arch::global_asm!(
     "mov r9, r8",
     "shr r9, 7",
     "jz 3f",
-    // For >= 64 KiB transfers (large streaming / upload refreshes), non-temporal
-    // stores avoid Read-For-Ownership DRAM traffic and preserve L3 cache capacity.
-    "cmp r8, 65536",
+    // Keep temporal stores up to 4 MiB: on WB RAM (texevents/pieces/readbacks)
+    // 64 KiB-4 MiB stays in L3 at 2.5-3.0x higher throughput than `vmovntdq`
+    // (especially when read right back), and on PAT=WC ReBAR VRAM `vmovdqa`
+    // already streams through WCBs without a trailing `sfence` stall. Switch
+    // to `vmovntdq` at >= 4 MiB for bulk cold-DRAM transfers.
+    "cmp r8, 4194304",
     "jae 2f",
     ".p2align 4",
     "4:",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
@@ -177,6 +185,8 @@ std::arch::global_asm!(
     "jmp 3f",
     ".p2align 4",
     "2:",
+    "prefetchnta [rdx + 512]",
+    "prefetchnta [rdx + 576]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
@@ -622,21 +632,21 @@ mod tests {
 
     #[test]
     fn copy_known_avx2_matches_across_alignments_and_nt_threshold() {
-        let max_len = 131_079usize;
-        let mut src_buf = vec![0u8; max_len + 64];
+        let max_len = 4_194_439usize;
+        let mut src_buf = vec![0u8; max_len + 128];
         for (i, b) in src_buf.iter_mut().enumerate() {
             *b = ((i.wrapping_mul(31) ^ (i >> 3) ^ 0xa5) & 0xff) as u8;
         }
-        let mut dst_buf = vec![0x5cu8; max_len + 128];
+        let mut dst_buf = vec![0x5cu8; max_len + 256];
 
         let lens = [
-            0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 95, 127, 128, 129, 159, 160, 255, 257, 4097,
-            65_535, 65_536, 65_537, 65_600, 131_079,
+            0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 95, 127, 128, 129, 159, 160, 191, 192, 255, 257, 4097,
+            65_536, 4_194_303, 4_194_304, 4_194_305, 4_194_368, 4_194_439,
         ];
-        for dst_off in [0usize, 1, 3, 15, 16, 31, 32] {
-            for src_off in [0usize, 5, 16, 31] {
+        for dst_off in [0usize, 1, 3, 15, 16, 31, 32, 33, 48, 63] {
+            for src_off in [0usize, 5, 16, 31, 63] {
                 for &len in &lens {
-                    let guard_before = dst_off + 32;
+                    let guard_before = dst_off + 64;
                     dst_buf[guard_before - 1] = 0xee;
                     dst_buf[guard_before + len] = 0xdd;
                     dst_buf[guard_before..guard_before + len].fill(0x5c);

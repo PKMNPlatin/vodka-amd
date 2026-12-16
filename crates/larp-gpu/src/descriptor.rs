@@ -246,6 +246,13 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    let fast = heap.host_fast.0.load(std::sync::atomic::Ordering::Acquire);
+    if !fast.is_null() {
+        // SAFETY: `host_fast` is published with Release after `heap.host` owns
+        // the `Arc<HostHeap>`, which lives for the entire lifetime of `heap`.
+        f(unsafe { &*fast }, index);
+        return;
+    }
     // The host heap is there (it is published once, after the writes that
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
@@ -354,6 +361,15 @@ pub(crate) fn remake(handle: u64, by: host::By) {
 /// [`remake`] when the caller already holds `view` and its record `key`.
 fn remake_known(handle: u64, by: host::By, key: u64, view: &View) {
     with_host_or_pending(handle, |host, index| host.remake_known(index, handle, by, key, view));
+}
+
+/// [`remake_known`] that constructs [`View`] only when `handle` lies in a
+/// materialized shader-visible heap.
+fn remake_known_lazy(handle: u64, by: host::By, key: u64, make_view: impl FnOnce() -> View) {
+    with_host_or_pending(handle, |host, index| {
+        let view = make_view();
+        host.remake_known(index, handle, by, key, &view);
+    });
 }
 
 /// Whether `key` (`generation << 32 | entry_index`) stored in `HostHeap::made`
@@ -2123,21 +2139,27 @@ pub(crate) extern "system" fn create_placed_srv(
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
-        let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
         // Buffer SRVs (`D3D12_RESOURCE_DIMENSION_BUFFER == 1`) are never
         // managed by `texevents` (`takes` and `left` both bail on `r[0] == 1`).
-        if resource[0] != 1 {
-            // A texture of `crate::texevents`: its levels go up now, and the
-            // slot is made after their copy, at the next submission.
-            if crate::texevents::takes(&view) {
-                crate::texevents::placed(&view);
-                if handle != 0 {
-                    event_record(handle, view);
-                }
+        if resource[0] == 1 {
+            if handle == 0 {
                 return;
             }
-            crate::texevents::left(&view);
+            let desc = normalize_placed_desc(false, &desc);
+            placed_buffer_record(handle, false, &resource, &desc);
+            return;
         }
+        let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
+        // A texture of `crate::texevents`: its levels go up now, and the
+        // slot is made after their copy, at the next submission.
+        if crate::texevents::takes(&view) {
+            crate::texevents::placed(&view);
+            if handle != 0 {
+                event_record(handle, view);
+            }
+            return;
+        }
+        crate::texevents::left(&view);
         placed_record(handle, view);
     }
 }
@@ -2213,9 +2235,32 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        placed_record(handle, View::Placed(true, resource, normalize_placed_desc(true, &desc)));
+    if handle == 0 {
+        return;
     }
+    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let desc = normalize_placed_desc(true, &desc);
+        if resource[0] == 1 {
+            placed_buffer_record(handle, true, &resource, &desc);
+            return;
+        }
+        placed_record(handle, View::Placed(true, resource, desc));
+    }
+}
+
+/// Fast path of [`placed_record`] for placed buffers (`resource[0] == 1`):
+/// skips constructing a 128-byte [`View::Placed`] unless the view either falls
+/// back to a non-fed graphics-heap staging slot or lands in a materialized
+/// shader-visible heap slot.
+fn placed_buffer_record(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) {
+    if handle == 0 {
+        return;
+    }
+    let [i, generation] = words_for_placed(unordered, resource, desc, true);
+    let carried = stage::carry_placed_buffer(unordered, resource, desc, i, generation);
+    write_words(handle, i, generation, Some(carried));
+    let key = u64::from(generation) << 32 | u64::from(i);
+    remake_known_lazy(handle, host::By::Write, key, || View::Placed(unordered, *resource, *desc));
 }
 
 /// [`record`] of a view of placed memory: a view of per-frame memory has

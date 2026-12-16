@@ -42,12 +42,26 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-/// Maximum queued calls before the title thread waits for room (counted).
+/// Default maximum queued calls before the title thread waits for room.
+/// Kept tight (4 calls ≈ 2 submissions + signals) so `Host::submit` overlaps
+/// title recording without letting multi-frame backlogs accumulate into huge
+/// present-drain hitches (`LARP_SUBMIT_AHEAD_MAX=1..=64` overrides).
+const DEFAULT_MAX_QUEUED: usize = 4;
 const MOST_QUEUED: usize = 64;
+
+fn max_queued() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_SUBMIT_AHEAD_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(DEFAULT_MAX_QUEUED, |n| n.clamp(1, MOST_QUEUED))
+    })
+}
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
 fn opted_value(v: &str) -> bool {
@@ -67,6 +81,7 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
+            max_queued = max_queued(),
             "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
@@ -87,9 +102,19 @@ struct Line {
     queue: VecDeque<(Work, Instant)>,
     pushed: u64,
     done: u64,
+    /// Number of title threads currently parked on [`RAN`] (drain or full queue).
+    waiters: usize,
+    /// True while the worker is parked on [`GIVEN`].
+    worker_sleeping: bool,
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
+static LINE: Mutex<Line> = Mutex::new(Line {
+    queue: VecDeque::new(),
+    pushed: 0,
+    done: 0,
+    waiters: 0,
+    worker_sleeping: false,
+});
 /// Signalled when work is pushed to [`LINE`].
 static GIVEN: Condvar = Condvar::new();
 /// Signalled when the worker completes work (wakes drains and full-queue waiters).
@@ -109,7 +134,7 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
 
 /// Whether any queued calls have not yet finished running. False when off.
 pub(crate) fn busy() -> bool {
-    on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+    on() && PUSHED.load(Acquire) != DONE.load(Acquire)
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -166,21 +191,27 @@ fn push(work: Work) {
         run(work);
         return;
     }
+    let cap = max_queued();
     let mut line = lock();
-    if line.queue.len() >= MOST_QUEUED {
+    if line.queue.len() >= cap {
         let began = Instant::now();
-        while line.queue.len() >= MOST_QUEUED {
+        line.waiters += 1;
+        while line.queue.len() >= cap {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
+        line.waiters -= 1;
         add(FULL, 1);
         add(FULL_US, began.elapsed().as_micros() as u64);
     }
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
-    PUSHED.store(line.pushed, SeqCst);
+    PUSHED.store(line.pushed, Release);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
+    let wake = line.worker_sleeping;
     drop(line);
-    GIVEN.notify_one();
+    if wake {
+        GIVEN.notify_one();
+    }
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
@@ -213,9 +244,11 @@ fn wait_all(why: Drain) {
     if line.done >= target {
         return;
     }
+    line.waiters += 1;
     while line.done < target {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    line.waiters -= 1;
     drop(line);
     add(DRAINS + 2 * why as usize, 1);
     add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
@@ -232,6 +265,7 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
+    crate::host::disable_thread_power_throttling();
     // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
@@ -242,7 +276,9 @@ fn worker() {
         let (work, at) = {
             let mut line = lock();
             while line.queue.is_empty() {
+                line.worker_sleeping = true;
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+                line.worker_sleeping = false;
             }
             let Some((work, at)) = line.queue.pop_front() else { continue };
             (work, at)
@@ -261,12 +297,15 @@ fn worker() {
             std::process::abort();
         }
         add(RUN_US, began.elapsed().as_micros() as u64);
-        {
+        let wake = {
             let mut line = lock();
             line.done += 1;
-            DONE.store(line.done, SeqCst);
+            DONE.store(line.done, Release);
+            line.waiters > 0
+        };
+        if wake {
+            RAN.notify_all();
         }
-        RAN.notify_all();
     }
 }
 

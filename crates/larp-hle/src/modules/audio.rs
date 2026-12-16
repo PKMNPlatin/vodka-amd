@@ -368,8 +368,15 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 const INPUT_INVALID: u32 = 4;
 const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioPriority {
+    Off,
+    BelowNormal,
+    High,
+}
+
 struct Tuning {
-    priority: bool,
+    priority: AudioPriority,
     lead_ms: u32,
     hold: Duration,
     refill: bool,
@@ -380,6 +387,11 @@ fn tuning() -> &'static Tuning {
     TUNING.get_or_init(|| {
         let enabled =
             |name| !std::env::var(name).is_ok_and(|value| matches!(value.trim(), "0" | "off"));
+        let priority = match std::env::var("LARP_AUDIO_PRIORITY").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "normal" | "NORMAL") => AudioPriority::Off,
+            Some("below_normal" | "low" | "BELOW_NORMAL" | "LOW") => AudioPriority::BelowNormal,
+            _ => AudioPriority::High,
+        };
         let millis = |name, default, max| {
             let Ok(value) = std::env::var(name) else {
                 return default;
@@ -397,7 +409,7 @@ fn tuning() -> &'static Tuning {
             }
         };
         Tuning {
-            priority: enabled("LARP_AUDIO_PRIORITY"),
+            priority,
             lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
@@ -405,25 +417,41 @@ fn tuning() -> &'static Tuning {
     })
 }
 
-/// Requests time-critical priority and MMCSS Pro Audio for the calling thread.
-fn raise_for_audio() {
+/// Applies the configured thread priority (time-critical + MMCSS Pro Audio by
+/// default, or below-normal when `LARP_AUDIO_PRIORITY=below_normal`).
+fn apply_audio_priority(priority: AudioPriority) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        THREAD_PRIORITY_TIME_CRITICAL,
     };
 
-    // SAFETY: the pseudo-handle refers to the calling thread.
-    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
-    let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(|address| {
-        type SetCharacteristics = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
-        // SAFETY: the resolved System32 export has this signature. The class
-        // name is NUL-terminated and the registration lasts for this thread.
-        unsafe {
-            let set: SetCharacteristics = std::mem::transmute(address);
-            let mut index = 0;
-            !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
+    match priority {
+        AudioPriority::Off => {}
+        AudioPriority::BelowNormal => {
+            // SAFETY: the pseudo-handle refers to the calling thread.
+            let lowered =
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0 };
+            tracing::info!(lowered, "XMA decoder thread priority (below normal)");
         }
-    });
-    tracing::info!(critical, mmcss, "XMA decoder thread priority");
+        AudioPriority::High => {
+            // SAFETY: the pseudo-handle refers to the calling thread.
+            let critical =
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
+            let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")
+                .is_some_and(|address| {
+                    type SetCharacteristics =
+                        unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+                    // SAFETY: the resolved System32 export has this signature. The class
+                    // name is NUL-terminated and the registration lasts for this thread.
+                    unsafe {
+                        let set: SetCharacteristics = std::mem::transmute(address);
+                        let mut index = 0;
+                        !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
+                    }
+                });
+            tracing::info!(critical, mmcss, "XMA decoder thread priority");
+        }
+    }
 }
 
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
@@ -1137,9 +1165,7 @@ fn wake_decoder_slot(index: u32) {
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
                     super::placement::console_float_mode();
-                    if tuning().priority {
-                        raise_for_audio();
-                    }
+                    apply_audio_priority(tuning().priority);
                     #[cfg(feature = "diagnostics")]
                     if worker == 0 {
                         larp_gpu::on_report(count::report);

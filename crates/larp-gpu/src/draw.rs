@@ -675,9 +675,9 @@ impl Asker {
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 /// Inline MRU span entries in a [`Memo`], matching any `[address, end)` inside
-/// a registered non-object buffer's valid `holding_span` `(from, until, entry_end)`
+/// a registered non-object/bufobj/pieces buffer's valid span `(from, until, entry_end)`
 /// without hashing or touching `shadow::BUFFERS`.
-const MEMO_RANGES: usize = 16;
+const MEMO_RANGES: usize = 24;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by span
 /// ([`Memo::range_bounds`]/[`Memo::range_shadows`]) and by exact `(address, length)`
@@ -4454,9 +4454,11 @@ impl State {
         &mut self,
         list: &HostList,
         compute: bool,
-        d: larp_shader::emit::DirectConstant,
+        table_param: u8,
+        entry: u32,
+        read_end: u32,
     ) -> Lookup<u64> {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param)) else {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_param)) else {
             return Ok(None);
         };
         let heap = match self.heaps[0] {
@@ -4466,10 +4468,10 @@ impl State {
         let Some(host) = heap.host() else {
             return Ok(None);
         };
-        if heap.index(table).is_none() || d.entry >= entries_in(heap, table) {
+        if heap.index(table).is_none() || entry >= entries_in(heap, table) {
             return Ok(None);
         }
-        let Some(bytes) = crate::descriptor::direct_bytes_at(table + u64::from(d.entry) * 32, d.end) else {
+        let Some(bytes) = crate::descriptor::direct_bytes_at(table + u64::from(entry) * 32, read_end) else {
             return Ok(None);
         };
         let Some((address, size)) = bytes else {
@@ -4479,13 +4481,13 @@ impl State {
         if address == 0 || size == 0 {
             return Ok(None);
         }
-        let key = (address, size, d.end);
+        let key = (address, size, read_end);
         if let Some(gpu) = self.direct.get(list.refresh_key(), self.fills, key) {
             return Ok(gpu);
         }
         let at = table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size)?;
         let placed = match at {
-            Some(at) => self.direct_place(list, d, at, address, size)?,
+            Some(at) => self.direct_place(list, read_end, at, address, size)?,
             None => None,
         };
         if placed.is_none() {
@@ -4499,7 +4501,7 @@ impl State {
     fn direct_place(
         &mut self,
         list: &HostList,
-        d: larp_shader::emit::DirectConstant,
+        read_end: u32,
         at: Constants,
         address: u64,
         size: u32,
@@ -4528,8 +4530,8 @@ impl State {
                 (width, gpu, offset, DirectSource::Card, true)
             }
         };
-        let end = u64::from(d.end);
-        match direct_plan(source, width.saturating_sub(offset), size, d.end) {
+        let end = u64::from(read_end);
+        match direct_plan(source, width.saturating_sub(offset), size, read_end) {
             DirectPlan::InPlace => Ok(Some((gpu + offset, snapshot))),
             DirectPlan::Padded { copy, on_card: false } => {
                 once!("table constant view: its root SRV is read past what a list read in place, it is filled with zeros after");
@@ -4558,11 +4560,16 @@ impl State {
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
         let roots = self.roots(compute);
         let s = slot as usize;
-        if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(smallvec::SmallVec::new()));
+        let end = offset as usize + values.len();
+        if let Some(Root::Constants(c)) = roots.get_mut(s) {
+            if c.len() < end {
+                c.resize(end, 0);
+            }
+            c[offset as usize..end].copy_from_slice(values);
+            return;
         }
+        set(roots, slot, Root::Constants(smallvec::SmallVec::new()));
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
             if c.len() < end {
                 c.resize(end, 0);
             }
@@ -5259,6 +5266,7 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    #[inline(never)]
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
@@ -5472,21 +5480,23 @@ impl State {
                 } else {
                     None
                 };
-                let values: &mut [u32] = match heap_values.as_mut() {
-                    Some(v) => v.as_mut_slice(),
+                let values: &mut [std::mem::MaybeUninit<u32>] = match heap_values.as_mut() {
+                    Some(v) => {
+                        // SAFETY: `MaybeUninit<u32>` has the same layout as `u32`; `v` is already initialized.
+                        unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), dwords) }
+                    }
                     None => {
-                        // SAFETY: zero-initializing only the `dwords` prefix avoids zeroing
-                        // all 256 bytes on every stage bind (~18k×/frame).
-                        unsafe {
-                            let s = std::slice::from_raw_parts_mut(stack_values.as_mut_ptr().cast::<u32>(), dwords);
-                            s.fill(0);
-                            s
+                        if !stage.user_data_dense {
+                            // SAFETY: zero-initializing only the `dwords` prefix when `user_data` has gaps.
+                            unsafe { std::ptr::write_bytes(stack_values.as_mut_ptr(), 0, dwords) };
                         }
+                        &mut stack_values[..dwords]
                     }
                 };
+                let roots = if compute { &self.compute } else { &self.graphics };
                 for u in &t.host.user_data {
-                    values[u.index as usize] = match u.root {
-                        RootType::Constants => match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    let val = match u.root {
+                        RootType::Constants => match roots.get(usize::from(u.slot)) {
                             Some(Root::Constants(c)) => c.get(u.dword as usize).copied().unwrap_or(0),
                             _ => self.user_value(compute, u.slot, RootType::Constants, u.dword),
                         },
@@ -5495,7 +5505,6 @@ impl State {
                             None => self.user_value(compute, u.slot, RootType::Table, u.dword),
                         },
                         RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
-                            let roots = if compute { &self.compute } else { &self.graphics };
                             let Ok(bias) = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                                 Ok(self.memo.find_ref(a, 1, Asker::ViewBias)?.map(|s| (s.offset(a) & 15) as u32))
                             }) else {
@@ -5512,9 +5521,12 @@ impl State {
                         }
                         root => self.user_value(compute, u.slot, root, u.dword),
                     };
+                    values[u.index as usize].write(val);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, values) };
+                // SAFETY: every element in `0..dwords` is initialized — either by `v.resize`/`write_bytes`
+                // or by the loop above when `stage.user_data_dense` holds; an open list covers `param`.
+                let ready_values = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), dwords) };
+                unsafe { self.sent.constants(list, compute, param, ready_values) };
                 if let Some(v) = heap_values {
                     self.scratch.values = v;
                 }
@@ -5522,6 +5534,7 @@ impl State {
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
+            let has_uploads = !self.upload_blocks.is_empty();
             for &(slot, param) in &stage.root_cbvs {
                 let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
                     once!(slot, "root view: a shader reads one the title did not set");
@@ -5529,7 +5542,7 @@ impl State {
                 };
                 // A constant buffer view inside a block the list handed
                 // out: the block's bytes (on 256 bytes of it only).
-                let block = (!self.upload_blocks.is_empty())
+                let block = has_uploads
                     .then(|| self.upload_view(list, address))
                     .flatten()
                     .map(|(_, gpu)| gpu)
@@ -5577,15 +5590,17 @@ impl State {
                             unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
                         }
                     }
-                    crate::pipeline::host::RootSrv::Direct { param, direct } => {
-                        let gpu = match direct {
-                            Some(d) => match self.direct_constants(list, compute, d) {
-                                Ok(gpu) => gpu,
-                                Err(_) => return false,
-                            },
-                            None => None,
+                    crate::pipeline::host::RootSrv::Direct { param, table_param, entry, end } => {
+                        let gpu = match self.direct_constants(list, compute, table_param, entry, end) {
+                            Ok(gpu) => gpu,
+                            Err(_) => return false,
                         };
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_srv_at(&mut self.sent, list, gpu, u32::from(param), compute) {
+                            return false;
+                        }
+                    }
+                    crate::pipeline::host::RootSrv::DirectNull { param } => {
+                        if !root_srv_at(&mut self.sent, list, None, param, compute) {
                             return false;
                         }
                     }
@@ -7600,7 +7615,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let mut pending_own_cache: smallvec::SmallVec<[(usize, (usize, u64, usize)); 4]> = smallvec::SmallVec::new();
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -7678,7 +7693,6 @@ impl State {
                 self.own_cache_list = list_id;
                 self.own_table_cache.clear();
             }
-            let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
             // The diagnostic check reads constant records as well. Use the
@@ -7720,7 +7734,6 @@ impl State {
                 let needs_byte_views = reads.needs_byte_views(&built.bytes);
                 let cached_own = if cfg!(not(feature = "diagnostics"))
                     && needs_byte_views
-                    && single_table_stage
                     && picks.is_empty()
                 {
                     let key = (built.chunk, built.offset, table_plan_ptr);
@@ -7800,7 +7813,6 @@ impl State {
                 && (table_plan.every_slot || !table_plan.slot_bits.is_empty());
             let cached_own = if takes_slots
                 && cfg!(not(feature = "diagnostics"))
-                && single_table_stage
                 && twins.is_empty()
                 && picks.is_empty()
                 && reach as usize <= len
@@ -7880,15 +7892,15 @@ impl State {
                     }
                     Some(())
                 })?;
+                let starts_idx = starts.len();
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
                 if cfg!(not(feature = "diagnostics"))
-                    && single_table_stage
                     && twins.is_empty()
                     && !viewed.is_empty()
                     && picks.is_empty()
                     && reach as usize <= len
                 {
-                    last_own_cache_key = Some((b_chunk, b_offset, table_plan_ptr));
+                    pending_own_cache.push((starts_idx, (b_chunk, b_offset, table_plan_ptr)));
                 }
             }
             // Diagnostics: the constant views in the heap view this stage
@@ -7946,11 +7958,11 @@ impl State {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
             }
-            if cfg!(not(feature = "diagnostics"))
-                && starts.len() == 1
-                && let Some(key) = last_own_cache_key
-            {
-                self.own_table_cache.insert(key, (starts[0].chunk, starts[0].offset, starts[0].len));
+            if cfg!(not(feature = "diagnostics")) && !pending_own_cache.is_empty() {
+                for &(starts_idx, key) in &pending_own_cache {
+                    let p = &starts[starts_idx];
+                    self.own_table_cache.insert(key, (p.chunk, p.offset, p.len));
+                }
             }
         }
         // One chunk: converge lists that span multiple scratch chunks into a
@@ -9443,6 +9455,7 @@ impl State {
     /// optional count. The GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    #[inline(never)]
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
@@ -9513,6 +9526,7 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            #[cfg(feature = "diagnostics")]
             setup_failed(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology

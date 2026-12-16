@@ -488,6 +488,7 @@ fn release_held_flagged(all: bool, by: Releaser) {
 }
 
 /// One pass over the waiting queues, [`RELEASING`] held by the caller.
+#[inline(never)]
 fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).

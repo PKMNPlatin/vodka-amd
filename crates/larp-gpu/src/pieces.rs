@@ -962,6 +962,24 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     shadow
 }
 
+/// Like [`answer`], also returning the full 256 MiB slot span `[slot_start, slot_end)`
+/// over which the returned [`Shadow`] answers any `pieces::holds` query until
+/// `stage::seq()` changes (bumped by every `update_shadows` mutation).
+/// In diagnostics builds returns exact-only bounds so per-piece `bound` tracking runs.
+#[track_caller]
+pub(crate) fn answer_with_span(address: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    let shadow = answer(address)?;
+    #[cfg(feature = "diagnostics")]
+    {
+        Some((shadow, address, address.saturating_add(1), u64::MAX))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let start = slot_address(slot_of(address));
+        Some((shadow, start, start.saturating_add(LARGE), u64::MAX))
+    }
+}
+
 /// Diagnostics: an address of the arena reached the card with no piece
 /// behind it (`crate::shadow` `found`): answered as any title memory, and
 /// counted with its asker.

@@ -2713,9 +2713,10 @@ pub(crate) struct HostList {
     /// recorded since the list opened. Empty / state-only lists are skipped
     /// at `ExecuteCommandLists` (`Host::submit`).
     gpu_work: std::sync::atomic::AtomicU8,
-    /// What the last depth copy made equal when `gpu_work` is
-    /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
-    synced_twin: Mutex<Option<TwinSync>>,
+    /// What recent depth copies made equal when `gpu_work` is
+    /// GPU_TWIN_SYNCED (up to 4 distinct depth/twin pairs between draws).
+    /// The list holds both sides for the recording.
+    synced_twin: Mutex<[Option<TwinSync>; 4]>,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
@@ -7948,7 +7949,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
-                synced_twin: Mutex::new(None),
+                synced_twin: Mutex::new([None; 4]),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
@@ -8714,6 +8715,9 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
+    // Keep out of `Host::submit` / `late_helper` under fat LTO so LLVM's MSVC
+    // `colorEHFunclets` does not blow up cubically on a 600+ KB mega-function.
+    #[inline(never)]
     fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
@@ -8750,6 +8754,7 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
+    #[inline(never)]
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, coalesce: Option<&mut PreludeSends>) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
@@ -8863,6 +8868,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
+    #[inline(never)]
     fn mips_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
@@ -11063,6 +11069,7 @@ impl Host {
 
     /// Split title submissions keep the submission lock across the groups
     /// so other queues cannot insert work between their sends.
+    #[inline(never)]
     fn execute_late_group<'a>(
         &'a self,
         lists: Vec<crate::list::Detached>,
@@ -11273,6 +11280,9 @@ impl Host {
     /// queue `queue` (the graphics queue without `late`), behind the flights
     /// `after` names, and what is to be done once they have run comes back
     /// with the submission lock still held.
+    // Once per GPU submission (~110 KB); preventing fat LTO from cloning it into
+    // `late_helper` keeps I-cache compact and avoids a quadratic MSVC EH blowup.
+    #[inline(never)]
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
@@ -12692,7 +12702,7 @@ impl HostList {
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
-            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = [None; 4];
         }
         if dirty & DIRTY_BARRIER_BATCHES != 0 {
             self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13131,9 +13141,16 @@ impl HostList {
             depth.shape(),
             twin.plane.is_some(),
         );
+        let was_synced = self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED;
         if let Some(sync) = sync
-            && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
-            && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|old| old.covers(sync))
+            && was_synced
+            && self
+                .synced_twin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .flatten()
+                .any(|old| old.covers(sync))
         {
             return false;
         }
@@ -13153,9 +13170,18 @@ impl HostList {
         };
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
-        if copied && sync.is_some() {
+        if copied && let Some(sync) = sync {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
-            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = sync;
+            let mut synced = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
+            if !was_synced {
+                *synced = [None; 4];
+            }
+            if let Some(slot) = synced.iter_mut().find(|s| s.is_none() || s.is_some_and(|old| sync.covers(old))) {
+                *slot = Some(sync);
+            } else {
+                synced.rotate_left(1);
+                synced[3] = Some(sync);
+            }
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
         }
         true

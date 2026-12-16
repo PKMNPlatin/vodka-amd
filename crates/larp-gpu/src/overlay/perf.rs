@@ -703,6 +703,7 @@ mod sampler {
     }
 
     impl Sampler {
+        #[inline(never)]
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain

@@ -1175,6 +1175,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
     }
 
     /// What was kept with `id` before, if it had a range.
+    #[inline(never)]
     fn insert(&mut self, id: K, with: T, from: u64, to: u64) -> Option<T> {
         let was = self.remove(id);
         let class = Self::class(from, to);
@@ -1191,6 +1192,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
     }
 
     /// What was kept with `id`, if it had a range.
+    #[inline(never)]
     fn remove(&mut self, id: K) -> Option<T> {
         let (with, from, to) = self.by_id.remove(&id)?;
         let class = Self::class(from, to);
@@ -1863,6 +1865,10 @@ pub(crate) fn find_with_quick(r: &Record, qs: Option<&QuickSlot>, live: &Live) -
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count.
+// Slow cache-miss fallback behind `#[inline] take_with_quick`: keep out of
+// `State::bind` under PGO so hot-callsite inlining does not pull BTree
+// rebalancing into `State::bind` (which hung MSVC `colorEHFunclets` and bloated I-cache).
+#[inline(never)]
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
@@ -1882,6 +1888,7 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
 
 /// The staged view record `r` names, if there is one now; none made. For
 /// the list `live`, as [`take`].
+#[inline(never)]
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     debug_assert!(live.serial() != 0, "a staged view found for a list not live");
     match r.generation >> KIND_SHIFT {
@@ -2000,6 +2007,7 @@ fn put_kept(
 }
 
 /// The kept view of table entry `i` at `generation`, found or made now.
+#[inline(never)]
 fn take_kept(i: u32, generation: u32) -> Got {
     let now = now();
     if let Some(slot) = TABLE.slot_made(i)
@@ -2083,6 +2091,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// ([`PLACED_TABLE`]), found, or with `make` made now, as [`take_kept`]
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
+#[inline(never)]
 fn take_entry(r: &Record, make: bool) -> Got {
     let Some((i, generation)) = carried_entry(r) else {
         return take_placed(r.i, r.generation, make);
@@ -2431,32 +2440,50 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
 /// made (no staging region yet, no slot free, refused).
 pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     let View::Placed(unordered, resource, desc) = view else { return [0; 5] };
-    let entry = |place: u64| {
-        let r = Record { i, generation, carried: [0; 5] };
-        match named(u64::from(generation) << 32 | u64::from(i), place) {
-            Some((entry, at)) => entry_words(&r, entry, at),
-            None => [0; 5],
-        }
-    };
-    if resource[0] != BUFFER {
-        let kind = generation >> KIND_SHIFT;
-        return match range(view).filter(|_| !*unordered && (kind == PLACED || kind == MIP)) {
-            Some((place, _)) => entry(place),
-            None => [0; 5],
-        };
+    if resource[0] == BUFFER {
+        return carry_placed_buffer(*unordered, resource, desc, i, generation);
     }
+    let kind = generation >> KIND_SHIFT;
+    match range(view).filter(|_| !*unordered && (kind == PLACED || kind == MIP)) {
+        Some((place, _)) => {
+            let r = Record { i, generation, carried: [0; 5] };
+            match named(u64::from(generation) << 32 | u64::from(i), place) {
+                Some((entry, at)) => entry_words(&r, entry, at),
+                None => [0; 5],
+            }
+        }
+        None => [0; 5],
+    }
+}
+
+/// [`carry`] for placed buffer views (`resource[0] == 1`) without requiring the
+/// caller to construct a 128-byte [`View::Placed`] up front. Only the rare
+/// non-fed graphics-heap fallback materializes `View::Placed`.
+pub(crate) fn carry_placed_buffer(
+    unordered: bool,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    i: u32,
+    generation: u32,
+) -> [u32; 5] {
     if generation >> KIND_SHIFT != PLACED {
         return [0; 5];
     }
-    let Some(range) = range(view) else { return [0; 5] };
+    let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let range = (address, address.saturating_add(len.max(1)));
     // A view of a piece: the piece's release ends it (`crate::pieces`).
     if crate::pieces::holds(range.0, 1) {
         count(N::NamedPieces);
-        return entry(range.0);
+        let r = Record { i, generation, carried: [0; 5] };
+        return match named(u64::from(generation) << 32 | u64::from(i), range.0) {
+            Some((entry, at)) => entry_words(&r, entry, at),
+            None => [0; 5],
+        };
     }
     // A view of bytes of the fed heap: the record carries where they lie,
     // and no view of them is made here.
-    let way = if *unordered {
+    let way = if unordered {
         Way::Unordered
     } else {
         match super::host::fed_bytes(resource, desc) {
@@ -2479,7 +2506,7 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         if !within(&m.heap, range.0, range.1) {
             return [0; 5];
         }
-        let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
+        let Ok((framed, position)) = m.frame(heap, View::Placed(unordered, *resource, *desc), range) else {
             return [0; 5];
         };
         count(N::Carried);

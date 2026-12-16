@@ -2434,6 +2434,25 @@ impl HostHeap {
                 crate::texevents::record_as_made(handle);
             }
         } else {
+            // Fast path for repeated deferred buffer writes (`create_placed_srv`
+            // ~19k×/frame) into a slot that already holds the same neutral null
+            // descriptor (`prev_made == 0`, `null_kind == nk`, `kept == None`):
+            // skips `texevents::takes`, `waiting_texture`, `sampler_made`,
+            // `made_ready`, and `publish_mirror_key` (all no-ops in this state).
+            #[cfg(not(any(test, feature = "diagnostics")))]
+            if !for_draw && !self.sampler && !want_view && prev_made == 0 && view.is_buffer() {
+                let nk = deferred_null_kind(view);
+                if nk != 0
+                    && self
+                        .null_kind
+                        .get(index as usize)
+                        .is_some_and(|slot| slot.load(std::sync::atomic::Ordering::Relaxed) == nk)
+                {
+                    crate::texevents::not_held(handle);
+                    self.note_buffer(index, Some((view, by)));
+                    return Mirrored::Resolved(None);
+                }
+            }
             // A record of `crate::texevents` whose texture's copy may not
             // have run before a list that reads this slot: the slot keeps
             // showing the same texture at its old levels until it has
