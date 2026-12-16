@@ -283,7 +283,21 @@ impl PreloadChecks {
     }
 }
 
+/// The card's use, in tenths of its budget, past which no more pipelines
+/// are kept at startup: the rest load on demand (`VGLALALA/vodka-rdna` `f48ed069`).
+const PRELOAD_CARD_TENTHS: u64 = 6;
+
+/// Whether the card's `(budget, used)` leaves room to keep another
+/// preloaded pipeline ([`PRELOAD_CARD_TENTHS`]). With no figures, it does.
+fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+    match card {
+        Some((budget, used)) if budget > 0 => used <= budget / 10 * PRELOAD_CARD_TENTHS,
+        _ => true,
+    }
+}
+
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PRELOAD_CARD_STOPPED: AtomicBool = AtomicBool::new(false);
 static PRELOAD_CHECKS: PreloadChecks = PreloadChecks::new();
 
 pub(crate) fn resample_drawn_preloads() {
@@ -301,8 +315,24 @@ fn preload_allowed_for(tier: u8) -> bool {
     let allowed = PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom);
     if !allowed {
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
     }
-    allowed
+    let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
+    if !card_allows_preload(card) {
+        if !PRELOAD_CARD_STOPPED.swap(true, Ordering::Relaxed) {
+            let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+            tracing::info!(
+                tier,
+                card_used_mb = used_mb,
+                card_budget_mb = budget_mb,
+                ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
+            );
+        }
+        PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
 }
 
 /// Evidence for the two drop messages only. A preload tier is eligibility,
@@ -1880,6 +1910,7 @@ pub fn wait_until_all_made() {
         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
+        preload_card_stopped = PRELOAD_CARD_STOPPED.load(Ordering::Relaxed),
         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
