@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::TryReserveError;
 use std::ops::{Deref, DerefMut};
 
-pub(super) const RETAIN_CAP: usize = 8 << 20;
+pub(super) const RETAIN_CAP: usize = 32 << 20;
 
 #[derive(Clone, Copy)]
 enum Slot {
@@ -55,7 +55,14 @@ impl Scratch {
             Vec::new()
         };
         if bytes.len() < len {
-            bytes.try_reserve_exact(len - bytes.len())?;
+            let target_cap = if len <= RETAIN_CAP {
+                len.next_power_of_two().min(RETAIN_CAP)
+            } else {
+                len
+            };
+            if bytes.capacity() < target_cap {
+                bytes.try_reserve_exact(target_cap - bytes.len())?;
+            }
             bytes.resize(len, 0);
         }
         Ok(Self { bytes, len, slot })

@@ -504,12 +504,52 @@ impl Pool {
 
     /// Keeps the block at `at` of `class` for a later buffer; false (the
     /// caller frees it) when the pool holds [`POOL_BYTES`] already.
+    #[cfg(test)]
     fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
         if self.bytes + cap > POOL_BYTES {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
         free.push(at);
+        self.bytes += cap;
+        true
+    }
+
+    /// Keeps the block at `at` of `class` for a later buffer; when full, pops
+    /// idle blocks from other size classes into `evicted` (for the caller to
+    /// free outside the mutex) so active texture sizes keep reusing warm pages.
+    fn give_or_evict(
+        &mut self,
+        class: usize,
+        cap: usize,
+        at: usize,
+        evicted: &mut Vec<(usize, usize)>,
+    ) -> bool {
+        if cap > POOL_BYTES || class >= self.free.len() {
+            return false;
+        }
+        if self.bytes + cap > POOL_BYTES {
+            for other in (0..POOL_CLASSES).rev() {
+                if other == class {
+                    continue;
+                }
+                let other_cap = 1usize << (other as u32 + POOL_MIN_SHIFT);
+                while self.bytes + cap > POOL_BYTES {
+                    let Some(old_at) = self.free[other].pop() else {
+                        break;
+                    };
+                    self.bytes -= other_cap;
+                    evicted.push((old_at, other_cap));
+                }
+                if self.bytes + cap <= POOL_BYTES {
+                    break;
+                }
+            }
+            if self.bytes + cap > POOL_BYTES {
+                return false;
+            }
+        }
+        self.free[class].push(at);
         self.bytes += cap;
         true
     }
@@ -543,8 +583,10 @@ impl Memory {
                 None => {
                     POOL_MISSES.fetch_add(1, Relaxed);
                     let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-                    // SAFETY: a layout of non-zero size.
-                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    // SAFETY: a layout of non-zero size. Callers (`dstorage::into_destination`)
+                    // overwrite `..written` and zero any tail (`zero_rest`), matching reused
+                    // pooled blocks without double-touching fresh OS pages.
+                    let at = unsafe { std::alloc::alloc(layout) };
                     if at.is_null() {
                         std::alloc::handle_alloc_error(layout);
                     }
@@ -589,12 +631,25 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         // No request holds the bytes any more (this was the last reference):
-        // a pooled block goes back for a later buffer.
+        // a pooled block goes back for a later buffer, evicting idle blocks
+        // from other classes outside the lock when full.
         if self.pooled
             && let Some((class, cap)) = class_of(self.len)
-            && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
         {
-            return;
+            let mut evicted = Vec::new();
+            let kept = POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give_or_evict(class, cap, self.at as usize, &mut evicted);
+            for (old_at, old_cap) in evicted {
+                let layout = std::alloc::Layout::from_size_align(old_cap, MEMORY_ALIGN)
+                    .expect("a class's layout");
+                // SAFETY: `old_at` came from `for_read` with this class's layout.
+                unsafe { std::alloc::dealloc(old_at as *mut u8, layout) };
+            }
+            if kept {
+                return;
+            }
         }
         let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a buffer's layout");
         // SAFETY: the block `for_read` or `zeroed` allocated with this layout,

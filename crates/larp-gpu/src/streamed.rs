@@ -159,6 +159,15 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     give_up(&given);
 }
 
+/// Whether [`give_up`] discards loaded textures' title pages back to the OS
+/// (`LARP_STREAMED_DISCARD`, default on to save RAM on 16 GiB systems; set `0`
+/// on 32 GiB+ Linux/Wine hosts to avoid `madvise(MADV_DONTNEED)` TLB shootdowns
+/// and re-faulting pages during DirectStorage streaming).
+fn discard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_STREAMED_DISCARD", "discard streamed texture pages")
+}
+
 /// The content of `pages` (title memory, committed; sorted, apart) goes back
 /// to the system, the range left committed: `DiscardVirtualMemory`, which
 /// on Windows takes the pages out of the process's working set at once;
@@ -168,7 +177,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// (`crate::mips::given_up`).
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
-    if pages.is_empty() {
+    if pages.is_empty() || !discard_enabled() {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
