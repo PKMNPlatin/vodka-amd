@@ -1410,12 +1410,49 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
 
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// Title image base and per-fill activation flags for the zero-trampoline AVX2
+/// descriptor-table filler (`LARP_FAST_TABLE_FILL`, default ON).
+static TABLE_FILL_BASE: AtomicUsize = AtomicUsize::new(0);
+static FAST_TABLE_FILL: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+fn fast_table_fill_enabled() -> bool {
+    match std::env::var("LARP_FAST_TABLE_FILL").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        _ => true,
+    }
+}
 
 /// In place of a descriptor table fill `fn(binding block, layout, table)`:
-/// the function fills the table, then the layer is told the table and its
-/// layout, for the bind that follows on this thread
-/// (`larp_gpu::tablefill`).
+/// the function fills the table (using the hoisted, software-prefetching AVX2
+/// implementation when verified for this build, else the title's original),
+/// then the layer is told the table and its layout, for the bind that follows
+/// on this thread (`larp_gpu::tablefill`).
+#[inline(always)]
 fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
+    if FAST_TABLE_FILL[N].load(Ordering::Relaxed) {
+        let base = TABLE_FILL_BASE.load(Ordering::Relaxed);
+        // SAFETY: `FAST_TABLE_FILL[N]` is only set after `verify_fill_prologue`
+        // matched the exact unmodified title bytes at `base + rva`.
+        unsafe {
+            if N == 0 {
+                larp_recomp::tables::fill_graphics_vodka(
+                    block as *mut u8,
+                    layout as *const u8,
+                    table as *mut u8,
+                    base,
+                );
+            } else {
+                larp_recomp::tables::fill_compute_vodka(
+                    block as *mut u8,
+                    layout as *const u8,
+                    table as *mut u8,
+                    base,
+                );
+            }
+        }
+        larp_hle::tablefill::filled(table, layout);
+        return 0;
+    }
     // SAFETY: the function as it was, three integer arguments; it returns
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
@@ -1452,15 +1489,27 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
         tables.layout_at,
         tables.table_at,
     );
+    let fast_enabled = fast_table_fill_enabled();
+    TABLE_FILL_BASE.store(base, Ordering::Release);
     let fills = [
         ("descriptor_table_fill", table_filled_gfx as *const () as usize),
         ("cctx_descriptor_table_fill_impl", table_filled_compute as *const () as usize),
     ];
-    for (((name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
+    for (idx, (((name, hook), f), original)) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS).enumerate() {
+        // Verify unmodified prologue bytes BEFORE `larp_loader::detour` patches them.
+        // SAFETY: `base + f.rva` lies inside the mapped title `.text` for this build.
+        let fast_ok = fast_enabled && unsafe { larp_recomp::tables::verify_fill_prologue(base, f.rva, idx == 0) };
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
+            Ok(()) => {
+                if fast_ok {
+                    FAST_TABLE_FILL[idx].store(true, Ordering::Release);
+                    tracing::info!("hook: {name} at title+{:#x} (descriptor tables, fast AVX2 fill)", f.rva);
+                } else {
+                    tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva);
+                }
+            }
             Err(e) => tracing::error!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
         }
     }

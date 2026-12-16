@@ -570,6 +570,237 @@ pub(crate) unsafe fn fill_compute_direct(ctx: *mut u8, layout: *const u8, table_
     unsafe { fill_descriptor_table(ctx, layout, table_dst, base, CMP_LAYOUT, false) };
 }
 
+/// Verifies the unmodified title prologue bytes at `base + rva` before
+/// `hooks::descriptor_tables` detours the function.
+///
+/// # Safety
+/// `base + rva` must be readable for at least 24 bytes in the mapped image.
+pub unsafe fn verify_fill_prologue(base: usize, rva: usize, is_gfx: bool) -> bool {
+    let (want_rva, want_bytes) = if is_gfx {
+        (GFX_TABLE_FILL_RVA, GFX_PROLOGUE)
+    } else {
+        (CMP_TABLE_FILL_RVA, CMP_PROLOGUE)
+    };
+    if rva != want_rva {
+        return false;
+    }
+    // SAFETY: caller guarantees `base + rva` lies inside the mapped title `.text`.
+    let actual = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, want_bytes.len()) };
+    actual == want_bytes
+}
+
+#[inline(always)]
+unsafe fn copy_32_fast(dst: *mut u8, src: *const u8) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: caller guarantees valid 32-byte unaligned src/dst.
+    unsafe {
+        use core::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+        let v = _mm256_loadu_si256(src.cast::<__m256i>());
+        _mm256_storeu_si256(dst.cast::<__m256i>(), v);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    // SAFETY: caller guarantees valid 32-byte unaligned src/dst.
+    unsafe {
+        let rec = (src as *const [u64; 4]).read_unaligned();
+        (dst as *mut [u64; 4]).write_unaligned(rec);
+    }
+}
+
+#[inline(always)]
+unsafe fn prefetch_t0(ptr: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting hint.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+/// Zero-`MARKS`, software-prefetching AVX2 descriptor-table filler for VODKA's
+/// `hooks::descriptor_tables` (`larp_hle::tablefill::filled` runs right after).
+///
+/// Compared to the title's `+0x4d9efd0` / `+0x4eec8e0`:
+/// - Hoists `srv_count`/`uav_count`/`cbv_count` out of the loops (original reloads
+///   from `layout` every iteration due to conservative pointer aliasing).
+/// - Reads each layout `entry` once instead of twice.
+/// - Pipelines 2-stage software prefetching (`ptr_base[slot+2] -> obj+0x18/0x38`
+///   and `*(obj+0x18/0x38)` for `slot+1`) to overlap title-RAM descriptor misses.
+///
+/// # Safety
+/// `ctx`, `layout`, `table_dst`, and `base` must match `game_scarlett_master.exe`
+/// 1.0.2.1's descriptor-table fill ABI (verified via [`verify_fill_prologue`]).
+#[inline(always)]
+unsafe fn fill_descriptor_table_vodka(
+    ctx: *mut u8,
+    layout: *const u8,
+    table_dst: *mut u8,
+    base: usize,
+    tl: TableLayout,
+) {
+    // SAFETY: all pointer offsets are verified against `game_scarlett_master.exe` 1.0.2.1.
+    unsafe {
+        let srv_count = *layout.add(0x0b) as usize;
+        let uav_count = *layout.add(0x0d) as usize;
+        let cbv_count = *layout.add(0x0f) as usize;
+        if (srv_count | uav_count | cbv_count) == 0 {
+            return;
+        }
+
+        let base_ctx = ctx.wrapping_sub(tl.base_sub);
+        let mut entries = layout.add(0x18) as *const u32;
+
+        // Loop 1: SRVs
+        if srv_count != 0 {
+            let dirty_base = ctx.wrapping_sub(tl.srv_dirty_sub) as *mut u16;
+            let ptr_base = ctx.wrapping_sub(tl.srv_ptr_sub) as *mut *mut u8;
+            let null_srv = (base + NULL_SRV_TABLE_RVA) as *const *const u8;
+            let resolve_srv: ResolveFn = std::mem::transmute(base + tl.resolve_srv_rva);
+
+            for i in 0..srv_count {
+                if i + 2 < srv_count {
+                    let s2 = (*entries.add(i + 2) & 0x7ff) as usize;
+                    let o2 = *ptr_base.add(s2);
+                    if !o2.is_null() {
+                        prefetch_t0(o2.add(0x18));
+                    }
+                }
+                let entry = *entries.add(i);
+                let slot = (entry & 0x7ff) as usize;
+                let dirty_ptr = dirty_base.add(slot);
+                let dirty_size = *dirty_ptr;
+                let obj_slot = ptr_base.add(slot);
+                let obj = if dirty_size != 0 {
+                    *dirty_ptr = 0;
+                    let resolved = resolve_srv(base_ctx, slot, *obj_slot, dirty_size as usize);
+                    *obj_slot = resolved;
+                    resolved
+                } else {
+                    if i + 1 < srv_count {
+                        let s1 = (*entries.add(i + 1) & 0x7ff) as usize;
+                        if *dirty_base.add(s1) == 0 {
+                            let o1 = *ptr_base.add(s1);
+                            if !o1.is_null() {
+                                prefetch_t0(*(o1.add(0x18) as *const *const u8));
+                            }
+                        }
+                    }
+                    *obj_slot
+                };
+                let src = if !obj.is_null() {
+                    *(obj.add(0x18) as *const *const u8)
+                } else {
+                    *null_srv.add(null_desc_index(entry))
+                };
+                let dst = table_dst.add(((entry >> 11) & 0x7fe0) as usize);
+                copy_32_fast(dst, src);
+            }
+            entries = entries.add(srv_count);
+        }
+
+        // Loop 2: UAVs
+        if uav_count != 0 {
+            let ptr_base = ctx.wrapping_sub(tl.uav_ptr_sub) as *const *mut u8;
+            let null_uav = (base + NULL_UAV_TABLE_RVA) as *const *const u8;
+
+            for i in 0..uav_count {
+                if i + 2 < uav_count {
+                    let s2 = (*entries.add(i + 2) & 0x7ff) as usize;
+                    let o2 = *ptr_base.add(s2);
+                    if !o2.is_null() {
+                        prefetch_t0(o2.add(0x18));
+                    }
+                }
+                if i + 1 < uav_count {
+                    let s1 = (*entries.add(i + 1) & 0x7ff) as usize;
+                    let o1 = *ptr_base.add(s1);
+                    if !o1.is_null() {
+                        prefetch_t0(*(o1.add(0x18) as *const *const u8));
+                    }
+                }
+                let entry = *entries.add(i);
+                let slot = (entry & 0x7ff) as usize;
+                let obj = *ptr_base.add(slot);
+                let src = if !obj.is_null() {
+                    *(obj.add(0x18) as *const *const u8)
+                } else {
+                    *null_uav.add(null_desc_index(entry))
+                };
+                let dst = table_dst.add(((entry >> 11) & 0x7fe0) as usize);
+                copy_32_fast(dst, src);
+            }
+            entries = entries.add(uav_count);
+        }
+
+        // Loop 3: CBVs
+        if cbv_count != 0 {
+            let dirty_base = ctx.wrapping_sub(tl.cbv_dirty_sub) as *mut u16;
+            let ptr_base = ctx.wrapping_sub(tl.cbv_ptr_sub) as *mut *mut u8;
+            let null_cbv = (base + NULL_CBV_PTR_RVA) as *const *const u8;
+            let resolve_cbv: ResolveFn = std::mem::transmute(base + tl.resolve_cbv_rva);
+
+            for i in 0..cbv_count {
+                if i + 2 < cbv_count {
+                    let s2 = (*entries.add(i + 2) & 0x7ff) as usize;
+                    let o2 = *ptr_base.add(s2);
+                    if !o2.is_null() {
+                        prefetch_t0(o2.add(0x38));
+                    }
+                }
+                let entry = *entries.add(i);
+                let slot = (entry & 0x7ff) as usize;
+                let dirty_ptr = dirty_base.add(slot);
+                let dirty_size = *dirty_ptr;
+                let obj_slot = ptr_base.add(slot);
+                let obj = if dirty_size != 0 {
+                    *dirty_ptr = 0;
+                    let resolved = resolve_cbv(base_ctx, slot, *obj_slot, dirty_size as usize);
+                    *obj_slot = resolved;
+                    resolved
+                } else {
+                    if i + 1 < cbv_count {
+                        let s1 = (*entries.add(i + 1) & 0x7ff) as usize;
+                        if *dirty_base.add(s1) == 0 {
+                            let o1 = *ptr_base.add(s1);
+                            if !o1.is_null() {
+                                prefetch_t0(*(o1.add(0x38) as *const *const u8));
+                            }
+                        }
+                    }
+                    *obj_slot
+                };
+                let src = if !obj.is_null() {
+                    *(obj.add(0x38) as *const *const u8)
+                } else {
+                    *null_cbv
+                };
+                let dst = table_dst.add(((entry >> 11) & 0x7fe0) as usize);
+                copy_32_fast(dst, src);
+            }
+        }
+    }
+}
+
+/// Fast AVX2 graphics descriptor-table filler (`+0x4d9efd0`) for VODKA's
+/// `hooks::descriptor_tables` (zero `MARKS` overhead).
+///
+/// # Safety
+/// Same invariants as [`fill_descriptor_table_vodka`].
+#[inline(always)]
+pub unsafe fn fill_graphics_vodka(ctx: *mut u8, layout: *const u8, table_dst: *mut u8, base: usize) {
+    unsafe { fill_descriptor_table_vodka(ctx, layout, table_dst, base, GFX_LAYOUT) };
+}
+
+/// Fast AVX2 compute descriptor-table filler (`+0x4eec8e0`) for VODKA's
+/// `hooks::descriptor_tables` (zero `MARKS` overhead).
+///
+/// # Safety
+/// Same invariants as [`fill_descriptor_table_vodka`].
+#[inline(always)]
+pub unsafe fn fill_compute_vodka(ctx: *mut u8, layout: *const u8, table_dst: *mut u8, base: usize) {
+    unsafe { fill_descriptor_table_vodka(ctx, layout, table_dst, base, CMP_LAYOUT) };
+}
+
 /// Replacement for `vic_FillGraphicsDescriptorTable` (`+0x4d9efd0`).
 unsafe extern "win64" fn recomp_gfx_table_fill(ctx: *mut u8, layout: *const u8, table_dst: *mut u8) {
     unsafe { fill_graphics_direct(ctx, layout, table_dst) };

@@ -20,7 +20,7 @@
 //!   Rust with zero detour round-trips.
 
 use std::sync::atomic::{
-    AtomicU32, AtomicUsize,
+    AtomicBool, AtomicU32, AtomicUsize,
     Ordering::{AcqRel, Relaxed},
 };
 
@@ -72,6 +72,8 @@ const MAP_VERTEX_SLOT_RVA: usize = 0x078_b960;
 const MAP_VERTEX_SLOT_TABLE_RVA: usize = 0x61e_0270;
 const DUMMY_VB_GLOBAL_RVA: usize = 0x9ab_3b70;
 const DUMMY_VB_INIT_RVA: usize = 0x43a_4ab0;
+const ROOT_CBV0_BIND_RVA: usize = 0x4f8_0240;
+const ROOT_CBV0_ORIG_PROLOGUE: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20];
 const ROOT_CBV0_REMAP_BASE_RVA: usize = 0x9e1_dac0;
 const ROOT_CBV0_REMAP_SIZE_RVA: usize = 0x9e1_dac8;
 const ROOT_CBV0_REMAP_DST_RVA: usize = 0x9e1_dad0;
@@ -80,6 +82,10 @@ const ROOT_CBV0_REMAP_DST_RVA: usize = 0x9e1_dad0;
 const VBUF_PTR_DISP_RVA: usize = 0x003_3ef9 + 3;
 
 static VBUF_PTR_OFFSET: AtomicUsize = AtomicUsize::new(0x18);
+/// Set when `gctx_set_root_srv` (`+0x4f80240`) has been detoured (e.g., by
+/// VODKA's `pieces::graphics_root_view`), so `vic_BindDrawVertexStreams` calls
+/// through the detour instead of bypassing it with the raw Window-A remap.
+static ROOT_CBV0_DETOURED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const BIND_SHADER_PARAMS_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
@@ -949,10 +955,17 @@ unsafe fn clear_vertex_stream_state(ctx: *mut u8) {
     }
 }
 
+type BindRootCbv0Fn = unsafe extern "win64" fn(*mut u8, u64, u32);
+
 #[inline(always)]
 unsafe fn bind_root_cbv0_inline(ctx: *mut u8, mut vptr: u64, size: u32, base: usize) {
     // SAFETY: verified instruction-for-instruction against `FUN_144f80240` (`+0x4f80240`).
     unsafe {
+        if ROOT_CBV0_DETOURED.load(Relaxed) {
+            let bind_fn: BindRootCbv0Fn = std::mem::transmute(base + ROOT_CBV0_BIND_RVA);
+            bind_fn(ctx, vptr, size);
+            return;
+        }
         let prev = *(ctx.add(0x47a00) as *const usize);
         (ctx.add(0x47a00) as *mut usize).write(0);
         if prev != 0 {
@@ -1345,6 +1358,16 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
         if disp == 0x18 || disp == 0x38 {
             VBUF_PTR_OFFSET.store(usize::from(disp), Relaxed);
         }
+    }
+    if ROOT_CBV0_BIND_RVA + ROOT_CBV0_ORIG_PROLOGUE.len() <= size {
+        // SAFETY: `ROOT_CBV0_BIND_RVA` lies inside the mapped title `.text`.
+        let actual = unsafe {
+            std::slice::from_raw_parts(
+                (base + ROOT_CBV0_BIND_RVA) as *const u8,
+                ROOT_CBV0_ORIG_PROLOGUE.len(),
+            )
+        };
+        ROOT_CBV0_DETOURED.store(actual != ROOT_CBV0_ORIG_PROLOGUE, Relaxed);
     }
 
     let targets = [
