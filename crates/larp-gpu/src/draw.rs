@@ -2049,6 +2049,21 @@ impl Seen {
     }
 
     #[inline(always)]
+    fn prefetch(&self, n: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if n < self.flags.len() {
+            // SAFETY: `n < self.flags.len()`, non-faulting prefetch hint.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    self.flags.as_ptr().add(n).cast::<i8>(),
+                );
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = n;
+    }
+
+    #[inline(always)]
     fn ensure_slot(&mut self, n: usize) {
         if n >= self.flags.len() {
             self.flags.resize(n + 1, 0);
@@ -8350,7 +8365,9 @@ impl State {
                 }
                 if !from_before {
                     for p in 0..n_entries.min(3) {
-                        crate::descriptor::stage::prefetch_kept(&entries[p]);
+                        if let Some(n) = crate::descriptor::stage::prefetch_kept(&entries[p]) {
+                            self.seen.prefetch(n);
+                        }
                     }
                 }
                 Some(entries)
@@ -8382,7 +8399,9 @@ impl State {
                 let entries = snapshot.entries.as_slice();
                 if !from_before {
                     for p in 0..n_entries.min(3) {
-                        crate::descriptor::stage::prefetch_kept(&entries[p]);
+                        if let Some(n) = crate::descriptor::stage::prefetch_kept(&entries[p]) {
+                            self.seen.prefetch(n);
+                        }
                     }
                 }
                 Some(entries)
@@ -8395,7 +8414,9 @@ impl State {
                         crate::descriptor::stage::prefetch_slot(&entries[i + 6]);
                     }
                     if !from_before && i + 3 < n_entries {
-                        crate::descriptor::stage::prefetch_kept(&entries[i + 3]);
+                        if let Some(n) = crate::descriptor::stage::prefetch_kept(&entries[i + 3]) {
+                            self.seen.prefetch(n);
+                        }
                     }
                 }
                 let e = built.entries[i];
@@ -8501,7 +8522,9 @@ impl State {
                         crate::descriptor::stage::prefetch_slot(&entries[i + 4]);
                     }
                     if i + 2 < n_retaken {
-                        crate::descriptor::stage::prefetch_kept(&entries[i + 2]);
+                        if let Some(n) = crate::descriptor::stage::prefetch_kept(&entries[i + 2]) {
+                            self.seen.prefetch(n);
+                        }
                     }
                 } else if i + 6 < n_retaken {
                     let next_k = built.entries[i + 6] & tablefill::INDEX;
@@ -8595,12 +8618,14 @@ impl State {
             Some(())
         };
         let has_found = !built.found.is_empty();
-        let prefetch_owed = |built: &Built, next_k: u32| {
+        let prefetch_owed = |seen: &Seen, built: &Built, next_k: u32| {
             if let Some(entries) = captured {
                 let next_i = usize::from(built.at[next_k as usize]).wrapping_sub(1);
                 if let Some(words) = entries.get(next_i) {
                     crate::descriptor::stage::prefetch_slot(words);
-                    crate::descriptor::stage::prefetch_kept(words);
+                    if let Some(n) = crate::descriptor::stage::prefetch_kept(words) {
+                        seen.prefetch(n);
+                    }
                 }
             } else if next_k < in_heap {
                 crate::descriptor::prefetch_record(table + u64::from(next_k) * 32);
@@ -8613,10 +8638,10 @@ impl State {
                     let k = at as u32 * 64 + both.trailing_zeros();
                     both &= both - 1;
                     if both != 0 {
-                        prefetch_owed(built, at as u32 * 64 + both.trailing_zeros());
+                        prefetch_owed(&self.seen, built, at as u32 * 64 + both.trailing_zeros());
                         let next2 = both & (both - 1);
                         if next2 != 0 {
-                            prefetch_owed(built, at as u32 * 64 + next2.trailing_zeros());
+                            prefetch_owed(&self.seen, built, at as u32 * 64 + next2.trailing_zeros());
                         }
                     }
                     work(self, built, k)?;
@@ -8634,10 +8659,10 @@ impl State {
                     let k = at as u32 * 64 + both.trailing_zeros();
                     both &= both - 1;
                     if both != 0 {
-                        prefetch_owed(built, at as u32 * 64 + both.trailing_zeros());
+                        prefetch_owed(&self.seen, built, at as u32 * 64 + both.trailing_zeros());
                         let next2 = both & (both - 1);
                         if next2 != 0 {
-                            prefetch_owed(built, at as u32 * 64 + next2.trailing_zeros());
+                            prefetch_owed(&self.seen, built, at as u32 * 64 + next2.trailing_zeros());
                         }
                     }
                     work(self, built, k)?;

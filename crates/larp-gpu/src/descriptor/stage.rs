@@ -1478,14 +1478,17 @@ pub(crate) fn prefetch_slot(words: &[u64; 4]) {
 
 /// Second-stage non-faulting prefetch for the `*const Kept` pointer stored
 /// inside a `TABLE` / `PLACED_TABLE` [`KeyView`] slot warmed by [`prefetch_slot`].
+/// Also returns the numbered staging slot (`numbered(key as u32)`) from the
+/// same 16-byte `KeyView` cache line so callers can prefetch `Seen::flags[n]`
+/// ahead of `Seen::named_ready_opt` without extra cache-line traffic.
 #[inline(always)]
-pub(crate) fn prefetch_kept(words: &[u64; 4]) {
+pub(crate) fn prefetch_kept(words: &[u64; 4]) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         let w0 = words[0];
         if (w0 as u32) != super::VIEW_TAG {
-            return;
+            return None;
         }
         let i = (w0 >> 32) as u32;
         let w1 = words[1];
@@ -1501,17 +1504,23 @@ pub(crate) fn prefetch_kept(words: &[u64; 4]) {
             }
         } else {
             None
-        };
-        if let Some(slot) = slot {
-            let p = slot.view.load(Relaxed);
-            if !p.is_null() {
-                // SAFETY: `_mm_prefetch` is non-faulting on any address.
-                unsafe { _mm_prefetch(p.cast::<i8>(), _MM_HINT_T0) };
-            }
+        }?;
+        let p = slot.view.load(Relaxed);
+        if !p.is_null() {
+            // SAFETY: `_mm_prefetch` is non-faulting on any address.
+            unsafe { _mm_prefetch(p.cast::<i8>(), _MM_HINT_T0) };
         }
+        let key = slot.key.load(Relaxed);
+        if key != 0 {
+            return numbered(key as u32);
+        }
+        None
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = words;
+    {
+        let _ = words;
+        None
+    }
 }
 
 /// [`quick`] plus the verified table slot or carried slot that answered,

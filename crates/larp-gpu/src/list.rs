@@ -2036,9 +2036,11 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
+#[cfg(feature = "diagnostics")]
 pub(crate) const RECORDING_SHARDS: usize = 32;
 
 /// Recording threads use separate counter shards while the report drains them.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn recording_shard() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -2583,9 +2585,13 @@ mod state {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn count_draw() {
-    LIST_COUNTERS[recording_shard()].draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let slot = my_list_counter_shard();
+    slot.draws.store(
+        slot.draws.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2740,36 +2746,72 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[inline]
+#[inline(always)]
 fn count_dispatch() {
-    LIST_COUNTERS[recording_shard()].dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let slot = my_list_counter_shard();
+    slot.dispatches.store(
+        slot.dispatches.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
-/// Cache-line padded per-thread draw/dispatch counters so `larp-list-*` and
-/// recording threads never bounce a shared `DRAWS`/`DISPATCHES` cache line.
+/// Cache-line padded per-thread draw/dispatch counter slot. Each thread owns
+/// its own slot as sole writer, so `count_draw` / `count_dispatch` emit a
+/// 1-cycle plain `incq` instead of a 20-cycle `LOCK INCQ` on every command-list
+/// draw, dispatch, or `ExecuteIndirect`, while `take_counts` computes exact
+/// deltas against the previous total.
 #[repr(align(64))]
 struct ListCounterShard {
     draws: std::sync::atomic::AtomicU64,
     dispatches: std::sync::atomic::AtomicU64,
 }
 
-static LIST_COUNTERS: [ListCounterShard; RECORDING_SHARDS] = [const {
-    ListCounterShard {
+static LIST_COUNTERS: std::sync::Mutex<Vec<&'static ListCounterShard>> = std::sync::Mutex::new(Vec::new());
+static PREV_LIST_COUNTS: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+
+#[cold]
+#[inline(never)]
+fn alloc_list_counter_shard() -> &'static ListCounterShard {
+    let shard: &'static ListCounterShard = Box::leak(Box::new(ListCounterShard {
         draws: std::sync::atomic::AtomicU64::new(0),
         dispatches: std::sync::atomic::AtomicU64::new(0),
+    }));
+    LIST_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()).push(shard);
+    shard
+}
+
+#[inline(always)]
+fn my_list_counter_shard() -> &'static ListCounterShard {
+    thread_local! {
+        static SLOT: std::cell::Cell<*const ListCounterShard> = const { std::cell::Cell::new(std::ptr::null()) };
     }
-}; RECORDING_SHARDS];
+    let ptr = SLOT.with(|c| {
+        let p = c.get();
+        if !p.is_null() {
+            p
+        } else {
+            let shard = alloc_list_counter_shard() as *const ListCounterShard;
+            c.set(shard);
+            shard
+        }
+    });
+    // SAFETY: `alloc_list_counter_shard` leaks a `'static` `ListCounterShard`.
+    unsafe { &*ptr }
+}
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let (mut draws, mut dispatches) = (0u64, 0u64);
-    for shard in &LIST_COUNTERS {
-        draws = draws.wrapping_add(shard.draws.swap(0, Relaxed));
-        dispatches = dispatches.wrapping_add(shard.dispatches.swap(0, Relaxed));
+    for shard in LIST_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        draws = draws.wrapping_add(shard.draws.load(Relaxed));
+        dispatches = dispatches.wrapping_add(shard.dispatches.load(Relaxed));
     }
-    (draws, dispatches)
+    let mut prev = PREV_LIST_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let delta = (draws.wrapping_sub(prev.0), dispatches.wrapping_sub(prev.1));
+    *prev = (draws, dispatches);
+    delta
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when

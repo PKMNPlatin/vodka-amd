@@ -2130,36 +2130,53 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        // A mip handle where the address was: the view of the handle's
-        // texture (`crate::mips`; the title's view writers call it directly).
-        if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
-            crate::mips::view_of(&resource, &desc, handle, true);
-            return;
-        }
-        // Buffer SRVs (`D3D12_RESOURCE_DIMENSION_BUFFER == 1`) are never
-        // managed by `texevents` (`takes` and `left` both bail on `r[0] == 1`).
-        if resource[0] == 1 {
-            if handle == 0 {
-                return;
-            }
-            let desc = normalize_placed_desc(false, &desc);
-            placed_buffer_record(handle, false, &resource, &desc);
-            return;
-        }
-        let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
-        // A texture of `crate::texevents`: its levels go up now, and the
-        // slot is made after their copy, at the next submission.
-        if crate::texevents::takes(&view) {
-            crate::texevents::placed(&view);
-            if handle != 0 {
-                event_record(handle, view);
-            }
-            return;
-        }
-        crate::texevents::left(&view);
-        placed_record(handle, view);
+    if resource.is_null() || desc.is_null() {
+        return;
     }
+    // SAFETY: non-null pointers from the title's placed-view creation call.
+    let (res0, addr) = unsafe {
+        let rp = resource as *const u32;
+        let dp = desc as *const u32;
+        let r0 = rp.read_unaligned();
+        let lo = dp.add(10).read_unaligned();
+        let hi = dp.add(11).read_unaligned();
+        (r0, u64::from(lo) | u64::from(hi) << 32)
+    };
+    if crate::mips::is_handle(addr) {
+        let resource = unsafe { resource.read_unaligned() };
+        let desc = unsafe { desc.read_unaligned() };
+        crate::mips::view_of(&resource, &desc, handle, true);
+        return;
+    }
+    // Buffer SRVs (`D3D12_RESOURCE_DIMENSION_BUFFER == 1`) are never
+    // managed by `texevents` (`takes` and `left` both bail on `r[0] == 1`).
+    if res0 == 1 {
+        if handle == 0 {
+            return;
+        }
+        let resource = unsafe { resource.read_unaligned() };
+        let mut desc = unsafe { desc.read_unaligned() };
+        let used = placed_desc_used_words(false, desc[1]);
+        desc[used..10].fill(0);
+        desc[3] = 0;
+        desc[12..16].fill(0);
+        placed_buffer_record(handle, false, &resource, &desc);
+        return;
+    }
+    let resource = unsafe { resource.read_unaligned() };
+    let desc = unsafe { desc.read_unaligned() };
+    let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
+    // A texture of `crate::texevents`: its levels go up now, and the
+    // slot is made after their copy, at the next submission.
+    if crate::texevents::takes(&view) {
+        crate::texevents::placed(&view);
+        if handle != 0 {
+            event_record(handle, view);
+        }
+        return;
+    }
+    crate::texevents::left(&view);
+    placed_record(handle, view);
 }
 
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
