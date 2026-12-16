@@ -589,18 +589,22 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
-    /// True when `user_data` has `1..=64` dwords and `t.host.user_data` writes
+    /// True when `user_data` has `1..=64` dwords and `user_data_ops` writes
     /// every index `0..dwords`, so `State::bind` can skip zero-filling the
     /// stack buffer before populating it.
     pub(crate) user_data_dense: bool,
+    /// Copy of `t.host.user_data` kept directly on `Stage` so `State::bind`
+    /// avoids chasing `Stage -> Translated -> Vec` on every draw.
+    pub(crate) user_data_ops: Box<[larp_shader::emit::UserData]>,
     /// Root parameters of its root views: (title root parameter, ours).
-    pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// Up to 2 CBV/UAV entries stored inline (same 24 B footprint as `Vec`).
+    pub(crate) root_cbvs: smallvec::SmallVec<[(u8, u32); 2]>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Pre-classified root SRV operations mirroring `root_srvs` for `State::bind`
     /// (up to 4 ops stored inline in `Stage`, avoiding a heap pointer chase).
     pub(crate) root_srv_ops: smallvec::SmallVec<[RootSrv; 4]>,
     /// Root UAVs: one-view tables.
-    pub(crate) root_uavs: Vec<(u8, u32)>,
+    pub(crate) root_uavs: smallvec::SmallVec<[(u8, u32); 2]>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -676,11 +680,13 @@ pub(crate) struct TablePlan {
     pub(crate) named: Vec<Option<larp_shader::ResourceType>>,
     /// The entries it names, a bit each (entry k: bit k % 64 of word
     /// k / 64): what a bind tests a list's owed entries against.
-    pub(crate) named_bits: Vec<u64>,
+    /// Up to 128 table slots stored inline (same 24 B footprint as `Vec`,
+    /// keeping `TablePlan` compact while avoiding a heap chase in `Built::ready_for`).
+    pub(crate) named_bits: smallvec::SmallVec<[u64; 2]>,
     /// The entries whose dword the shader takes as a view's slot alone
     /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64).
     /// At the others a buffer view's bytes may be named by their place.
-    pub(crate) slot_bits: Vec<u64>,
+    pub(crate) slot_bits: smallvec::SmallVec<[u64; 2]>,
     pub(crate) half_dwords: Vec<u32>,
     /// Its used-resource entries.
     pub(crate) used: Vec<larp_shader::UsedResource>,
@@ -742,7 +748,7 @@ impl Plan {
                     }
                     named[k].get_or_insert(u.kind);
                 }
-                let mut named_bits = vec![0u64; named.len().div_ceil(64)];
+                let mut named_bits = smallvec::smallvec![0u64; named.len().div_ceil(64)];
                 for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
                     named_bits[k / 64] |= 1 << (k % 64);
                 }
@@ -759,7 +765,7 @@ impl Plan {
                     halves,
                     half_dwords,
                     slot_bits: {
-                        let mut bits = Vec::new();
+                        let mut bits = smallvec::SmallVec::new();
                         for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
@@ -897,8 +903,9 @@ pub(crate) struct HostPipeline {
     /// geometry stage (`rect_list_gs`), zero-GS vertex expansion
     /// (`ExpandTriangles`), or CPU fallback (`None`).
     pub(crate) rects: RectMode,
-    /// Its shaders, for reports of slow submissions.
-    pub(crate) name: Arc<str>,
+    /// Its shaders, for reports of slow submissions (leaked once per cached pipeline
+    /// so `HostList::used_pipeline` avoids cross-thread `Arc<str>` refcount contention).
+    pub(crate) name: &'static str,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1079,10 +1086,11 @@ impl HostPipeline {
                     shader: shader.clone(),
                     user_data: hoisted_user_data[k],
                     user_data_dense,
-                    root_cbvs: Vec::new(),
+                    user_data_ops: t.user_data.as_slice().into(),
+                    root_cbvs: smallvec::SmallVec::new(),
                     root_srvs: Vec::new(),
                     root_srv_ops: smallvec::SmallVec::new(),
-                    root_uavs: Vec::new(),
+                    root_uavs: smallvec::SmallVec::new(),
                     walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                     heap_structures: !stage_fallback && !lists && crate::shader_replace::heap_structures(&shader.hash),
@@ -1100,11 +1108,16 @@ impl HostPipeline {
                     stage.user_data = Some((params.len() as u32, dwords));
                     params.push(user_data_param(dwords, visibility));
                 }
-                for (slots, kind, out) in [
-                    (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage.root_cbvs),
-                    (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut stage.root_srvs),
-                    (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut stage.root_uavs),
+                for (slots, kind, out_kind) in [
+                    (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, 0u8),
+                    (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, 1u8),
+                    (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, 2u8),
                 ] {
+                    let mut push_out = |entry: (u8, u32)| match out_kind {
+                        0 => stage.root_cbvs.push(entry),
+                        1 => stage.root_srvs.push(entry),
+                        _ => stage.root_uavs.push(entry),
+                    };
                     for &slot in slots {
                         let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                         let tabled = if uav {
@@ -1133,7 +1146,7 @@ impl HostPipeline {
                                 OffsetInDescriptorsFromTableStart: 0,
                             }));
                             let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                            out.push((slot, params.len() as u32));
+                            push_out((slot, params.len() as u32));
                             params.push(D3D12_ROOT_PARAMETER1 {
                                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1148,12 +1161,12 @@ impl HostPipeline {
                         }
                         if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && both_use_sys_srv(slot) {
                             if let Some(&(_, param)) = shared_sys_srvs.iter().find(|&&(s, _)| s == slot) {
-                                out.push((slot, param));
+                                push_out((slot, param));
                                 continue;
                             }
                             let param = params.len() as u32;
                             shared_sys_srvs.push((slot, param));
-                            out.push((slot, param));
+                            push_out((slot, param));
                             let sys_flags = if slot == larp_shader::emit::SLOT_MEMORY {
                                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
                             } else {
@@ -1189,7 +1202,7 @@ impl HostPipeline {
                         } else {
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
                         };
-                        out.push((slot, params.len() as u32));
+                        push_out((slot, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: kind,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1384,7 +1397,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
-                name: format!("{shaders:?}").into(),
+                name: Box::leak(format!("{shaders:?}").into_boxed_str()),
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -1469,7 +1482,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
-                name: format!("{shaders:?}").into(),
+                name: Box::leak(format!("{shaders:?}").into_boxed_str()),
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -1633,7 +1646,7 @@ impl HostPipeline {
             pso_unk,
             root_unk,
             stages: bound,
-            name: format!("{shaders:?}").into(),
+            name: Box::leak(format!("{shaders:?}").into_boxed_str()),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
             input_ranges,

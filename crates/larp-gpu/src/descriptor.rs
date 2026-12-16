@@ -868,9 +868,9 @@ impl ShapeCache {
     }
 
     #[inline(always)]
-    fn get_table(&self) -> Option<&mut [ShapeSet; SHAPE_NUMBERS_SETS]> {
+    fn get_table(&self) -> Option<&[ShapeSet; SHAPE_NUMBERS_SETS]> {
         // SAFETY: thread-local, never re-entered across `shape_at` or callers.
-        unsafe { (*self.0.get()).as_deref_mut() }
+        unsafe { (*self.0.get()).as_deref() }
     }
 
     #[inline(always)]
@@ -888,7 +888,7 @@ impl ShapeCache {
 
 thread_local! {
     /// The numbers of the shapes the thread named last, 4-way set-associative
-    /// tag cache (one 64-byte cache line per set, 32 KiB total per thread).
+    /// tag cache (one 64-byte cache line per set, 8 KiB total per thread).
     static SHAPE_NUMBERS: ShapeCache = const { ShapeCache::new() };
 }
 
@@ -902,23 +902,12 @@ fn shape_cached(shape: &Shape, h: u64) -> Option<u32> {
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     let known = SHAPE_NUMBERS.with(|kept| {
         let table = kept.get_table()?;
-        let s = &mut table[set];
-        let n0 = s.numbers[0];
-        if n0 != 0 && s.hashes[0] == h {
-            let n = n0 - 1;
-            if shape_at(n as usize).is_some_and(|stored| stored == shape) {
-                return Some(n);
-            }
-        }
-        for w in 1..4 {
+        let s = &table[set];
+        for w in 0..4 {
             let num_plus_one = s.numbers[w];
             if num_plus_one != 0 && s.hashes[w] == h {
                 let n = num_plus_one - 1;
                 if shape_at(n as usize).is_some_and(|stored| stored == shape) {
-                    s.hashes.copy_within(0..w, 1);
-                    s.numbers.copy_within(0..w, 1);
-                    s.hashes[0] = h;
-                    s.numbers[0] = num_plus_one;
                     return Some(n);
                 }
             }
@@ -1541,8 +1530,17 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
+            let record = [VIEW_TAG, i, generation, a, b, c, d, e];
             // SAFETY: the handle is a view's descriptor slot, 32 bytes.
-            unsafe { (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, a, b, c, d, e]) };
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if handle & 31 == 0 {
+                unsafe {
+                    let v: core::arch::x86_64::__m256i = std::mem::transmute(record);
+                    core::arch::x86_64::_mm256_store_si256(handle as *mut core::arch::x86_64::__m256i, v);
+                }
+                return;
+            }
+            unsafe { (handle as *mut [u32; 8]).write_unaligned(record) };
         }
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
@@ -1615,11 +1613,11 @@ impl Drop for Writing {
 /// is done ([`Stripe`]). Holds no lock; nothing is to be waited for while
 /// a guard is held.
 pub(crate) fn writing(handle: u64) -> Writing {
-    use std::sync::atomic::{Ordering, fence};
+    use std::sync::atomic::Ordering;
     let stripe = stripe(handle);
-    stripe.fetch_add(1, Ordering::Relaxed);
-    // The count is seen before any of the record's words.
-    fence(Ordering::Release);
+    // `AcqRel` orders the writer-count increment before any following record
+    // stores without emitting a separate standalone fence on x86-64.
+    stripe.fetch_add(1, Ordering::AcqRel);
     Writing(stripe)
 }
 

@@ -2655,7 +2655,8 @@ pub(crate) struct HostList {
     /// The pipelines the list binds, for reports of slow submissions.
     /// Stored as `Vec<Arc<str>>` (deduplicated lazily on slow/crash logs) to
     /// avoid `BTreeSet<String>` balancing and heap allocation on pipeline switches.
-    pipelines: Mutex<Vec<std::sync::Arc<str>>>,
+    /// Pipelines bound during this list (leaked static names, zero atomic refcount traffic).
+    pipelines: Mutex<Vec<&'static str>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -13398,19 +13399,20 @@ impl HostList {
         !self.has_dirty(DIRTY_NAMED) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds (zero-alloc `Arc<str>` push; callers
-    /// deduplicate per list via `State::noted_pipelines`).
-    pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
+    /// Notes a pipeline the list binds (plain `&'static str` push with no
+    /// cross-thread `Arc` refcount bouncing; callers deduplicate per list via
+    /// `State::noted_pipelines`).
+    pub(crate) fn used_pipeline(&self, name: &'static str) {
         self.mark_dirty(DIRTY_PIPELINES);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::clone(name));
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(name);
     }
 
     /// Notes a static layer pipeline label on the list.
     pub(crate) fn used_pipeline_static(&self, name: &'static str) {
         self.mark_dirty(DIRTY_PIPELINES);
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.iter().any(|s| s.as_ref() == name) {
-            pipelines.push(std::sync::Arc::from(name));
+        if !pipelines.iter().any(|&s| s == name) {
+            pipelines.push(name);
         }
     }
 
