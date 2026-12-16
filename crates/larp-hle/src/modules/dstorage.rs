@@ -689,6 +689,10 @@ thread_local! {
     /// The bytes of the merged read this worker is serving: the file object, where they start
     /// in it, and the bytes ([`run_merged`], [`read_from`]).
     static SPAN: std::cell::RefCell<Option<(usize, u64, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+    /// Warm reusable buffer backing `SPAN` (retained up to `scratch::RETAIN_CAP`)
+    /// so `run_merged` stops allocating, zeroing, and minor-faulting fresh multi-MiB
+    /// `Vec<u8>`s on every merged DirectStorage batch.
+    static SPAN_IDLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A worker: runs the next read (or merged contiguous run) of the most deserving queue.
@@ -789,10 +793,35 @@ fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
         let start = first.offset;
         let len = (last.offset + u64::from(last.source_size)).saturating_sub(start) as usize;
         if len > 0 {
-            let mut span = vec![0u8; len];
+            let mut span = SPAN_IDLE.with_borrow_mut(|idle| {
+                if len <= scratch::RETAIN_CAP {
+                    std::mem::take(idle)
+                } else {
+                    Vec::new()
+                }
+            });
+            if span.len() < len {
+                let target_cap = if len <= scratch::RETAIN_CAP {
+                    len.next_power_of_two().min(scratch::RETAIN_CAP)
+                } else {
+                    len
+                };
+                if span.capacity() < target_cap {
+                    span.reserve_exact(target_cap - span.len());
+                }
+                span.resize(len, 0);
+            } else {
+                span.truncate(len);
+            }
             let probe = Request { offset: start, source_size: len as u32, ..**first };
             if read_from(&probe, &mut span).is_ok() {
                 SPAN.set(Some((first.source as usize, start, span)));
+            } else if span.capacity() <= scratch::RETAIN_CAP {
+                SPAN_IDLE.with_borrow_mut(|idle| {
+                    if span.capacity() > idle.capacity() {
+                        *idle = span;
+                    }
+                });
             }
         }
     }
@@ -821,7 +850,15 @@ fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
         job.request.release_file();
         finish_job(scheduler, job, result.map(drop));
     }
-    SPAN.set(None);
+    if let Some((_, _, span)) = SPAN.take()
+        && span.capacity() <= scratch::RETAIN_CAP
+    {
+        SPAN_IDLE.with_borrow_mut(|idle| {
+            if span.capacity() > idle.capacity() {
+                *idle = span;
+            }
+        });
+    }
 }
 
 impl Lanes {

@@ -47,10 +47,11 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Default maximum queued calls before the title thread waits for room.
-/// Kept tight (4 calls ≈ 2 submissions + signals) so `Host::submit` overlaps
-/// title recording without letting multi-frame backlogs accumulate into huge
-/// present-drain hitches (`LARP_SUBMIT_AHEAD_MAX=1..=64` overrides).
-const DEFAULT_MAX_QUEUED: usize = 4;
+/// Kept bounded (16 calls ≈ 8 submissions + signals, ~20-25% of one GTA VI
+/// frame's ~38 submissions + ~33 signals) so `Host::submit` overlaps title
+/// recording without stalling title-main on a full queue or letting multi-frame
+/// backlogs accumulate into present-drain hitches (`LARP_SUBMIT_AHEAD_MAX=1..=64`).
+const DEFAULT_MAX_QUEUED: usize = 16;
 const MOST_QUEUED: usize = 64;
 
 fn max_queued() -> usize {
