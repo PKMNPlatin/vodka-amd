@@ -1559,12 +1559,12 @@ struct Built {
     /// slot of the table.
     owed: u32,
     lasts_mask: u8,
-    /// True if any slot recorded in `bytes` is `>= 64`, forcing the slice walk
+    /// True if any slot recorded in `bytes` is `>= 128`, forcing the slice walk
     /// in `Reads::needs_byte_views_built`.
     bytes_has_hi: bool,
-    /// Bitmask of slots `< 64` currently present in `bytes` for O(1) overlap
-    /// tests against `TablePlan::slot_bits[0] & TablePlan::named_bits[0]`.
-    bytes_mask: u64,
+    /// Bitmask of slots `< 128` currently present in `bytes` for O(1) overlap
+    /// tests against `TablePlan::slot_bits` and `TablePlan::named_bits`.
+    bytes_mask: [u64; 2],
     owing: Vec<u64>,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
@@ -1652,15 +1652,20 @@ impl Reads<'_> {
             return false;
         }
         if !built.bytes_has_hi {
-            let mask = built.bytes_mask & slot_bits[0];
-            if mask == 0 {
+            let m0 = built.bytes_mask[0] & slot_bits[0];
+            let m1 = built.bytes_mask[1] & slot_bits.get(1).copied().unwrap_or(0);
+            if (m0 | m1) == 0 {
                 return false;
             }
-            if self.bits.first().is_some_and(|&w| w & mask != 0) {
+            let b0 = self.bits.first().copied().unwrap_or(0);
+            let b1 = self.bits.get(1).copied().unwrap_or(0);
+            if ((b0 & m0) | (b1 & m1)) != 0 {
                 return true;
             }
             return !self.picks.is_empty()
-                && self.picks.iter().any(|&k| k < 64 && (mask & (1u64 << k)) != 0);
+                && self.picks.iter().any(|&k| {
+                    k < 128 && (if k < 64 { m0 & (1u64 << k) } else { m1 & (1u64 << (k - 64)) }) != 0
+                });
         }
         self.needs_byte_views(&built.bytes)
     }
@@ -1776,7 +1781,7 @@ impl Built {
     #[inline(always)]
     fn clear_bytes(&mut self) {
         self.bytes.clear();
-        self.bytes_mask = 0;
+        self.bytes_mask = [0; 2];
         self.bytes_has_hi = false;
     }
 
@@ -1784,7 +1789,9 @@ impl Built {
     fn push_bytes(&mut self, k: u32) {
         self.bytes.push(k);
         if k < 64 {
-            self.bytes_mask |= 1u64 << k;
+            self.bytes_mask[0] |= 1u64 << k;
+        } else if k < 128 {
+            self.bytes_mask[1] |= 1u64 << (k - 64);
         } else {
             self.bytes_has_hi = true;
         }
@@ -1808,7 +1815,7 @@ impl Built {
         self.prior = false;
         self.owed = 0;
         self.lasts_mask = 0;
-        self.bytes_mask = 0;
+        self.bytes_mask = [0; 2];
         self.bytes_has_hi = false;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
@@ -2650,14 +2657,15 @@ fn table_constants(
     {
         return Ok(Some(at));
     }
-    if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
+    let owned_status = crate::regions::owned_status(address as usize, size as usize);
+    if (owned_status == crate::regions::OwnedStatus::Full || crate::pieces::holds(address, u64::from(size)))
         && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)?
         && shadow.owned()
         && let Some(at) = on_card(shadow, 3)
     {
         return Ok(Some(at));
     }
-    if crate::regions::touches_owned(address as usize, size as usize) {
+    if owned_status != crate::regions::OwnedStatus::None {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
     let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
@@ -2672,10 +2680,10 @@ fn table_constants(
 /// The most answers a [`DirectMemo`] holds in its overflow victim map: at one
 /// more it is emptied.
 const DIRECT_MEMO_MOST: usize = 1 << 12;
-/// 2-way set-associative cache in front of [`DirectMemo::at`]: 256 sets ×
-/// 2 ways × 32 B = 16 KiB (one 64-byte cache line per set), eliminating overflow
-/// spills into `HashMap` across dense draw lists after `Seen::cache` was removed.
-const DIRECT_FAST_SETS: usize = 256;
+/// 2-way set-associative cache in front of [`DirectMemo::at`]: 128 sets ×
+/// 2 ways × 32 B = 8 KiB (one 64-byte cache line per set), staying comfortably
+/// inside Zen 3's 32 KiB L1D alongside `Built`/`Seen`/`HostList`.
+const DIRECT_FAST_SETS: usize = 128;
 /// Sentinel GPU virtual address encoding `None` inside 8 bytes (D3D12 GPU
 /// virtual addresses are never `u64::MAX`).
 const DIRECT_NONE_GPU: u64 = u64::MAX;
@@ -5696,7 +5704,22 @@ impl State {
         } else {
             None
         };
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                if !stage.user_data_ops.is_empty() {
+                    _mm_prefetch(stage.user_data_ops.as_ptr() as *const i8, _MM_HINT_T0);
+                }
+                if !stage.root_srv_ops.is_empty() {
+                    _mm_prefetch(stage.root_srv_ops.as_ptr() as *const i8, _MM_HINT_T0);
+                }
+                if stage_idx + 1 < p.stages.len() {
+                    _mm_prefetch(std::ptr::from_ref(&p.stages[stage_idx + 1]) as *const i8, _MM_HINT_T0);
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = stage_idx;
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -8506,6 +8529,11 @@ impl State {
             let mut lasts_mask = 0u8;
             built.found.clear();
             let n_entries = built.entries.len();
+            // Compact bitset recording entries where `from_before` holds and
+            // `built.records[i] == rec && rec != [0; 4]`, computed ONCE during
+            // transient capture instead of comparing `[u64; 4]` three times per entry.
+            let mut same_bits: smallvec::SmallVec<[u64; 2]> = smallvec::SmallVec::new();
+            let mut have_same_bits = false;
             // Batch-capture transient tables (>= 2 entries) into `snapshot.entries`
             // with primed `prefetch_record` lookahead (and `prefetch_slot` on fresh
             // builds) so title-RAM descriptor loads overlap with `KeyView` fetches.
@@ -8526,6 +8554,10 @@ impl State {
                 snapshot.entries.clear();
                 snapshot.entries.reserve(n_entries);
                 let entries = &built.entries;
+                if from_before {
+                    same_bits.resize(n_entries.div_ceil(64), 0);
+                    have_same_bits = true;
+                }
                 for p in 0..n_entries.min(6) {
                     let pk = entries[p] & tablefill::INDEX;
                     if pk < in_heap {
@@ -8541,7 +8573,17 @@ impl State {
                     }
                     let k = entries[i] & tablefill::INDEX;
                     let rec = table_record(table, in_heap, k);
-                    if !from_before || built.records[i][0] != rec[0] || built.records[i] != rec {
+                    if from_before {
+                        let old = built.records[i];
+                        let eq = ((old[0] ^ rec[0]) | (old[1] ^ rec[1]) | (old[2] ^ rec[2]) | (old[3] ^ rec[3])) == 0;
+                        if eq {
+                            if (rec[0] | rec[1] | rec[2] | rec[3]) != 0 {
+                                same_bits[i >> 6] |= 1u64 << (i & 63);
+                            }
+                        } else {
+                            crate::descriptor::stage::prefetch_slot(&rec);
+                        }
+                    } else {
                         crate::descriptor::stage::prefetch_slot(&rec);
                     }
                     snapshot.entries.push(rec);
@@ -8549,7 +8591,7 @@ impl State {
                 transient_captured = true;
                 let entries = snapshot.entries.as_slice();
                 for p in 0..n_entries.min(3) {
-                    if !from_before || built.records[p][0] != entries[p][0] || built.records[p] != entries[p] {
+                    if !have_same_bits || (same_bits[p >> 6] & (1u64 << (p & 63))) == 0 {
                         if let Some(n) = crate::descriptor::stage::prefetch_kept(&entries[p]) {
                             self.seen.prefetch(n);
                         }
@@ -8565,12 +8607,10 @@ impl State {
                         crate::descriptor::stage::prefetch_slot(&entries[i + 6]);
                     }
                     if i + 3 < n_entries {
-                        let next_rec = &entries[i + 3];
-                        if !from_before
-                            || built.records[i + 3][0] != next_rec[0]
-                            || built.records[i + 3] != *next_rec
-                        {
-                            if let Some(n) = crate::descriptor::stage::prefetch_kept(next_rec) {
+                        let j = i + 3;
+                        let unchanged = have_same_bits && (same_bits[j >> 6] & (1u64 << (j & 63))) != 0;
+                        if !unchanged {
+                            if let Some(n) = crate::descriptor::stage::prefetch_kept(&entries[j]) {
                                 self.seen.prefetch(n);
                             }
                         }
@@ -8583,11 +8623,15 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before
-                    && built.records[i][0] == record[0]
-                    && built.records[i] == record
-                    && record != [0; 4])
-                    .then(|| built.before[i]);
+                let before = if have_same_bits {
+                    ((same_bits[i >> 6] & (1u64 << (i & 63))) != 0).then(|| built.before[i])
+                } else {
+                    (from_before
+                        && built.records[i][0] == record[0]
+                        && built.records[i] == record
+                        && record != [0; 4])
+                        .then(|| built.before[i])
+                };
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -8791,17 +8835,21 @@ impl State {
         if !has_found {
             for at in 0..built.owing.len().min(reads.bits.len()) {
                 let mut both = built.owing[at] & reads.bits[at];
-                while both != 0 {
-                    let k = at as u32 * 64 + both.trailing_zeros();
-                    both &= both - 1;
-                    if both != 0 {
-                        prefetch_owed(&self.seen, built, at as u32 * 64 + both.trailing_zeros());
+                if both != 0 {
+                    let base_k = at as u32 * 64;
+                    let after0 = both & (both - 1);
+                    if after0 != 0 {
+                        prefetch_owed(&self.seen, built, base_k + after0.trailing_zeros());
+                    }
+                    while both != 0 {
+                        let k = base_k + both.trailing_zeros();
+                        both &= both - 1;
                         let next2 = both & (both - 1);
                         if next2 != 0 {
-                            prefetch_owed(&self.seen, built, at as u32 * 64 + next2.trailing_zeros());
+                            prefetch_owed(&self.seen, built, base_k + next2.trailing_zeros());
                         }
+                        work(self, built, k)?;
                     }
-                    work(self, built, k)?;
                 }
             }
             for &k in reads.picks {
@@ -8812,17 +8860,21 @@ impl State {
         } else {
             for at in 0..built.owing.len().min(reads.bits.len()) {
                 let mut both = built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0);
-                while both != 0 {
-                    let k = at as u32 * 64 + both.trailing_zeros();
-                    both &= both - 1;
-                    if both != 0 {
-                        prefetch_owed(&self.seen, built, at as u32 * 64 + both.trailing_zeros());
+                if both != 0 {
+                    let base_k = at as u32 * 64;
+                    let after0 = both & (both - 1);
+                    if after0 != 0 {
+                        prefetch_owed(&self.seen, built, base_k + after0.trailing_zeros());
+                    }
+                    while both != 0 {
+                        let k = base_k + both.trailing_zeros();
+                        both &= both - 1;
                         let next2 = both & (both - 1);
                         if next2 != 0 {
-                            prefetch_owed(&self.seen, built, at as u32 * 64 + next2.trailing_zeros());
+                            prefetch_owed(&self.seen, built, base_k + next2.trailing_zeros());
                         }
+                        work(self, built, k)?;
                     }
-                    work(self, built, k)?;
                 }
             }
             for &k in reads.picks {
@@ -10523,8 +10575,14 @@ impl Built {
         if !self.found.is_empty() {
             return false;
         }
-        if self.owing.len() == 1 && reads.bits.len() == 1 && reads.picks.is_empty() {
-            return (self.owing[0] & reads.bits[0]) == 0;
+        let n = self.owing.len().min(reads.bits.len());
+        if reads.picks.is_empty() {
+            if n == 1 {
+                return (self.owing[0] & reads.bits[0]) == 0;
+            }
+            if n == 2 {
+                return ((self.owing[0] & reads.bits[0]) | (self.owing[1] & reads.bits[1])) == 0;
+            }
         }
         self.owing.iter().zip(reads.bits).all(|(&owed, &named)| owed & named == 0)
             && reads.picks.iter().all(|&k| !self.owes(k))

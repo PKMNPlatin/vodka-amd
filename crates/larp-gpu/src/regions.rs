@@ -337,6 +337,17 @@ struct OwnedIndex {
     fast: OwnedFast,
 }
 
+/// Result of checking `[at, at + len)` against GPU-owned regions in one lookup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnedStatus {
+    /// No byte of `[at, at + len)` lies in a GPU-owned region.
+    None,
+    /// Some (but not all) bytes overlap a GPU-owned region.
+    Partial,
+    /// The entire range `[at, at + len)` lies inside one GPU-owned region.
+    Full,
+}
+
 impl OwnedIndex {
     const fn new() -> Self {
         Self {
@@ -389,6 +400,39 @@ impl OwnedIndex {
             }
         }
         meeting(&self.read().map, at, end).next().is_some()
+    }
+
+    #[inline]
+    fn owned_status(&self, at: usize, len: usize) -> OwnedStatus {
+        let end = at.saturating_add(len.max(1));
+        if let Some(snap) = self.fast.snapshot() {
+            if (snap.pool_count == 1 && snap.pool_min <= at && end <= snap.pool_max)
+                || (snap.taken_count == 1 && snap.taken_min <= at && end <= snap.taken_max)
+            {
+                return OwnedStatus::Full;
+            }
+            let maybe_pool = snap.pool_count > 0 && snap.pool_min < end && at < snap.pool_max;
+            let maybe_taken = snap.taken_count > 0 && snap.taken_min < end && at < snap.taken_max;
+            if !maybe_pool && !maybe_taken {
+                return OwnedStatus::None;
+            }
+            if (snap.pool_count == 1 && maybe_pool && !maybe_taken)
+                || (snap.taken_count == 1 && maybe_taken && !maybe_pool)
+            {
+                return OwnedStatus::Partial;
+            }
+        }
+        let guard = self.read();
+        match guard.map.range(..end).next_back() {
+            Some((&s, &(e, _))) if e > at => {
+                if s <= at && end <= e {
+                    OwnedStatus::Full
+                } else {
+                    OwnedStatus::Partial
+                }
+            }
+            _ => OwnedStatus::None,
+        }
     }
 
     #[inline]
@@ -911,6 +955,14 @@ pub(crate) fn owned(at: usize, len: usize) -> bool {
 #[inline]
 pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
     OWNED.touches_owned(at, len)
+}
+
+/// Whether `[at, at + len)` is unowned, partially owned, or fully owned by the
+/// GPU, resolved in one lock/BTreeMap probe instead of calling `owned` +
+/// `touches_owned` back-to-back.
+#[inline]
+pub(crate) fn owned_status(at: usize, len: usize) -> OwnedStatus {
+    OWNED.owned_status(at, len)
 }
 
 /// Whether any of `[at, at + len)` lies in a taken buffer
