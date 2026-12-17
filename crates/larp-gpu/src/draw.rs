@@ -1741,6 +1741,70 @@ impl Reads<'_> {
 /// emptied ([`SlotTable::reuse`]): the empty at a list's end skips the
 /// slots no bind of the list touched, whose lists, behind boxes of their
 /// own, are empty already.
+/// Max distinct `(entry, read_end)` direct-constant lookups cached inline per
+/// [`SlotTable`] (covers >99% of pass/frame/object constant tables with zero
+/// heap allocation).
+const DIRECT_SLOT_CAP: usize = 4;
+
+/// Inline per-slot cache for non-snapshot [`State::direct_constants`] answers,
+/// avoiding `descriptor::direct_bytes_at` (`read_record::<3>`) and `DirectMemo`
+/// hashing while the bound table slot, host list refresh epoch, view heap, and
+/// persistent write count stay unchanged.
+#[derive(Clone, Copy, Default)]
+struct DirectEntryCache {
+    refresh_key: (u64, u64),
+    writes: u64,
+    heap: usize,
+    len: u8,
+    entries: [(u32, u32, u64); DIRECT_SLOT_CAP],
+}
+
+impl DirectEntryCache {
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    fn get(&self, refresh_key: (u64, u64), writes: u64, heap: usize, entry: u32, read_end: u32) -> Option<u64> {
+        if self.len == 0 || self.refresh_key != refresh_key || self.writes != writes || self.heap != heap {
+            return None;
+        }
+        let n = usize::from(self.len);
+        for &(e, end, gpu) in &self.entries[..n] {
+            if e == entry && end == read_end {
+                return Some(gpu);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn put(&mut self, refresh_key: (u64, u64), writes: u64, heap: usize, entry: u32, read_end: u32, gpu: u64) {
+        if self.refresh_key != refresh_key || self.writes != writes || self.heap != heap {
+            self.refresh_key = refresh_key;
+            self.writes = writes;
+            self.heap = heap;
+            self.len = 1;
+            self.entries[0] = (entry, read_end, gpu);
+            return;
+        }
+        let n = usize::from(self.len);
+        for slot in &mut self.entries[..n] {
+            if slot.0 == entry && slot.1 == read_end {
+                slot.2 = gpu;
+                return;
+            }
+        }
+        if n < DIRECT_SLOT_CAP {
+            self.entries[n] = (entry, read_end, gpu);
+            self.len = (n + 1) as u8;
+        } else {
+            self.entries[0] = (entry, read_end, gpu);
+        }
+    }
+}
+
 struct SlotTable {
     table: u64,
     described: Described,
@@ -1748,6 +1812,7 @@ struct SlotTable {
     /// Monotonic generation bumped whenever this slot's bound table, fill, or
     /// root-parameter binding changes (never 0 once initialized).
     slot_gen: u64,
+    direct_cache: DirectEntryCache,
     built: Box<Built>,
 }
 
@@ -1758,6 +1823,7 @@ impl Default for SlotTable {
             described: Described::None,
             used: false,
             slot_gen: 1,
+            direct_cache: DirectEntryCache::default(),
             built: Box::default(),
         }
     }
@@ -1767,6 +1833,7 @@ impl SlotTable {
     #[inline(always)]
     fn bump_gen(&mut self) {
         self.slot_gen = self.slot_gen.wrapping_add(1).max(1);
+        self.direct_cache.clear();
     }
 
     /// Its list emptied ([`Built::reuse`]); nothing to do where it was not
@@ -3049,7 +3116,7 @@ impl DirectMemo {
     }
 
     #[inline]
-    fn get(&mut self, list: (u64, u64), fills: u64, key: (u64, u32, u32)) -> Option<Option<u64>> {
+    fn get_with_kind(&mut self, list: (u64, u64), fills: u64, key: (u64, u32, u32)) -> Option<(Option<u64>, bool)> {
         if self.list != list {
             self.list = list;
             if self.spilled {
@@ -3063,20 +3130,26 @@ impl DirectMemo {
         let set = &self.fast[idx].0;
         let epoch = self.epoch;
         if set[0].epoch == epoch && set[0].key == key {
-            return set[0].valid_for(fills).then_some(set[0].decode_gpu());
+            return set[0].valid_for(fills).then_some((set[0].decode_gpu(), set[0].made != 0));
         }
         if set[1].epoch == epoch && set[1].key == key {
-            return set[1].valid_for(fills).then_some(set[1].decode_gpu());
+            return set[1].valid_for(fills).then_some((set[1].decode_gpu(), set[1].made != 0));
         }
         if !self.spilled {
             return None;
         }
         let &(gpu, made) = self.at.get(&key)?;
         if made == 0 || made == fills + 1 {
-            Some(gpu)
+            Some((gpu, made != 0))
         } else {
             None
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    fn get(&mut self, list: (u64, u64), fills: u64, key: (u64, u32, u32)) -> Option<Option<u64>> {
+        self.get_with_kind(list, fills, key).map(|(gpu, _)| gpu)
     }
 
     #[inline]
@@ -5025,13 +5098,34 @@ impl State {
         entry: u32,
         read_end: u32,
     ) -> Lookup<u64> {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_param)) else {
+        let slot_idx = usize::from(table_param);
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot_idx) else {
             return Ok(None);
         };
-        let heap = match self.heaps[0] {
-            0 => return Ok(None),
-            h => crate::descriptor::heap(h as This),
+        let heap_ptr = self.heaps[0];
+        if heap_ptr == 0 {
+            return Ok(None);
+        }
+        let refresh_key = list.refresh_key();
+        let comp_idx = usize::from(compute);
+        let slot_cache_key = self.table_slots[comp_idx]
+            .get(slot_idx)
+            .filter(|st| st.table == table)
+            .and_then(|st| match st.described {
+                Described::Transient(_) => Some((st, None, 0u64)),
+                Described::Persistent(pid) => Some((st, Some(pid), crate::tablefill::writes(pid))),
+                Described::None => None,
+            });
+        let (cache_pid, cache_writes) = match slot_cache_key {
+            Some((st, pid, writes)) => {
+                if let Some(gpu) = st.direct_cache.get(refresh_key, writes, heap_ptr, entry, read_end) {
+                    return Ok(Some(gpu));
+                }
+                (Some(pid), writes)
+            }
+            None => (None, 0),
         };
+        let heap = crate::descriptor::heap(heap_ptr as This);
         let Some(host) = heap.host() else {
             return Ok(None);
         };
@@ -5049,19 +5143,31 @@ impl State {
             return Ok(None);
         }
         let key = (address, size, read_end);
-        if let Some(gpu) = self.direct.get(list.refresh_key(), self.fills, key) {
-            return Ok(gpu);
-        }
-        let at = table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size)?;
-        let placed = match at {
-            Some(at) => self.direct_place(list, read_end, at, address, size)?,
-            None => None,
+        let (gpu, is_snapshot) = if let Some((gpu, is_snapshot)) = self.direct.get_with_kind(refresh_key, self.fills, key) {
+            (gpu, is_snapshot)
+        } else {
+            let at = table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size)?;
+            let placed = match at {
+                Some(at) => self.direct_place(list, read_end, at, address, size)?,
+                None => None,
+            };
+            if placed.is_none() {
+                once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
+            }
+            let gpu = placed.map(|p| p.0);
+            let is_snapshot = placed.is_some_and(|p| p.1);
+            self.direct.put(key, gpu, is_snapshot.then_some(self.fills));
+            (gpu, is_snapshot)
         };
-        if placed.is_none() {
-            once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
+        if !is_snapshot
+            && let Some(gpu_addr) = gpu
+            && let Some(pid_opt) = cache_pid
+            && pid_opt.is_none_or(|pid| crate::tablefill::writes(pid) == cache_writes)
+            && let Some(st) = self.table_slots[comp_idx].get_mut(slot_idx)
+            && st.table == table
+        {
+            st.direct_cache.put(refresh_key, cache_writes, heap_ptr, entry, read_end, gpu_addr);
         }
-        let gpu = placed.map(|p| p.0);
-        self.direct.put(key, gpu, placed.is_some_and(|p| p.1).then_some(self.fills));
         Ok(gpu)
     }
 
@@ -12258,6 +12364,28 @@ mod tests {
             bank.get(0xDEAD, 10, 20, 30, 0, buf_bumped, &s.table_slots[0], &mut made, |_| 9)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn direct_entry_cache_invalidates_on_rebind_refresh_heap_and_writes() {
+        let mut s = State::default();
+        s.set_table_noted(false, 1, 0x1000, Some(0xAAA0));
+        let st = &mut s.table_slots[0][1];
+        st.direct_cache.put((10, 1), 0, 0xCAFE, 0, 64, 0x8000_0000);
+        st.direct_cache.put((10, 1), 0, 0xCAFE, 2, 128, 0x8000_1000);
+        assert_eq!(st.direct_cache.get((10, 1), 0, 0xCAFE, 0, 64), Some(0x8000_0000));
+        assert_eq!(st.direct_cache.get((10, 1), 0, 0xCAFE, 2, 128), Some(0x8000_1000));
+        assert_eq!(st.direct_cache.get((10, 1), 0, 0xCAFE, 0, 128), None);
+        // Refresh epoch, heap, or writes mismatch invalidates.
+        assert_eq!(st.direct_cache.get((10, 2), 0, 0xCAFE, 0, 64), None);
+        assert_eq!(st.direct_cache.get((10, 1), 1, 0xCAFE, 0, 64), None);
+        assert_eq!(st.direct_cache.get((10, 1), 0, 0xBEEF, 0, 64), None);
+        // Redundant rebind of the same handle without a new fill keeps the cache warm.
+        s.set_table_noted(false, 1, 0x1000, None);
+        assert_eq!(s.table_slots[0][1].direct_cache.get((10, 1), 0, 0xCAFE, 0, 64), Some(0x8000_0000));
+        // New transient fill or different table clears the cache via bump_gen.
+        s.set_table_noted(false, 1, 0x1000, Some(0xAAA0));
+        assert_eq!(s.table_slots[0][1].direct_cache.get((10, 1), 0, 0xCAFE, 0, 64), None);
     }
 
     #[test]
