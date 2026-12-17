@@ -4139,6 +4139,7 @@ unsafe fn occl_rasterize_binned_tris_avx2(
     let x_base_4 = _mm_add_ps(tx_4, _mm_setr_ps(0.0, 0.5, 0.0, 0.5));
     let y_neg_4 = _mm_sub_ps(_mm_setr_ps(-0.0, -0.0, -0.5, -0.5), ty_4);
     let sub_x_lo = _mm_add_ps(tx_4, _mm_setr_ps(0.0, 8.0, 16.0, 24.0));
+    let sub_x_mid = _mm_add_ps(tx_4, _mm_setr_ps(4.0, 12.0, 20.0, 28.0));
     let sub_x_hi = _mm_add_ps(tx_4, _mm_setr_ps(8.0, 16.0, 24.0, 32.0));
     let sub_y_lo = _mm_add_ps(ty_4, _mm_setr_ps(0.0, 6.0, 12.0, 18.0));
     let sub_y_hi = _mm_add_ps(ty_4, _mm_setr_ps(6.0, 12.0, 18.0, 24.0));
@@ -4152,6 +4153,9 @@ unsafe fn occl_rasterize_binned_tris_avx2(
     let step_67 = _mm256_setr_ps(6.0, 6.0, 6.0, 6.0, 7.0, 7.0, 7.0, 7.0);
 
     let sign_mask = _mm_set1_ps(-0.0f32);
+    let zero_4 = _mm_setzero_ps();
+    let half_4 = _mm_set1_ps(0.5f32);
+    let one_half_4 = _mm_set1_ps(1.5f32);
     let eight_4 = _mm_set1_ps(8.0f32);
     let six_4 = _mm_set1_ps(6.0f32);
 
@@ -4286,34 +4290,32 @@ unsafe fn occl_rasterize_binned_tris_avx2(
             }
 
             let neg_a_256 = _mm256_set_m128(neg_a, neg_a);
-            let tri_min_x = _mm_cvtss_f32(min_x4);
-            let tri_max_x = _mm_cvtss_f32(max_x4);
-            let tri_min_y = _mm_cvtss_f32(min_y4);
-            let tri_max_y = _mm_cvtss_f32(max_y4);
+            // Precompute all 4 sub-tile row bounds and left/right half-column masks
+            // once per triangle in 4-lane SSE (no saturating `f32 as usize` casts
+            // or per-sub-tile float comparisons inside `while active != 0`).
+            let rs_f = _mm_min_ps(_mm_max_ps(_mm_sub_ps(min_y4, sub_y_lo), zero_4), six_4);
+            let re_ok = _mm_cmpgt_ps(_mm_add_ps(max_y4, half_4), sub_y_lo);
+            let re_f = _mm_and_ps(
+                re_ok,
+                _mm_min_ps(_mm_max_ps(_mm_sub_ps(_mm_add_ps(max_y4, one_half_4), sub_y_lo), zero_4), six_4),
+            );
+            let r_starts: [i32; 4] = std::mem::transmute(_mm_cvttps_epi32(rs_f));
+            let r_ends: [i32; 4] = std::mem::transmute(_mm_cvttps_epi32(re_f));
+            let left_cols = _mm_movemask_ps(_mm_cmplt_ps(min_x4, sub_x_mid)) as u32;
+            let right_cols = _mm_movemask_ps(_mm_cmpgt_ps(_mm_add_ps(max_x4, half_4), sub_x_mid)) as u32;
 
             while active != 0 {
                 let sub = active.trailing_zeros() as usize;
                 active &= active - 1;
                 let sx = sub & 3;
                 let sy = sub >> 2;
-                let sub_x_rel = (sx * 8) as f32;
-                let sub_y_rel = (sy * 6) as f32;
-                let sub_y_world = ty + sub_y_rel;
-
-                // Conservative row range with >= 0.5-quad (= 1 sub-pixel) margin.
-                let r_start = if tri_min_y <= sub_y_world {
-                    0usize
-                } else {
-                    ((tri_min_y - sub_y_world) as usize).min(6)
-                };
-                let r_end = if tri_max_y + 0.5 <= sub_y_world {
-                    0usize
-                } else {
-                    ((tri_max_y + 1.5 - sub_y_world) as usize).min(6)
-                };
+                let r_start = *r_starts.get_unchecked(sy) as usize;
+                let r_end = *r_ends.get_unchecked(sy) as usize;
                 if r_start >= r_end {
                     continue;
                 }
+                let sub_x_rel = (sx * 8) as f32;
+                let sub_y_rel = (sy * 6) as f32;
 
                 let sub_base = _mm_fnmadd_ps(
                     a_vec,
@@ -4322,9 +4324,8 @@ unsafe fn occl_rasterize_binned_tris_avx2(
                 );
                 let sub_base_256 = _mm256_set_m128(sub_base, sub_base);
                 let sub_zbuf = zbuf.add(sy * 768 + sx * 32);
-                let sub_x_world = tx + sub_x_rel;
 
-                if tri_min_x < sub_x_world + 4.0 {
+                if (left_cols >> sx) & 1 != 0 {
                     occl_raster_half_subtile(
                         sub_base_256,
                         neg_a_256,
@@ -4336,7 +4337,7 @@ unsafe fn occl_rasterize_binned_tris_avx2(
                         sub_zbuf,
                     );
                 }
-                if tri_max_x + 0.5 > sub_x_world + 4.0 {
+                if (right_cols >> sx) & 1 != 0 {
                     occl_raster_half_subtile(
                         sub_base_256,
                         neg_a_256,
