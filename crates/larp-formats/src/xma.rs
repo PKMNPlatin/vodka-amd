@@ -322,23 +322,65 @@ struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     end: usize,
+    cache: u64,
+    valid: u32,
 }
 
-impl Bits<'_> {
+impl<'a> Bits<'a> {
     #[inline(always)]
-    fn peek32(&self) -> u32 {
+    fn new(data: &'a [u8], end: usize) -> Self {
+        let mut b = Self {
+            data,
+            pos: 0,
+            end,
+            cache: 0,
+            valid: 0,
+        };
+        b.refill();
+        b
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_tail(&mut self) {
+        let byte = self.pos >> 3;
+        let bit = self.pos & 7;
+        let mut v = 0u64;
+        for i in 0..8 {
+            v = (v << 8) | (*self.data.get(byte + i).unwrap_or(&0) as u64);
+        }
+        self.cache = v << bit;
+        self.valid = 64 - bit as u32;
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
         let byte = self.pos >> 3;
         let bit = self.pos & 7;
         if byte + 8 <= self.data.len() {
             // SAFETY: `byte + 8 <= self.data.len()` guarantees 8 readable bytes.
             let raw = unsafe { self.data.as_ptr().add(byte).cast::<[u8; 8]>().read_unaligned() };
-            return ((u64::from_be_bytes(raw) << bit) >> 32) as u32;
+            self.cache = u64::from_be_bytes(raw) << bit;
+            self.valid = 64 - bit as u32;
+        } else {
+            self.refill_tail();
         }
-        let mut v = 0u64;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
+    }
+
+    #[inline(always)]
+    fn peek32(&mut self) -> u32 {
+        if self.valid < 32 {
+            self.refill();
         }
-        (v << (24 + bit) >> 32) as u32
+        (self.cache >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        debug_assert!(n <= 32 && n <= self.valid);
+        self.pos += n as usize;
+        self.cache <<= n;
+        self.valid -= n;
     }
 
     #[inline(always)]
@@ -347,13 +389,20 @@ impl Bits<'_> {
             return 0;
         }
         let v = self.peek32() >> (32 - n);
-        self.pos += n as usize;
+        self.consume(n);
         v
     }
 
     #[inline(always)]
     fn bit(&mut self) -> bool {
-        self.read(1) != 0
+        if self.valid == 0 {
+            self.refill();
+        }
+        let b = (self.cache as i64) < 0;
+        self.pos += 1;
+        self.cache <<= 1;
+        self.valid -= 1;
+        b
     }
 
     #[inline(always)]
@@ -460,7 +509,7 @@ impl Vlc {
             let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
             e = self.sub[base + idx];
         }
-        bits.pos += (e >> 24) as usize;
+        bits.consume(e >> 24);
         (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
     }
 }
@@ -934,11 +983,7 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
-        let mut b = Bits {
-            data,
-            pos: 0,
-            end: bits,
-        };
+        let mut b = Bits::new(data, bits);
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
@@ -947,11 +992,7 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        append_pcm_i16(&self.ch, self.channels, FRAME_SAMPLES, out);
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
@@ -961,11 +1002,7 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        append_pcm_i16(&self.ch, self.channels, FRAME_SAMPLES / 2, out);
         self.reset();
     }
 
@@ -1474,6 +1511,116 @@ fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn append_pcm_mono_avx2(src: &[f32], dst: *mut i16) {
+    use core::arch::x86_64::{
+        _CMP_ORD_Q, _mm256_and_ps, _mm256_cmp_ps, _mm256_cvtps_epi32, _mm256_loadu_ps,
+        _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_packs_epi32,
+        _mm256_permute4x64_epi64, _mm256_set1_ps, _mm256_storeu_si256,
+    };
+    let scale = _mm256_set1_ps(32768.0);
+    let lo = _mm256_set1_ps(-32768.0);
+    let hi = _mm256_set1_ps(32767.0);
+    let src_p = src.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= src.len() {
+        // SAFETY: caller guarantees `dst` has room for `src.len()` elements.
+        unsafe {
+            let a = _mm256_loadu_ps(src_p.add(i));
+            let b = _mm256_loadu_ps(src_p.add(i + 8));
+            let a_ord = _mm256_cmp_ps::<_CMP_ORD_Q>(a, a);
+            let b_ord = _mm256_cmp_ps::<_CMP_ORD_Q>(b, b);
+            let a_clamped = _mm256_max_ps(_mm256_min_ps(_mm256_and_ps(a_ord, _mm256_mul_ps(a, scale)), hi), lo);
+            let b_clamped = _mm256_max_ps(_mm256_min_ps(_mm256_and_ps(b_ord, _mm256_mul_ps(b, scale)), hi), lo);
+            let ai = _mm256_cvtps_epi32(a_clamped);
+            let bi = _mm256_cvtps_epi32(b_clamped);
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(ai, bi));
+            _mm256_storeu_si256(dst.add(i).cast(), packed);
+        }
+        i += 16;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn append_pcm_stereo_avx2(left: &[f32], right: &[f32], dst: *mut i16) {
+    use core::arch::x86_64::{
+        _CMP_ORD_Q, _mm256_and_ps, _mm256_cmp_ps, _mm256_cvtps_epi32, _mm256_loadu_ps,
+        _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_packs_epi32, _mm256_set1_ps,
+        _mm256_storeu_si256, _mm256_unpackhi_epi32, _mm256_unpacklo_epi32,
+    };
+    let scale = _mm256_set1_ps(32768.0);
+    let lo = _mm256_set1_ps(-32768.0);
+    let hi = _mm256_set1_ps(32767.0);
+    let lp = left.as_ptr();
+    let rp = right.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= left.len() {
+        // SAFETY: caller guarantees `right.len() >= left.len()` and `dst` holds `2 * left.len()`.
+        unsafe {
+            let l = _mm256_loadu_ps(lp.add(i));
+            let r = _mm256_loadu_ps(rp.add(i));
+            let l_ord = _mm256_cmp_ps::<_CMP_ORD_Q>(l, l);
+            let r_ord = _mm256_cmp_ps::<_CMP_ORD_Q>(r, r);
+            let l_clamped = _mm256_max_ps(_mm256_min_ps(_mm256_and_ps(l_ord, _mm256_mul_ps(l, scale)), hi), lo);
+            let r_clamped = _mm256_max_ps(_mm256_min_ps(_mm256_and_ps(r_ord, _mm256_mul_ps(r, scale)), hi), lo);
+            let li = _mm256_cvtps_epi32(l_clamped);
+            let ri = _mm256_cvtps_epi32(r_clamped);
+            let lo_lr = _mm256_unpacklo_epi32(li, ri);
+            let hi_lr = _mm256_unpackhi_epi32(li, ri);
+            // `packs_epi32` interleaves `[lo_lr[0..4], hi_lr[0..4] | lo_lr[4..8], hi_lr[4..8]]`,
+            // which is already exact stereo order `L0,R0,L1,R1,L2,R2,L3,R3,L4,R4,L5,R5,L6,R6,L7,R7`.
+            let packed = _mm256_packs_epi32(lo_lr, hi_lr);
+            _mm256_storeu_si256(dst.add(i * 2).cast(), packed);
+        }
+        i += 8;
+    }
+}
+
+fn append_pcm_i16(ch: &[Channel], channels: usize, frames: usize, out: &mut Vec<i16>) {
+    let total = frames * channels;
+    out.reserve(total);
+    #[cfg(target_arch = "x86_64")]
+    if frames.is_multiple_of(16) && matches!(channels, 1 | 2) {
+        #[cfg(target_feature = "avx2")]
+        let has_avx2 = true;
+        #[cfg(not(target_feature = "avx2"))]
+        let has_avx2 = {
+            static DETECTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            match DETECTED.load(std::sync::atomic::Ordering::Relaxed) {
+                2 => true,
+                1 => false,
+                _ => {
+                    let ok = std::arch::is_x86_feature_detected!("avx2");
+                    DETECTED.store(if ok { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                    ok
+                }
+            }
+        };
+        if has_avx2 {
+            let base = out.len();
+            // SAFETY: `out.reserve(total)` allocated `base + total` elements and the AVX2
+            // kernels initialize every `i16` in `base..base + total`.
+            unsafe {
+                let dst = out.as_mut_ptr().add(base);
+                if channels == 1 {
+                    append_pcm_mono_avx2(&ch[0].out[..frames], dst);
+                } else {
+                    append_pcm_stereo_avx2(&ch[0].out[..frames], &ch[1].out[..frames], dst);
+                }
+                out.set_len(base + total);
+            }
+            return;
+        }
+    }
+    for i in 0..frames {
+        for c in ch.iter().take(channels) {
+            out.push(to_i16(c.out[i]));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1708,11 +1855,7 @@ mod tests {
     #[test]
     fn frame_bit_reader_reads_msb_first_and_zeros_past_the_end() {
         let data = [0b1010_0101, 0xc3, 0xff];
-        let mut b = Bits {
-            data: &data,
-            pos: 0,
-            end: 24,
-        };
+        let mut b = Bits::new(&data, 24);
         assert_eq!(b.read(0), 0);
         assert!(b.bit());
         assert_eq!(b.read(3), 0b010);
@@ -1731,11 +1874,7 @@ mod tests {
             ([0xd5, 0x79, 0xbd, 0xe0, 0], 0xabcdef, 27),
             ([0xff, 0xff, 0xff, 0xff, 0xc0], 0x7fff_ffff, 34),
         ] {
-            let mut b = Bits {
-                data: &bytes,
-                pos: 0,
-                end: 40,
-            };
+            let mut b = Bits::new(&bytes, 40);
             assert_eq!(large_value(&mut b), value);
             assert_eq!(b.consumed(), used);
         }
@@ -1753,11 +1892,7 @@ mod tests {
                 // The code, then ones: a longer code must not be taken for it.
                 let word = code as u32 | (u32::MAX >> 1 >> (len - 1));
                 let bytes = word.to_be_bytes();
-                let mut b = Bits {
-                    data: &bytes,
-                    pos: 0,
-                    end: 32,
-                };
+                let mut b = Bits::new(&bytes, 32);
                 assert_eq!(vlc.read(&mut b), symbol, "{name}: code {code:#x}/{len}");
                 assert_eq!(
                     b.consumed(),
@@ -1881,5 +2016,34 @@ mod tests {
             [log2(0), log2(1), log2(2), log2(511), log2(512)],
             [0, 0, 1, 8, 9]
         );
+    }
+
+    #[test]
+    fn bulk_pcm_matches_scalar_mono_and_stereo() {
+        let mut ch = [Channel::new(), Channel::new()];
+        let samples = [
+            0.0, 1.0, -1.0, 1e9, -1e9, 0.25, -0.25, 0.5, -0.5, 1.5 / 32768.0, -1.5 / 32768.0,
+            f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.12345, -0.98765,
+        ];
+        for i in 0..32 {
+            ch[0].out[i] = samples[i % samples.len()];
+            ch[1].out[i] = samples[(i * 3 + 1) % samples.len()];
+        }
+        let mut mono = Vec::new();
+        append_pcm_i16(&ch, 1, 32, &mut mono);
+        assert_eq!(mono.len(), 32);
+        for i in 0..32 {
+            let expected = to_i16(ch[0].out[i]);
+            assert!((i32::from(mono[i]) - i32::from(expected)).abs() <= 1, "mono[{i}]");
+        }
+        let mut stereo = Vec::new();
+        append_pcm_i16(&ch, 2, 32, &mut stereo);
+        assert_eq!(stereo.len(), 64);
+        for i in 0..32 {
+            let el = to_i16(ch[0].out[i]);
+            let er = to_i16(ch[1].out[i]);
+            assert!((i32::from(stereo[2 * i]) - i32::from(el)).abs() <= 1, "stereo L[{i}]");
+            assert!((i32::from(stereo[2 * i + 1]) - i32::from(er)).abs() <= 1, "stereo R[{i}]");
+        }
     }
 }
