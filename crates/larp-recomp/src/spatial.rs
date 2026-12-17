@@ -3693,6 +3693,340 @@ extern "win64" fn recomp_occl_bin_raster_triangle(
     }
 }
 
+// ---------------------------------------------------------------------------
+// `OCCL_CullAndBinOcclMeshTriangles` (`+0x4dea280`, 1,310 B):
+// Computes 5-bit frustum clip outcodes for clip-space occluder mesh vertices,
+// culls offscreen/back-facing triangles, perspective-divides & bins unclipped
+// triangles directly into `OCCL_BinRasterTriangle`, and clips straddling
+// triangles against up to 5 frustum planes before binning.
+//
+// Improvements over original `+0x4dea280` + `+0x4dea7a0`:
+// - Replaces the 4 KiB `[u32; 4; 256]` stack outcode buffer + `__chkstk` call
+//   with a 256-byte `[u8; 256]` array computed 2 vertices at a time in AVX2.
+// - Replaces the 29-instruction 3×3 homogeneous determinant backface test
+//   (16 redundant `vbroadcastss` ops) with 6 scalar multiplies + 4 FMAs.
+// - Inlines `+0x4dea7a0`: replaces three 18-instruction 2-step Newton-Raphson
+//   `vrcpps` blocks (54 insns) with one 4-lane `vdivps` + direct Rust call to
+//   `occl_bin_raster_triangle_inner` (zero Win64 trampoline/XMM save overhead).
+
+pub const OCCL_CULL_AND_BIN_MESH_TRIS_RVA: usize = 0x4de_a280;
+pub(crate) const OCCL_CULL_AND_BIN_MESH_TRIS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0xb8, 0x58, 0x11, 0x00, 0x00, 0xe8, 0xaa, 0xce, 0x85, 0x00, 0x48, 0x29,
+];
+
+const OCCL_CLIP_MESH_NEAR_RVA: usize = 0x4de_b200;
+const OCCL_CLIP_MESH_LEFT_RVA: usize = 0x4de_a8e0;
+const OCCL_CLIP_MESH_RIGHT_RVA: usize = 0x4de_ab20;
+const OCCL_CLIP_MESH_TOP_RVA: usize = 0x4de_ad60;
+const OCCL_CLIP_MESH_BOTTOM_RVA: usize = 0x4de_afb0;
+
+type OcclMeshClipFn = unsafe extern "win64" fn(*const [f32; 4], i32, *mut [f32; 4], *const [f32; 4]) -> i32;
+
+/// Computes exact 5-bit frustum outcodes matching `+0x4dea310..+0x4dea370`:
+/// - bit `0x01`: `x <= -w`
+/// - bit `0x02`: `129.0 * w <= x`
+/// - bit `0x04`: `y <= -w`
+/// - bit `0x08`: `73.0 * w <= y`
+/// - bit `0x10`: `z <= 1e-4`
+#[inline]
+fn occl_mesh_vertex_outcode_scalar(v: [f32; 4]) -> u8 {
+    let w = v[3];
+    let mut code = 0u8;
+    if v[0] <= -w {
+        code |= 0x01;
+    }
+    if 129.0 * w <= v[0] {
+        code |= 0x02;
+    }
+    if v[1] <= -w {
+        code |= 0x04;
+    }
+    if 73.0 * w <= v[1] {
+        code |= 0x08;
+    }
+    if v[2] <= f32::from_bits(0x38d1_b717) {
+        code |= 0x10;
+    }
+    code
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn occl_mesh_compute_outcodes_avx2(verts: *const [f32; 4], count: usize, out: &mut [u8; 256]) {
+    use core::arch::x86_64::*;
+    let hi_mul = _mm256_setr_ps(129.0, 73.0, 0.0, 0.0, 129.0, 73.0, 0.0, 0.0);
+    let lo_mul = _mm256_setr_ps(-1.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0);
+    let near_z = _mm256_setr_ps(
+        0.0,
+        0.0,
+        f32::from_bits(0x38d1_b717),
+        0.0,
+        0.0,
+        0.0,
+        f32::from_bits(0x38d1_b717),
+        0.0,
+    );
+    let mut i = 0usize;
+    while i + 1 < count {
+        // SAFETY: `i + 1 < count <= 256` within `verts` and `out`.
+        unsafe {
+            let v = _mm256_loadu_ps(verts.add(i).cast());
+            let w = _mm256_permute_ps::<0xff>(v);
+            let hi_bound = _mm256_mul_ps(w, hi_mul);
+            let lo_bound = _mm256_add_ps(_mm256_mul_ps(w, lo_mul), near_z);
+            let hm = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(hi_bound, v)) as u32;
+            let lm = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(v, lo_bound)) as u32;
+            let c0 = (lm & 1) | ((lm & 2) << 1) | ((lm & 4) << 2) | ((hm & 1) << 1) | ((hm & 2) << 2);
+            let lm1 = lm >> 4;
+            let hm1 = hm >> 4;
+            let c1 = (lm1 & 1) | ((lm1 & 2) << 1) | ((lm1 & 4) << 2) | ((hm1 & 1) << 1) | ((hm1 & 2) << 2);
+            *out.get_unchecked_mut(i) = c0 as u8;
+            *out.get_unchecked_mut(i + 1) = c1 as u8;
+        }
+        i += 2;
+    }
+    if i < count {
+        unsafe {
+            *out.get_unchecked_mut(i) = occl_mesh_vertex_outcode_scalar(*verts.add(i));
+        }
+    }
+}
+
+/// Exact homogeneous 3×3 determinant backface check matching `+0x4dea457..+0x4dea4bd`.
+/// Returns `true` if triangle `(v0, v1, v2)` is front-facing (passes culling).
+#[inline(always)]
+fn occl_mesh_tri_front_facing(v0: [f32; 4], v1: [f32; 4], v2: [f32; 4]) -> bool {
+    let (x0, y0, w0) = (v0[0], v0[1], v0[3]);
+    let (x1, y1, w1) = (v1[0], v1[1], v1[3]);
+    let (x2, y2, w2) = (v2[0], v2[1], v2[3]);
+    let p0 = x0.mul_add(y1 * w2, (x1 * y2) * w0);
+    let det_a = y0.mul_add(x2 * w1, p0);
+    let q0 = y0.mul_add(x1 * w2, (x2 * y1) * w0);
+    let det_b = x0.mul_add(y2 * w1, q0);
+    det_a < det_b
+}
+
+/// Inline replacement for `+0x4dea7a0`: perspective-divides `(v0, v1, v2)` in
+/// one 4-lane `vdivps`, applies `depth_scale = *(binner + 0xcc)` to Z and adds
+/// `vp_offset = *(binner + 0x26910)`, then bins directly via
+/// [`occl_bin_raster_triangle_inner`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn occl_persp_and_bin_triangle_avx2(
+    binner: *mut u8,
+    v0: [f32; 4],
+    v1: [f32; 4],
+    v2: [f32; 4],
+    out_tris: *mut u8,
+    local_idx: i32,
+    base_idx: i32,
+    small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8,
+) -> u8 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let depth_scale = _mm_broadcast_ss(&*(binner.add(0xcc) as *const f32));
+        let vp_off = _mm_loadu_ps(binner.add(0x26910).cast());
+        let inv_w = _mm_div_ps(_mm_set1_ps(1.0), _mm_setr_ps(v0[3], v1[3], v2[3], 1.0));
+        let iw0 = _mm_permute_ps::<0x00>(inv_w);
+        let iw1 = _mm_permute_ps::<0x55>(inv_w);
+        let iw2 = _mm_permute_ps::<0xaa>(inv_w);
+
+        let a0 = _mm_loadu_ps(v0.as_ptr());
+        let a1 = _mm_loadu_ps(v1.as_ptr());
+        let a2 = _mm_loadu_ps(v2.as_ptr());
+
+        let s0 = _mm_add_ps(_mm_blend_ps::<0x4>(_mm_mul_ps(a0, iw0), _mm_mul_ps(a0, depth_scale)), vp_off);
+        let s1 = _mm_add_ps(_mm_blend_ps::<0x4>(_mm_mul_ps(a1, iw1), _mm_mul_ps(a1, depth_scale)), vp_off);
+        let s2 = _mm_add_ps(_mm_blend_ps::<0x4>(_mm_mul_ps(a2, iw2), _mm_mul_ps(a2, depth_scale)), vp_off);
+
+        let mut p0 = AlignedVec4([0.0; 4]);
+        let mut p1 = AlignedVec4([0.0; 4]);
+        let mut p2 = AlignedVec4([0.0; 4]);
+        _mm_store_ps(p0.0.as_mut_ptr(), s0);
+        _mm_store_ps(p1.0.as_mut_ptr(), s1);
+        _mm_store_ps(p2.0.as_mut_ptr(), s2);
+
+        occl_bin_raster_triangle_inner(
+            binner,
+            &p0.0,
+            &p1.0,
+            &p2.0,
+            out_tris,
+            local_idx,
+            base_idx,
+            small_tri_cb,
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn occl_cull_and_bin_mesh_tris_avx2(
+    base: usize,
+    binner: *mut u8,
+    verts: *const [f32; 4],
+    indices: *const u8,
+    num_indices: i32,
+    num_verts: i32,
+    out_tris: *mut u8,
+    base_idx: i32,
+) -> i32 {
+    if num_indices <= 0 {
+        return 0;
+    }
+    let mut codes = [0u8; 256];
+    let nv = (num_verts.max(0) as usize).min(256);
+    if nv > 0 {
+        unsafe { occl_mesh_compute_outcodes_avx2(verts, nv, &mut codes) };
+    }
+
+    let small_tri_cb: unsafe extern "win64" fn(*const [f32; 4]) -> u8 =
+        unsafe { std::mem::transmute(base + OCCL_SMALL_TRI_COVERAGE_FN_RVA) };
+    let clip_buf0 = unsafe { *(binner.add(0x26900) as *const *mut [f32; 4]) };
+    let mut clip_count: i32 = 0;
+    let mut clip_flags: u8 = 0;
+    let mut emitted: i32 = 0;
+
+    let n_idx = num_indices as usize;
+    let mut p = 0usize;
+    while p < n_idx {
+        unsafe {
+            let i0 = *indices.add(p) as usize;
+            let i1 = *indices.add(p + 1) as usize;
+            let i2 = *indices.add(p + 2) as usize;
+            let c0 = *codes.get_unchecked(i0);
+            let c1 = *codes.get_unchecked(i1);
+            let c2 = *codes.get_unchecked(i2);
+            if (c0 & c1 & c2) == 0 {
+                let v0 = *verts.add(i0);
+                let v1 = *verts.add(i1);
+                let v2 = *verts.add(i2);
+                if occl_mesh_tri_front_facing(v0, v1, v2) {
+                    let any = c0 | c1 | c2;
+                    if any == 0 {
+                        if emitted + base_idx <= 0x6ff {
+                            emitted += occl_persp_and_bin_triangle_avx2(
+                                binner,
+                                v0,
+                                v1,
+                                v2,
+                                out_tris,
+                                emitted,
+                                base_idx,
+                                small_tri_cb,
+                            ) as i32;
+                        }
+                    } else {
+                        if clip_count <= 0x2f4 {
+                            let dst = clip_buf0.add(clip_count as usize);
+                            dst.write(v0);
+                            dst.add(1).write(v1);
+                            dst.add(2).write(v2);
+                            clip_count += 3;
+                        }
+                        clip_flags |= any;
+                    }
+                }
+            }
+        }
+        p += 3;
+    }
+
+    if clip_count != 0 {
+        // Cold frustum-clipping post-pass ping-ponging `buf0` and `buf1`.
+        let mut src = clip_buf0;
+        let mut dst = unsafe { *(binner.add(0x26908) as *const *mut [f32; 4]) };
+        let mut cnt = clip_count;
+        let lo_plane = AlignedVec4([-1.0, -1.0, f32::from_bits(0x3a83_126f), -1.0]);
+        let hi_plane = AlignedVec4([129.0, 73.0, 0.0, 129.0]);
+
+        unsafe {
+            if (clip_flags & 0x10) != 0 {
+                let f: OcclMeshClipFn = std::mem::transmute(base + OCCL_CLIP_MESH_NEAR_RVA);
+                cnt = f(src, cnt, dst, &lo_plane.0);
+                std::mem::swap(&mut src, &mut dst);
+            }
+            if (clip_flags & 0x01) != 0 {
+                let f: OcclMeshClipFn = std::mem::transmute(base + OCCL_CLIP_MESH_LEFT_RVA);
+                cnt = f(src, cnt, dst, &lo_plane.0);
+                std::mem::swap(&mut src, &mut dst);
+            }
+            if (clip_flags & 0x02) != 0 {
+                let f: OcclMeshClipFn = std::mem::transmute(base + OCCL_CLIP_MESH_RIGHT_RVA);
+                cnt = f(src, cnt, dst, &hi_plane.0);
+                std::mem::swap(&mut src, &mut dst);
+            }
+            if (clip_flags & 0x04) != 0 {
+                let f: OcclMeshClipFn = std::mem::transmute(base + OCCL_CLIP_MESH_TOP_RVA);
+                cnt = f(src, cnt, dst, &lo_plane.0);
+                std::mem::swap(&mut src, &mut dst);
+            }
+            if (clip_flags & 0x08) != 0 {
+                let f: OcclMeshClipFn = std::mem::transmute(base + OCCL_CLIP_MESH_BOTTOM_RVA);
+                cnt = f(src, cnt, dst, &hi_plane.0);
+                std::mem::swap(&mut src, &mut dst);
+            }
+        }
+
+        if cnt > 0 && emitted + base_idx <= 0x6ff {
+            let mut k = 0usize;
+            let total = cnt as usize;
+            while k < total {
+                unsafe {
+                    let v0 = *src.add(k);
+                    let v1 = *src.add(k + 1);
+                    let v2 = *src.add(k + 2);
+                    emitted += occl_persp_and_bin_triangle_avx2(
+                        binner,
+                        v0,
+                        v1,
+                        v2,
+                        out_tris,
+                        emitted,
+                        base_idx,
+                        small_tri_cb,
+                    ) as i32;
+                }
+                k += 3;
+                if emitted + base_idx >= 0x700 {
+                    break;
+                }
+            }
+        }
+    }
+
+    emitted
+}
+
+/// Replacement for `OCCL_CullAndBinOcclMeshTriangles` (`+0x4dea280`, 1,310 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+extern "win64" fn recomp_occl_cull_and_bin_mesh_tris(
+    binner: *mut u8,
+    verts: *const [f32; 4],
+    indices: *const u8,
+    num_indices: i32,
+    num_verts: i32,
+    out_tris: *mut u8,
+    base_idx: i32,
+) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        occl_cull_and_bin_mesh_tris_avx2(base, binner, verts, indices, num_indices, num_verts, out_tris, base_idx)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (binner, verts, indices, num_indices, num_verts, out_tris, base_idx);
+        0
+    }
+}
+
 // ----------------------------------------------------------------------------
 // `JOB_WorkStealEntityVFuncLoop` (`+0x4eea9a0`, 205 B, 0.153% CPU).
 // ----------------------------------------------------------------------------
@@ -8084,6 +8418,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_occl_bin_raster_triangle as *const () as usize,
         },
         FunctionTarget {
+            name: "OCCL_CullAndBinOcclMeshTriangles",
+            offset: OCCL_CULL_AND_BIN_MESH_TRIS_RVA,
+            prologue: OCCL_CULL_AND_BIN_MESH_TRIS_PROLOGUE,
+            replacement: recomp_occl_cull_and_bin_mesh_tris as *const () as usize,
+        },
+        FunctionTarget {
             name: "JOB_WorkStealEntityVFuncLoop",
             offset: JOB_WORK_STEAL_ENTITY_VFUNC_RVA,
             prologue: JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE,
@@ -10604,5 +10944,59 @@ mod tests {
         assert!((out_max.0[0] - 10.0).abs() < 1e-5);
         assert!((out_max.0[1] - 13.0).abs() < 1e-5);
         assert!((out_max.0[2] - 10.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn occl_mesh_outcodes_and_backface_det_match_reference() {
+        let mut verts = [[0.0f32; 4]; 35];
+        let mut seed = 0xabcd_ef01_2345_6789u64;
+        let next_f = |s: &mut u64, lo: f32, hi: f32| -> f32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (((*s >> 32) as u32 & 0xffff) as f32 / 65535.0) * (hi - lo)
+        };
+        for v in &mut verts {
+            let w = next_f(&mut seed, 0.2, 5.0);
+            *v = [
+                next_f(&mut seed, -2.0 * w, 150.0 * w),
+                next_f(&mut seed, -2.0 * w, 90.0 * w),
+                next_f(&mut seed, -0.01, 2.0),
+                w,
+            ];
+        }
+        // Boundary vertices hitting every exact bit: 0x01, 0x02, 0x04, 0x08, 0x10.
+        verts[0] = [-2.0, 10.0, 1.0, 2.0]; // x <= -w -> 0x01
+        verts[1] = [258.0, 10.0, 1.0, 2.0]; // 129*w <= x -> 0x02
+        verts[2] = [10.0, -2.0, 1.0, 2.0]; // y <= -w -> 0x04
+        verts[3] = [10.0, 146.0, 1.0, 2.0]; // 73*w <= y -> 0x08
+        verts[4] = [10.0, 10.0, 1e-4, 2.0]; // z <= 1e-4 -> 0x10
+        verts[5] = [10.0, 10.0, 1.0, 2.0]; // strictly inside -> 0x00
+
+        let mut avx_codes = [0u8; 256];
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            unsafe { occl_mesh_compute_outcodes_avx2(verts.as_ptr(), verts.len(), &mut avx_codes) };
+            assert_eq!(avx_codes[0], 0x01);
+            assert_eq!(avx_codes[1], 0x02);
+            assert_eq!(avx_codes[2], 0x04);
+            assert_eq!(avx_codes[3], 0x08);
+            assert_eq!(avx_codes[4], 0x10);
+            assert_eq!(avx_codes[5], 0x00);
+            for i in 0..verts.len() {
+                assert_eq!(avx_codes[i], occl_mesh_vertex_outcode_scalar(verts[i]), "vertex {i}");
+            }
+        }
+
+        // Front-facing vs back-facing 3x3 determinant sign test (`w = 1`):
+        // v0=(0,0,1,1), v1=(0,1,1,1), v2=(1,0,1,1): det_a = 0, det_b = 1*1*1 = 1 -> 0 < 1 (front).
+        assert!(occl_mesh_tri_front_facing(
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0, 1.0],
+        ));
+        assert!(!occl_mesh_tri_front_facing(
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0, 1.0],
+        ));
     }
 }
