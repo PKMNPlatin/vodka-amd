@@ -1319,15 +1319,35 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 /// Monotonic counter for [`Structure::build_gen`].
 static BUILD_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Pending static BLAS destination keys awaiting compaction eligibility checks.
+/// Keeps `plan_static_compactions()` O(1) when steady-state frames have no newly
+/// built compactable static BLASes instead of walking the full `BTreeMap` on `Host::submit`.
+static COMPACT_PENDING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static COMPACT_PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn note_compact_pending(at: u64) {
+    let mut pending = COMPACT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.push(at);
+    COMPACT_PENDING_COUNT.store(pending.len(), Ordering::Release);
+}
+
 /// Maps `s` at `at`, returning any previous structure replaced so the caller
 /// can keep it alive until its command list finishes on the GPU.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
+    let track_compact = !s.top
+        && !s.updatable
+        && s.compactable
+        && s.lease.is_some()
+        && (s.compacted.is_some() || s.updated.is_some());
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Release);
+    }
+    if track_compact {
+        note_compact_pending(at);
     }
     old
 }
@@ -4171,6 +4191,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     let mut table_upload = None;
     let mut bound_table = None;
+    let mut cached_live: Option<Arc<Live>> = None;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -4186,8 +4207,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         else {
             continue;
         };
-        let live = live();
-        let Some(addresses) = instance_table(&mut table_upload, &live, |live| upload_instance_table(l, live)) else {
+        let live = cached_live.get_or_insert_with(live);
+        let Some(addresses) = instance_table(&mut table_upload, live, |live| upload_instance_table(l, live)) else {
             continue;
         };
         let (first, synchronize) = instances_prepared.push(array.at, passes);
@@ -5202,7 +5223,7 @@ const COMPACT_STATIC_MAX_BYTES: u64 = 16 << 20;
 const COMPACT_STATIC_MAX_COUNT: usize = 64;
 
 pub(crate) fn plan_static_compactions() -> Option<StaticCompactions> {
-    if !static_compact_enabled() || off() {
+    if !static_compact_enabled() || off() || COMPACT_PENDING_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
     static LOOKS: AtomicU64 = AtomicU64::new(0);
@@ -5212,17 +5233,28 @@ pub(crate) fn plan_static_compactions() -> Option<StaticCompactions> {
     if made().is_none() {
         return None;
     }
+    let mut keys = {
+        let mut pending = COMPACT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            COMPACT_PENDING_COUNT.store(0, Ordering::Release);
+            return None;
+        }
+        let drained = std::mem::take(&mut *pending);
+        COMPACT_PENDING_COUNT.store(0, Ordering::Release);
+        drained
+    };
+    keys.sort_unstable();
+    keys.dedup();
     let finished = crate::host::finished();
     let started = crate::host::started();
     let mut candidates: Vec<(u64, u64, u64, u64, ID3D12Resource)> = Vec::new();
+    let mut deferred: Vec<u64> = Vec::new();
     let mut budget = 0u64;
     {
         let m = map_read();
         let Some(m) = m.as_ref() else { return None };
-        for (&dest_key, s) in m {
-            if candidates.len() >= COMPACT_STATIC_MAX_COUNT || budget >= COMPACT_STATIC_MAX_BYTES {
-                break;
-            }
+        for dest_key in keys {
+            let Some(s) = m.get(&dest_key) else { continue };
             if s.top || s.updatable || !s.compactable || s.lease.is_none() {
                 continue;
             }
@@ -5230,7 +5262,25 @@ pub(crate) fn plan_static_compactions() -> Option<StaticCompactions> {
             if seen_at == u64::MAX {
                 continue;
             }
-            let Some(raw_compacted) = s.compacted_size() else { continue };
+            if candidates.len() >= COMPACT_STATIC_MAX_COUNT || budget >= COMPACT_STATIC_MAX_BYTES {
+                deferred.push(dest_key);
+                continue;
+            }
+            let Some(raw_compacted) = s.compacted_size() else {
+                // Only keep waiting if a post-build slot exists and is still unwritten (0).
+                let has_slot = s.updated.is_some() || s.compacted.is_some();
+                let written_too_big = [&s.updated, &s.compacted]
+                    .into_iter()
+                    .flatten()
+                    .map(Structure::qword)
+                    .any(|n| n > s.size);
+                if has_slot && !written_too_big {
+                    deferred.push(dest_key);
+                } else {
+                    s.compact_seen_at.store(u64::MAX, Ordering::Relaxed);
+                }
+                continue;
+            };
             let compacted = raw_compacted.max(256).next_multiple_of(256);
             if compacted + 1024 > s.size || compacted * 100 > s.size * 90 {
                 s.compact_seen_at.store(u64::MAX, Ordering::Relaxed);
@@ -5238,30 +5288,46 @@ pub(crate) fn plan_static_compactions() -> Option<StaticCompactions> {
             }
             if seen_at == 0 {
                 s.compact_seen_at.store(started.max(1), Ordering::Relaxed);
+                deferred.push(dest_key);
                 continue;
             }
             if finished < seen_at {
+                deferred.push(dest_key);
                 continue;
             }
             candidates.push((dest_key, s.gpu, s.size, compacted, s.resource.clone()));
             budget += s.size;
         }
     }
+    if !deferred.is_empty() {
+        let mut pending = COMPACT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend(deferred);
+        COMPACT_PENDING_COUNT.store(pending.len(), Ordering::Release);
+    }
     if candidates.is_empty() {
         return None;
     }
     let mut items = Vec::with_capacity(candidates.len());
     let mut keep_resources = Vec::with_capacity(candidates.len() * 2);
-    for (dest_key, src_gpu, src_size, compacted, src_res) in candidates {
-        let Some(new_lease) = Lease::take(compacted) else { break };
-        keep_resources.push(src_res);
+    let mut skipped_keys: Vec<u64> = Vec::new();
+    for (idx, (dest_key, src_gpu, src_size, compacted, src_res)) in candidates.iter().enumerate() {
+        let Some(new_lease) = Lease::take(*compacted) else {
+            skipped_keys.extend(candidates[idx..].iter().map(|c| c.0));
+            break;
+        };
+        keep_resources.push(src_res.clone());
         keep_resources.push(new_lease.resource.clone());
         items.push(StaticCompactItem {
-            dest_key,
-            src_gpu,
-            src_size,
+            dest_key: *dest_key,
+            src_gpu: *src_gpu,
+            src_size: *src_size,
             new_lease: Arc::new(new_lease),
         });
+    }
+    if !skipped_keys.is_empty() {
+        let mut pending = COMPACT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend(skipped_keys);
+        COMPACT_PENDING_COUNT.store(pending.len(), Ordering::Release);
     }
     if items.is_empty() {
         return None;
