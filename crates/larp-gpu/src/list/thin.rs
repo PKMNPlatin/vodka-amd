@@ -221,9 +221,11 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Recently retained COM object pointers for this recording (1 cache line,
+    /// zero collisions for up to 8 active objects such as `ExecuteIndirect`'s
+    /// signature + args + count buffers, pipelines, and descriptor heaps).
+    recent_refs: [usize; 8],
+    recent_next: u8,
     /// True once at least one chunk of the current recording has been handed off
     /// so subsequent chunks stream every [`CHUNK`] words.
     handed_any: bool,
@@ -244,19 +246,20 @@ impl Front {
     /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
     /// until this recording finishes translating or drops, preventing UAF on
     /// `larp-list-*` translator threads if the title frees the object early.
-    #[inline]
+    #[inline(always)]
     fn retain(&mut self, ptr: This) {
         if self.closed || self.recording.is_none() || ptr.is_null() {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if self.recent_refs.contains(&addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.recent_refs[usize::from(self.recent_next)] = addr;
+        self.recent_next = (self.recent_next + 1) & 7;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -276,7 +279,8 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
+        self.recent_refs = [0; 8];
+        self.recent_next = 0;
         self.handed_any = false;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
@@ -302,13 +306,21 @@ impl Front {
         if self.handed_any { CHUNK } else { chunk() }
     }
 
-    #[inline]
+    #[inline(always)]
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.words.push(op | (args.len() as u64) << 16);
-        self.words.extend_from_slice(args);
+        let extra = 1 + args.len();
+        self.words.reserve(extra);
+        let len = self.words.len();
+        // SAFETY: `reserve(extra)` guarantees `capacity >= len + extra`.
+        unsafe {
+            let dst = self.words.as_mut_ptr().add(len);
+            dst.write(op | (args.len() as u64) << 16);
+            std::ptr::copy_nonoverlapping(args.as_ptr(), dst.add(1), args.len());
+            self.words.set_len(len + extra);
+        }
         if self.words.len() >= self.chunk_limit() {
             self.hand_over();
         }
@@ -1988,14 +2000,36 @@ extern "system" fn copy_texture_region_x(
 
 /// Both translation and abandonment must skip complete payloads, including
 /// inline data that happens to look like an upload command.
-#[inline]
-fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
-    std::iter::from_fn(move || {
-        let (&header, rest) = stream.split_first()?;
-        let (args, next) = rest.split_at(((header >> 16) as usize).min(rest.len()));
-        stream = next;
-        Some((header & 0xffff, args))
-    })
+struct Commands<'a> {
+    ptr: *const u64,
+    end: *const u64,
+    _marker: std::marker::PhantomData<&'a [u64]>,
+}
+
+impl<'a> Iterator for Commands<'a> {
+    type Item = (u64, &'a [u64]);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.ptr >= self.end {
+            return None;
+        }
+        // SAFETY: `ptr < end` within the live `&'a [u64]` stream slice.
+        unsafe {
+            let header = *self.ptr;
+            let payload_ptr = self.ptr.add(1);
+            let rem = self.end.offset_from(payload_ptr) as usize;
+            let count = ((header >> 16) as usize).min(rem);
+            self.ptr = payload_ptr.add(count);
+            Some((header & 0xffff, std::slice::from_raw_parts(payload_ptr, count)))
+        }
+    }
+}
+
+#[inline(always)]
+fn commands(stream: &[u64]) -> Commands<'_> {
+    let range = stream.as_ptr_range();
+    Commands { ptr: range.start, end: range.end, _marker: std::marker::PhantomData }
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last
