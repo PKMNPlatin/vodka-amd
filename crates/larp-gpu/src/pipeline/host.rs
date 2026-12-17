@@ -732,13 +732,15 @@ pub(crate) struct TablePlan {
     pub(crate) named: Vec<Option<larp_shader::ResourceType>>,
     /// The entries it names, a bit each (entry k: bit k % 64 of word
     /// k / 64): what a bind tests a list's owed entries against.
-    /// Up to 128 table slots stored inline (same 24 B footprint as `Vec`,
-    /// keeping `TablePlan` compact while avoiding a heap chase in `Built::ready_for`).
-    pub(crate) named_bits: smallvec::SmallVec<[u64; 2]>,
+    /// `Box<[u64]>` eliminates `SmallVec::spilled()` checks in `Built::ready_for`.
+    pub(crate) named_bits: Box<[u64]>,
     /// The entries whose dword the shader takes as a view's slot alone
     /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64).
     /// At the others a buffer view's bytes may be named by their place.
-    pub(crate) slot_bits: smallvec::SmallVec<[u64; 2]>,
+    pub(crate) slot_bits: Box<[u64]>,
+    /// Precomputed reach when `indexed` is empty and all `halves < LIST_MOST`.
+    pub(crate) fast_reach: u32,
+    pub(crate) fast_picks: bool,
     pub(crate) half_dwords: Vec<u32>,
     /// Its used-resource entries.
     pub(crate) used: Vec<larp_shader::UsedResource>,
@@ -800,7 +802,7 @@ impl Plan {
                     }
                     named[k].get_or_insert(u.kind);
                 }
-                let mut named_bits = smallvec::smallvec![0u64; named.len().div_ceil(64)];
+                let mut named_bits = vec![0u64; named.len().div_ceil(64)];
                 for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
                     named_bits[k / 64] |= 1 << (k % 64);
                 }
@@ -808,16 +810,21 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let indexed: Vec<_> = host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect();
+                let fast_picks = indexed.is_empty() && halves.last().is_none_or(|&k| k < crate::draw::LIST_MOST);
+                let fast_reach = (named.len() as u32).max(halves.last().map_or(0, |&k| k + 1));
                 TablePlan {
                     slot,
                     used,
                     named,
-                    named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    named_bits: named_bits.into_boxed_slice(),
+                    indexed,
                     halves,
+                    fast_reach,
+                    fast_picks,
                     half_dwords,
                     slot_bits: {
-                        let mut bits = smallvec::SmallVec::new();
+                        let mut bits = Vec::new();
                         for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
@@ -825,7 +832,7 @@ impl Plan {
                             }
                             bits[at] |= 1 << (v.1 % 64);
                         }
-                        bits
+                        bits.into_boxed_slice()
                     },
                     every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
                     #[cfg(feature = "diagnostics")]

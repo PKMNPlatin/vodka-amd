@@ -1565,7 +1565,7 @@ struct Built {
     /// Bitmask of slots `< 64` currently present in `bytes` for O(1) overlap
     /// tests against `TablePlan::slot_bits[0] & TablePlan::named_bits[0]`.
     bytes_mask: u64,
-    owing: smallvec::SmallVec<[u64; 4]>,
+    owing: Vec<u64>,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
     at: Vec<u16>,
@@ -1622,6 +1622,7 @@ impl Counts {
 /// constant, or moved halves through), in order.
 #[derive(Clone, Copy)]
 struct Reads<'a> {
+    #[allow(dead_code)]
     named: &'a [Option<ResourceType>],
     bits: &'a [u64],
     picks: &'a [u32],
@@ -1630,12 +1631,15 @@ struct Reads<'a> {
 }
 
 impl Reads<'_> {
+    #[inline(always)]
     fn names(&self, k: u32) -> bool {
-        self.named.get(k as usize).is_some_and(Option::is_some)
+        let w = (k as usize) >> 6;
+        self.bits.get(w).is_some_and(|&bits| (bits & (1u64 << (k & 63))) != 0)
     }
 
+    #[inline(always)]
     fn has(&self, k: u32) -> bool {
-        self.names(k) || self.picks.binary_search(&k).is_ok()
+        self.names(k) || (!self.picks.is_empty() && self.picks.binary_search(&k).is_ok())
     }
 
     #[inline(always)]
@@ -1719,22 +1723,6 @@ const BUILT_POOL_MOST: usize = 16;
 /// Max aggregate heap bytes retained across all pooled [`Built`] boxes in one [`State`].
 const BUILT_POOL_BUDGET_BYTES: usize = 256 << 10;
 
-fn smallvec_retained_bytes<A: smallvec::Array>(v: &smallvec::SmallVec<A>) -> usize {
-    if v.spilled() {
-        v.capacity().saturating_mul(std::mem::size_of::<A::Item>())
-    } else {
-        0
-    }
-}
-
-fn reuse_built_smallvec<A: smallvec::Array>(v: &mut smallvec::SmallVec<A>) {
-    if smallvec_retained_bytes(v) > BUILT_KEEP_BYTES {
-        *v = smallvec::SmallVec::new();
-    } else {
-        v.clear();
-    }
-}
-
 fn vec_retained_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(std::mem::size_of::<T>())
 }
@@ -1804,7 +1792,7 @@ impl Built {
 
     fn retained_bytes(&self) -> usize {
         vec_retained_bytes(&self.entries)
-            + smallvec_retained_bytes(&self.owing)
+            + vec_retained_bytes(&self.owing)
             + vec_retained_bytes(&self.at)
             + vec_retained_bytes(&self.words)
             + vec_retained_bytes(&self.bytes)
@@ -1823,7 +1811,7 @@ impl Built {
         self.bytes_mask = 0;
         self.bytes_has_hi = false;
         reuse_built_vec(&mut self.entries);
-        reuse_built_smallvec(&mut self.owing);
+        reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
         reuse_built_vec(&mut self.words);
         reuse_built_vec(&mut self.bytes);
@@ -2446,7 +2434,7 @@ const SINGLES_AT_ONCE: u32 = 64;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
-const LIST_MOST: u32 = 1 << 14;
+pub(crate) const LIST_MOST: u32 = 1 << 14;
 
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
@@ -7865,9 +7853,16 @@ impl State {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
         let mut pending_own_cache: smallvec::SmallVec<[(usize, (usize, u64, usize)); 4]> = smallvec::SmallVec::new();
+        let comp_idx = usize::from(compute);
+        if self.own_cache_list != list_id {
+            self.own_cache_list = list_id;
+            self.own_table_cache.clear();
+        }
+        let part = self.part;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            let slot_idx = usize::from(slot);
+            let Some(&Root::Table(table)) = (if compute { &self.compute } else { &self.graphics }).get(slot_idx) else {
                 continue;
             };
             // A table of another heap (samplers): as without lists, its
@@ -7881,29 +7876,8 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
-            let described = self.table_slots[usize::from(compute)]
-                .get(usize::from(slot))
-                .filter(|s| s.table == table)
-                .map_or(Described::None, |s| s.described);
-            let at = match described {
-                Described::None => {
-                    once!(
-                        slot,
-                        table = format_args!("{table:#x}"),
-                        "descriptor table: a draw or dispatch reads one nothing described (not the table of its \
-                         thread's last fill, not a persistent table), it is dropped"
-                    );
-                    crate::tablefill::add(crate::tablefill::N::Dropped, 1);
-                    return None;
-                }
-                Described::Transient(_) => At::Slot(slot),
-                Described::Persistent(i) => At::Persistent(i),
-            };
-            // The entries the stage reads beside those it names: those it
-            // selects by a root constant, those it moves halves through (a
-            // range of several views names only its first).
-            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
-                &table_plan.halves
+            let (picks, reach): (&[u32], u32) = if table_plan.fast_picks {
+                (&table_plan.halves, table_plan.fast_reach)
             } else {
                 selected.clear();
                 selected.extend(table_plan.indexed.iter().map(|index| {
@@ -7918,32 +7892,48 @@ impl State {
                     once!(slot, "table entry: one selected past the most a list holds is not written");
                     selected.retain(|&k| k < LIST_MOST);
                 }
-                &selected[..]
+                let r = (table_plan.named.len() as u32).max(selected.last().map_or(0, |&k| k + 1));
+                (&selected[..], r)
             };
             let reads = Reads {
                 named: &table_plan.named,
                 bits: &table_plan.named_bits,
                 picks,
-                slot_bits: (!table_plan.every_slot).then_some(table_plan.slot_bits.as_slice()),
+                slot_bits: (!table_plan.every_slot).then_some(&table_plan.slot_bits[..]),
             };
-            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
-            // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
-            // standing table without acquiring `thin::table_reading` RwLock,
-            // without `lent` / 2× `built_mut` / 2× 256B `mem::replace`, and
-            // without calling `stand()`. Handles clean count changes, non-zero
-            // `built.owed` with no stage overlap, and non-empty `built.bytes`
-            // with no slot-bit overlap.
-            let writes = match described {
-                Described::Persistent(i) => crate::tablefill::writes(i),
-                _ => 0,
-            };
-            let part = self.part;
-            if self.own_cache_list != list_id {
-                self.own_cache_list = list_id;
-                self.own_table_cache.clear();
-            }
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
-            let persistent = matches!(described, Described::Persistent(_));
+            // Single lookup into `table_slots[comp_idx]` extracts both `described`
+            // and the transient `&mut Built` for the standing-table fast path.
+            let slot_entry = self.table_slots[comp_idx].get_mut(slot_idx);
+            let described = slot_entry
+                .as_deref()
+                .filter(|s| s.table == table)
+                .map_or(Described::None, |s| s.described);
+            let (at, writes, persistent, built_opt) = match described {
+                Described::None => {
+                    once!(
+                        slot,
+                        table = format_args!("{table:#x}"),
+                        "descriptor table: a draw or dispatch reads one nothing described (not the table of its \
+                         thread's last fill, not a persistent table), it is dropped"
+                    );
+                    crate::tablefill::add(crate::tablefill::N::Dropped, 1);
+                    return None;
+                }
+                Described::Transient(_) => {
+                    let built = slot_entry.map(|s| &mut *s.built);
+                    (At::Slot(slot), 0, false, built)
+                }
+                Described::Persistent(i) => {
+                    let idx = i as usize;
+                    let built = if idx < PERSISTENT_FAST {
+                        self.persistent_fast.get_mut(idx).and_then(|s| s.as_deref_mut())
+                    } else {
+                        self.persistent.get_mut(&i).map(|b| &mut **b)
+                    };
+                    (At::Persistent(i), crate::tablefill::writes(i), true, built)
+                }
+            };
             // The diagnostic check reads constant records as well. Use the
             // same guarded snapshot as the rest of a persistent bind.
             #[cfg(feature = "diagnostics")]
@@ -7953,19 +7943,6 @@ impl State {
             let own_table_cache = &self.own_table_cache;
             #[cfg(feature = "diagnostics")]
             let pipeline = self.pipeline;
-            let built_opt = match at {
-                At::Slot(slot) => self.table_slots[usize::from(compute)]
-                    .get_mut(usize::from(slot))
-                    .map(|s| &mut *s.built),
-                At::Persistent(i) => {
-                    let idx = i as usize;
-                    if idx < PERSISTENT_FAST {
-                        self.persistent_fast.get_mut(idx).and_then(|s| s.as_deref_mut())
-                    } else {
-                        self.persistent.get_mut(&i).map(|b| &mut **b)
-                    }
-                }
-            };
             if let Some(built) = built_opt
                 && !check_constants
                 && built.made
@@ -8443,15 +8420,15 @@ impl State {
                     }
                     let k = entries[i] & tablefill::INDEX;
                     let rec = table_record(table, in_heap, k);
-                    if !from_before {
+                    if !from_before || built.records[i][0] != rec[0] || built.records[i] != rec {
                         crate::descriptor::stage::prefetch_slot(&rec);
                     }
                     snapshot.entries.push(rec);
                 }
                 transient_captured = true;
                 let entries = snapshot.entries.as_slice();
-                if !from_before {
-                    for p in 0..n_entries.min(3) {
+                for p in 0..n_entries.min(3) {
+                    if !from_before || built.records[p][0] != entries[p][0] || built.records[p] != entries[p] {
                         if let Some(n) = crate::descriptor::stage::prefetch_kept(&entries[p]) {
                             self.seen.prefetch(n);
                         }
@@ -8466,9 +8443,15 @@ impl State {
                     if persistent && i + 6 < n_entries {
                         crate::descriptor::stage::prefetch_slot(&entries[i + 6]);
                     }
-                    if !from_before && i + 3 < n_entries {
-                        if let Some(n) = crate::descriptor::stage::prefetch_kept(&entries[i + 3]) {
-                            self.seen.prefetch(n);
+                    if i + 3 < n_entries {
+                        let next_rec = &entries[i + 3];
+                        if !from_before
+                            || built.records[i + 3][0] != next_rec[0]
+                            || built.records[i + 3] != *next_rec
+                        {
+                            if let Some(n) = crate::descriptor::stage::prefetch_kept(next_rec) {
+                                self.seen.prefetch(n);
+                            }
                         }
                     }
                 }
@@ -10411,12 +10394,19 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    #[inline]
+    #[inline(always)]
     fn ready_for(&self, reads: Reads<'_>) -> bool {
-        self.owed == 0
-            || (self.found.is_empty()
-                && self.owing.iter().zip(reads.bits).all(|(&owed, &named)| owed & named == 0)
-                && reads.picks.iter().all(|&k| !self.owes(k)))
+        if self.owed == 0 {
+            return true;
+        }
+        if !self.found.is_empty() {
+            return false;
+        }
+        if self.owing.len() == 1 && reads.bits.len() == 1 && reads.picks.is_empty() {
+            return (self.owing[0] & reads.bits[0]) == 0;
+        }
+        self.owing.iter().zip(reads.bits).all(|(&owed, &named)| owed & named == 0)
+            && reads.picks.iter().all(|&k| !self.owes(k))
     }
 
     /// Replace a temporary null without touching another slot or changing

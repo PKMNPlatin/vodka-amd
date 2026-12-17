@@ -194,11 +194,38 @@ fn decode(header: Layout, words: &[[u8; 4]], out: &mut Vec<u32>) -> u32 {
         spare = rest;
         let (source, rest) = remaining.split_at(n);
         remaining = rest;
-        for (entry, &bytes) in run.iter_mut().zip(source) {
+        let class_bits = class << CLASS_SHIFT;
+        #[allow(unused_mut)]
+        let mut idx = 0usize;
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if n >= 8 {
+            use core::arch::x86_64::*;
+            // SAFETY: `source` has `n` 4-byte elements and `run` has `n` `MaybeUninit<u32>` slots.
+            unsafe {
+                let v_mask = _mm256_set1_epi32(0x3FF);
+                let v_class = _mm256_set1_epi32(class_bits as i32);
+                let mut v_max = _mm256_setzero_si256();
+                while idx + 8 <= n {
+                    let raw = _mm256_loadu_si256(source.as_ptr().add(idx).cast::<__m256i>());
+                    let indices = _mm256_and_si256(_mm256_srli_epi32::<16>(raw), v_mask);
+                    v_max = _mm256_max_epu32(v_max, indices);
+                    let encoded = _mm256_or_si256(indices, v_class);
+                    _mm256_storeu_si256(run.as_mut_ptr().add(idx).cast::<__m256i>(), encoded);
+                    idx += 8;
+                }
+                let hi = _mm256_extracti128_si256::<1>(v_max);
+                let lo = _mm256_castsi256_si128(v_max);
+                let m4 = _mm_max_epu32(lo, hi);
+                let m2 = _mm_max_epu32(m4, _mm_shuffle_epi32::<0xEE>(m4));
+                let m1 = _mm_max_epu32(m2, _mm_shuffle_epi32::<0x55>(m2));
+                highest = highest.max(_mm_cvtsi128_si32(m1) as u32);
+            }
+        }
+        for (entry, &bytes) in run[idx..].iter_mut().zip(&source[idx..]) {
             let word = u32::from_le_bytes(bytes);
             let index = word >> 16 & 0x3FF;
             highest = highest.max(index);
-            entry.write(index | class << CLASS_SHIFT);
+            entry.write(index | class_bits);
         }
     }
     if highest < count {
