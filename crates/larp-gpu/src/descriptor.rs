@@ -216,24 +216,72 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
 /// list may find a heap dropped since, where the lock had the drop wait for
 /// it: only for a descriptor the title writes into a heap it is releasing,
 /// whose callers used the heap past the lock as well.
-static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
+struct ShaderHeapsSnapshot {
+    min: u64,
+    max: u64,
+    inline_len: usize,
+    inline: [(u64, u64, usize); 4],
+    overflow: Vec<(u64, u64, usize)>,
+}
+
+impl ShaderHeapsSnapshot {
+    fn from_heaps(heaps: &[(u64, u64, usize)]) -> Self {
+        let mut min = u64::MAX;
+        let mut max = 0u64;
+        let mut inline = [(0, 0, 0); 4];
+        let mut inline_len = 0;
+        let mut overflow = Vec::new();
+        for &(start, end, at) in heaps {
+            min = min.min(start);
+            max = max.max(end);
+            if inline_len < inline.len() {
+                inline[inline_len] = (start, end, at);
+                inline_len += 1;
+            } else {
+                overflow.push((start, end, at));
+            }
+        }
+        Self { min, max, inline_len, inline, overflow }
+    }
+
+    #[inline(always)]
+    fn find(&self, handle: u64) -> Option<usize> {
+        if handle < self.min || handle >= self.max {
+            return None;
+        }
+        for &(start, end, at) in &self.inline[..self.inline_len] {
+            if (start..end).contains(&handle) {
+                return Some(at);
+            }
+        }
+        if !self.overflow.is_empty() {
+            for &(start, end, at) in &self.overflow {
+                if (start..end).contains(&handle) {
+                    return Some(at);
+                }
+            }
+        }
+        None
+    }
+}
+
+static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<ShaderHeapsSnapshot> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// Changes [`SHADER_HEAPS`] by `f` and publishes it.
 fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
-    let read = Box::leak(Box::new(heaps.clone()));
+    let read = Box::leak(Box::new(ShaderHeapsSnapshot::from_heaps(&heaps)));
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
+#[inline(always)]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    // SAFETY: null, or a list published for the run.
+    // SAFETY: null, or a snapshot published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
-    let &(_, _, at) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    let at = heaps.find(handle)?;
     // SAFETY: a heap is in the list until it is dropped, and the title
     // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
@@ -813,21 +861,65 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
-/// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`]. Processes the 28 `u32` words as 14 `u64`
-/// pairs across two independent multiply-xor lanes (~4.5x lower latency than
-/// 28 serial 32-bit multiplies).
+/// Compact 96-byte (3 × 256-bit AVX2 vectors) packed representation of a
+/// placed view's normalized [`Shape`] words: `words[0..14]` holds the
+/// normalized resource description (`words[1] = words[13] = 0`) and
+/// `words[14..24]` holds the normalized view description words `0..10`
+/// (trailing shape words `10..14` are always zero).
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct PackedShape {
+    words: [u32; 24],
+}
+
+impl PackedShape {
+    #[inline(always)]
+    fn from_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], normalized: bool) -> Self {
+        let mut words = [0u32; 24];
+        words[..14].copy_from_slice(resource);
+        words[1] = 0;
+        words[13] = 0;
+        if normalized {
+            words[14..24].copy_from_slice(&desc[..10]);
+        } else {
+            let used = placed_desc_used_words(unordered, desc[1]);
+            words[14..14 + used].copy_from_slice(&desc[..used]);
+            if !unordered {
+                words[17] = 0;
+            }
+        }
+        Self { words }
+    }
+
+    #[inline]
+    fn resource(&self) -> [u32; 14] {
+        let mut res = [0u32; 14];
+        res.copy_from_slice(&self.words[..14]);
+        res
+    }
+
+    #[inline]
+    fn to_shape(&self, unordered: bool) -> Shape {
+        let mut res = [0u32; 14];
+        res.copy_from_slice(&self.words[..14]);
+        let mut rest = [0u32; 14];
+        rest[..10].copy_from_slice(&self.words[14..24]);
+        (unordered, res, rest)
+    }
+}
+
+/// A shape's hash directly from its packed 24 `u32` words: produces the exact
+/// same hash as [`shape_hash`] without materializing a 116-byte [`Shape`].
 #[inline(always)]
-fn shape_hash(shape: &Shape) -> u64 {
+fn shape_hash_packed(unordered: bool, words: &[u32; 24]) -> u64 {
     const K0: u64 = 0x9E37_79B9_7F4A_7C15;
     const K1: u64 = 0xBF58_476D_1CE4_E5B9;
-    let mut h0 = u64::from(shape.0).wrapping_mul(K0);
+    let mut h0 = u64::from(unordered).wrapping_mul(K0);
     let mut h1 = K1;
-    let a = shape.1.as_ptr() as *const u64;
-    let b = shape.2.as_ptr() as *const u64;
-    // SAFETY: `shape.1` is 56 B (7 u64s) and `shape.2` is 56 B (words 10..14 are
-    // always zeroed by `shape_of_placed`, so only the first 5 u64s vary).
+    let a = words.as_ptr() as *const u64;
+    // SAFETY: `words` is 96 B (12 u64s); `a[0..7]` is `res[0..14]` and `a[7..12]` is `desc[0..10]`.
     unsafe {
+        let b = a.add(7);
         for i in 0..5 {
             h0 = (h0 ^ a.add(i).read_unaligned()).wrapping_mul(K0);
             h1 = (h1 ^ b.add(i).read_unaligned()).wrapping_mul(K1);
@@ -840,6 +932,71 @@ fn shape_hash(shape: &Shape) -> u64 {
     h ^ (h >> 31)
 }
 
+/// Branchless AVX2 comparison of two 32-byte-aligned 96-byte packed shapes.
+#[inline(always)]
+fn packed_words_eq(a: &[u32; 24], b: &[u32; 24]) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: both slices are 96 bytes (3 × __m256i).
+        unsafe {
+            let ap = a.as_ptr().cast::<__m256i>();
+            let bp = b.as_ptr().cast::<__m256i>();
+            let d0 = _mm256_xor_si256(_mm256_loadu_si256(ap), _mm256_loadu_si256(bp));
+            let d1 = _mm256_xor_si256(_mm256_loadu_si256(ap.add(1)), _mm256_loadu_si256(bp.add(1)));
+            let d2 = _mm256_xor_si256(_mm256_loadu_si256(ap.add(2)), _mm256_loadu_si256(bp.add(2)));
+            let d = _mm256_or_si256(_mm256_or_si256(d0, d1), d2);
+            _mm256_testz_si256(d, d) != 0
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        a == b
+    }
+}
+
+/// Branchless AVX2 comparison of a packed shape against a stored [`Shape`].
+#[inline(always)]
+fn shapes_eq_packed(unordered: bool, words: &[u32; 24], stored: &Shape) -> bool {
+    if stored.0 != unordered {
+        return false;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: `stored.1` is 14 u32s (56 B), so offsets 0..8 and 6..14 are in bounds;
+        // `stored.2` is 14 u32s (56 B), so offsets 0..8 and 2..10 are in bounds;
+        // `words` is 24 u32s (96 B), so offsets 0..8, 6..14, 14..22, 16..24 are in bounds.
+        unsafe {
+            let wp = words.as_ptr();
+            let s1 = stored.1.as_ptr();
+            let s2 = stored.2.as_ptr();
+            let d0 = _mm256_xor_si256(
+                _mm256_loadu_si256(wp.cast::<__m256i>()),
+                _mm256_loadu_si256(s1.cast::<__m256i>()),
+            );
+            let d1 = _mm256_xor_si256(
+                _mm256_loadu_si256(wp.add(6).cast::<__m256i>()),
+                _mm256_loadu_si256(s1.add(6).cast::<__m256i>()),
+            );
+            let d2 = _mm256_xor_si256(
+                _mm256_loadu_si256(wp.add(14).cast::<__m256i>()),
+                _mm256_loadu_si256(s2.cast::<__m256i>()),
+            );
+            let d3 = _mm256_xor_si256(
+                _mm256_loadu_si256(wp.add(16).cast::<__m256i>()),
+                _mm256_loadu_si256(s2.add(2).cast::<__m256i>()),
+            );
+            let d = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+            _mm256_testz_si256(d, d) != 0
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        stored.1 == words[..14] && stored.2[..10] == words[14..24]
+    }
+}
+
 /// Branchless wide comparison for [`Shape`] (1 byte + 56 bytes + 40 live bytes;
 /// `shape.2[10..14]` are always zero).
 #[inline(always)]
@@ -847,25 +1004,38 @@ fn shapes_eq(a: &Shape, b: &Shape) -> bool {
     if a.0 != b.0 {
         return false;
     }
-    let a1 = a.1.as_ptr() as *const u64;
-    let b1 = b.1.as_ptr() as *const u64;
-    let a2 = a.2.as_ptr() as *const u64;
-    let b2 = b.2.as_ptr() as *const u64;
-    // SAFETY: `Shape` arrays are 56 B (7 u64s); words `shape.2[10..14]` are always 0.
-    unsafe {
-        let mut diff = (a1.read_unaligned() ^ b1.read_unaligned())
-            | (a1.add(1).read_unaligned() ^ b1.add(1).read_unaligned())
-            | (a1.add(2).read_unaligned() ^ b1.add(2).read_unaligned())
-            | (a1.add(3).read_unaligned() ^ b1.add(3).read_unaligned())
-            | (a1.add(4).read_unaligned() ^ b1.add(4).read_unaligned())
-            | (a1.add(5).read_unaligned() ^ b1.add(5).read_unaligned())
-            | (a1.add(6).read_unaligned() ^ b1.add(6).read_unaligned());
-        diff |= (a2.read_unaligned() ^ b2.read_unaligned())
-            | (a2.add(1).read_unaligned() ^ b2.add(1).read_unaligned())
-            | (a2.add(2).read_unaligned() ^ b2.add(2).read_unaligned())
-            | (a2.add(3).read_unaligned() ^ b2.add(3).read_unaligned())
-            | (a2.add(4).read_unaligned() ^ b2.add(4).read_unaligned());
-        diff == 0
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: `Shape` arrays are 14 u32s (56 B); offsets 0..8, 6..14, and 2..10 are in bounds.
+        unsafe {
+            let a1 = a.1.as_ptr();
+            let b1 = b.1.as_ptr();
+            let a2 = a.2.as_ptr();
+            let b2 = b.2.as_ptr();
+            let d0 = _mm256_xor_si256(
+                _mm256_loadu_si256(a1.cast::<__m256i>()),
+                _mm256_loadu_si256(b1.cast::<__m256i>()),
+            );
+            let d1 = _mm256_xor_si256(
+                _mm256_loadu_si256(a1.add(6).cast::<__m256i>()),
+                _mm256_loadu_si256(b1.add(6).cast::<__m256i>()),
+            );
+            let d2 = _mm256_xor_si256(
+                _mm256_loadu_si256(a2.cast::<__m256i>()),
+                _mm256_loadu_si256(b2.cast::<__m256i>()),
+            );
+            let d3 = _mm256_xor_si256(
+                _mm256_loadu_si256(a2.add(2).cast::<__m256i>()),
+                _mm256_loadu_si256(b2.add(2).cast::<__m256i>()),
+            );
+            let d = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+            _mm256_testz_si256(d, d) != 0
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        a.1 == b.1 && a.2[..10] == b.2[..10]
     }
 }
 
@@ -905,9 +1075,35 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
+/// Packed variant of [`shape_indexed`] avoiding [`Shape`] construction on hit.
+fn shape_indexed_packed(unordered: bool, words: &[u32; 24], h: u64) -> Result<u32, usize> {
+    const _: () = assert!((SHAPES * 2).is_power_of_two());
+    const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
+    let mask = (SHAPES * 2) - 1;
+    let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    let tag = shape_tag(h);
+    loop {
+        let entry = SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire);
+        if entry == 0 {
+            return Err(at);
+        }
+        if (entry & SHAPE_TAG_MASK) == tag {
+            let n = (entry & SHAPE_INDEX_MASK) - 1;
+            if shape_at(n as usize).is_some_and(|stored| shapes_eq_packed(unordered, words, stored)) {
+                return Ok(n);
+            }
+        }
+        at = (at + 1) & mask;
+    }
+}
+
+/// Direct-mapped inline L1D hot cache slots per thread (64 × 128 B = 8 KiB).
+/// Hits verify exact equality against inline packed words with 3 AVX2 XORs and
+/// zero global [`SHAPE_PAGES`] pointer chases or atomic loads.
+const LOCAL_SHAPE_SLOTS: usize = 64;
+
 /// Sets of a thread's 4-way [`SHAPE_NUMBERS`] tag cache (128 sets × 4 ways =
-/// 512 entries = 8 KiB, staying within Zen 3's 32 KiB L1D alongside hot stack
-/// and descriptor state instead of thrashing the whole L1D).
+/// 512 entries = 8 KiB), backing [`LOCAL_SHAPE_SLOTS`] on conflict misses.
 const SHAPE_NUMBERS_SETS: usize = 1 << 7;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
@@ -926,10 +1122,21 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+/// One 128-byte (2 cache lines) inline-shape slot for L1D-resident exact hits.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct LocalShapeSlot {
+    hash: u64,
+    num_plus_one: u32,
+    unordered: u8,
+    _pad: [u8; 19],
+    words: [u32; 24],
+}
+
+const _: () = assert!(std::mem::size_of::<LocalShapeSlot>() == 128);
+const _: () = assert!(std::mem::offset_of!(LocalShapeSlot, words) == 32);
+
 /// One 64-byte cache line holding 4 `(hash, number + 1)` ways; `0` means empty.
-/// Storing compact tags instead of full 116-byte `Shape` copies shrinks
-/// per-thread [`SHAPE_NUMBERS`] 32× (1 MiB → 32 KiB) while verifying matches
-/// against the flat lock-free [`SHAPE_PAGES`] table.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct ShapeSet {
@@ -937,13 +1144,17 @@ struct ShapeSet {
     numbers: [u32; 4],
 }
 
-impl ShapeSet {
-    const EMPTY: Self = Self { hashes: [0; 4], numbers: [0; 4] };
-}
-
 const _: () = assert!(std::mem::size_of::<ShapeSet>() == 64);
 
-struct ShapeCache(std::cell::UnsafeCell<Option<Box<[ShapeSet; SHAPE_NUMBERS_SETS]>>>);
+/// Combined per-thread shape cache (8 KiB direct-mapped inline hot cache +
+/// 8 KiB 4-way tag cache) kept behind one TLS slot to avoid double TLS lookups.
+#[repr(C, align(64))]
+struct ThreadShapeTable {
+    local: [LocalShapeSlot; LOCAL_SHAPE_SLOTS],
+    sets: [ShapeSet; SHAPE_NUMBERS_SETS],
+}
+
+struct ShapeCache(std::cell::UnsafeCell<Option<Box<ThreadShapeTable>>>);
 
 impl ShapeCache {
     const fn new() -> Self {
@@ -951,94 +1162,127 @@ impl ShapeCache {
     }
 
     #[inline(always)]
-    fn get_table(&self) -> Option<&[ShapeSet; SHAPE_NUMBERS_SETS]> {
+    fn get_table_mut(&self) -> Option<&mut ThreadShapeTable> {
         // SAFETY: thread-local, never re-entered across `shape_at` or callers.
-        unsafe { (*self.0.get()).as_deref() }
+        unsafe { (*self.0.get()).as_deref_mut() }
     }
 
     #[inline(always)]
-    fn get_or_init(&self) -> &mut [ShapeSet; SHAPE_NUMBERS_SETS] {
+    fn get_or_init(&self) -> &mut ThreadShapeTable {
         // SAFETY: thread-local, never re-entered across callers.
         let slot = unsafe { &mut *self.0.get() };
         slot.get_or_insert_with(|| {
-            vec![ShapeSet::EMPTY; SHAPE_NUMBERS_SETS]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap_or_else(|_| unreachable!())
+            // SAFETY: all-zero bit pattern is valid (`num_plus_one = 0` and
+            // `numbers = [0; 4]` mean empty) and avoids a 16 KiB stack temporary.
+            unsafe {
+                let mut boxed = Box::<ThreadShapeTable>::new_uninit();
+                std::ptr::write_bytes(boxed.as_mut_ptr(), 0, 1);
+                boxed.assume_init()
+            }
         })
     }
 }
 
 thread_local! {
-    /// The numbers of the shapes the thread named last, 4-way set-associative
-    /// tag cache (one 64-byte cache line per set, 8 KiB total per thread).
+    /// Per-thread L1D inline shape cache + 4-way tag cache.
     static SHAPE_NUMBERS: ShapeCache = const { ShapeCache::new() };
 }
 
-/// Look up an already-numbered `shape` with precomputed hash `h`: first in
-/// the thread's 4-way [`SHAPE_NUMBERS`] cache, then in lock-free [`SHAPE_INDEX`]
-/// (populating the thread cache on hit). Never takes [`VIEWS`]' lock.
+/// Look up an already-numbered packed shape with precomputed hash `h`: first in
+/// the thread's 64-entry L1D inline cache (zero global memory access), then in
+/// its 4-way tag cache, then in lock-free [`SHAPE_INDEX`]. Never takes [`VIEWS`]' lock.
 #[inline]
-fn shape_cached(shape: &Shape, h: u64) -> Option<u32> {
+fn shape_cached_packed(unordered: bool, packed: &PackedShape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let local_idx = (h as usize) & (LOCAL_SHAPE_SLOTS - 1);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
+    let unordered_u8 = u8::from(unordered);
     let known = SHAPE_NUMBERS.with(|kept| {
-        let table = kept.get_table()?;
-        let s = &table[set];
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let table = kept.get_table_mut()?;
+        let slot = &table.local[local_idx];
+        if slot.num_plus_one != 0
+            && slot.hash == h
+            && slot.unordered == unordered_u8
+            && packed_words_eq(&slot.words, &packed.words)
         {
-            use core::arch::x86_64::*;
-            // SAFETY: `ShapeSet` is 64-byte aligned, so `s.hashes` is 32-byte aligned.
-            let mut mask = unsafe {
-                let vh = _mm256_load_si256(s.hashes.as_ptr().cast::<__m256i>());
-                let cmp = _mm256_cmpeq_epi64(vh, _mm256_set1_epi64x(h as i64));
-                _mm256_movemask_pd(_mm256_castsi256_pd(cmp)) as u32
-            };
-            while mask != 0 {
-                let w = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let num_plus_one = s.numbers[w];
-                if num_plus_one != 0 {
-                    let n = num_plus_one - 1;
-                    if shape_at(n as usize).is_some_and(|stored| shapes_eq(stored, shape)) {
-                        return Some(n);
+            return Some(slot.num_plus_one - 1);
+        }
+        let s = &table.sets[set];
+        let matched = {
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                use core::arch::x86_64::*;
+                // SAFETY: `ShapeSet` is 64-byte aligned, so `s.hashes` is 32-byte aligned.
+                let mut mask = unsafe {
+                    let vh = _mm256_load_si256(s.hashes.as_ptr().cast::<__m256i>());
+                    let cmp = _mm256_cmpeq_epi64(vh, _mm256_set1_epi64x(h as i64));
+                    _mm256_movemask_pd(_mm256_castsi256_pd(cmp)) as u32
+                };
+                let mut found = None;
+                while mask != 0 {
+                    let w = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let num_plus_one = s.numbers[w];
+                    if num_plus_one != 0 {
+                        let n = num_plus_one - 1;
+                        if shape_at(n as usize).is_some_and(|stored| shapes_eq_packed(unordered, &packed.words, stored)) {
+                            found = Some(n);
+                            break;
+                        }
                     }
                 }
+                found
             }
-            None
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        {
-            for w in 0..4 {
-                let num_plus_one = s.numbers[w];
-                if num_plus_one != 0 && s.hashes[w] == h {
-                    let n = num_plus_one - 1;
-                    if shape_at(n as usize).is_some_and(|stored| shapes_eq(stored, shape)) {
-                        return Some(n);
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            {
+                let mut found = None;
+                for w in 0..4 {
+                    let num_plus_one = s.numbers[w];
+                    if num_plus_one != 0 && s.hashes[w] == h {
+                        let n = num_plus_one - 1;
+                        if shape_at(n as usize).is_some_and(|stored| shapes_eq_packed(unordered, &packed.words, stored)) {
+                            found = Some(n);
+                            break;
+                        }
                     }
                 }
+                found
             }
-            None
+        };
+        if let Some(n) = matched {
+            let slot = &mut table.local[local_idx];
+            slot.hash = h;
+            slot.num_plus_one = n + 1;
+            slot.unordered = unordered_u8;
+            slot.words = packed.words;
         }
+        matched
     });
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
         had(0);
         return known;
     }
-    let n = shape_indexed(shape, h).ok()?;
+    let n = shape_indexed_packed(unordered, &packed.words, h).ok()?;
     #[cfg(feature = "diagnostics")]
     had(1);
-    shape_cache_insert(set, h, n);
+    shape_cache_insert(h, unordered, &packed.words, n);
     Some(n)
 }
 
 #[inline]
-fn shape_cache_insert(set: usize, h: u64, n: u32) {
+fn shape_cache_insert(h: u64, unordered: bool, words: &[u32; 24], n: u32) {
+    let local_idx = (h as usize) & (LOCAL_SHAPE_SLOTS - 1);
+    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     SHAPE_NUMBERS.with(|kept| {
         let table = kept.get_or_init();
-        let s = &mut table[set];
+        let slot = &mut table.local[local_idx];
+        slot.hash = h;
+        slot.num_plus_one = n + 1;
+        slot.unordered = u8::from(unordered);
+        slot.words = *words;
+        let s = &mut table.sets[set];
         s.hashes.copy_within(0..3, 1);
         s.numbers.copy_within(0..3, 1);
         s.hashes[0] = h;
@@ -1047,25 +1291,24 @@ fn shape_cache_insert(set: usize, h: u64, n: u32) {
 }
 
 /// Register a shape not yet present in [`SHAPE_INDEX`] under [`VIEWS`]' lock
-/// and insert it into the thread's 4-way cache.
+/// and insert it into the thread's inline and 4-way caches.
 #[cold]
-fn shape_register(shape: Shape, h: u64) -> Option<u32> {
+fn shape_register(unordered: bool, packed: &PackedShape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let n = VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
-    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
-    shape_cache_insert(set, h, n);
+    let n = VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(packed.to_shape(unordered), h)?;
+    shape_cache_insert(h, unordered, &packed.words, n);
     Some(n)
 }
 
-/// The number of `shape` ([`Views::shape`]) with precomputed hash `h`: from the
-/// thread's own list where it is there, else from [`SHAPE_INDEX`], and under
-/// [`VIEWS`]' lock only for a shape that has none yet.
-fn shape_number_with_hash(shape: Shape, h: u64) -> Option<u32> {
-    if let Some(n) = shape_cached(&shape, h) {
+/// The number of `packed` ([`Views::shape`]) with precomputed hash `h`: from
+/// the thread's own cache where it is there, else from [`SHAPE_INDEX`], and
+/// under [`VIEWS`]' lock only for a shape that has none yet.
+fn shape_number_with_hash(unordered: bool, packed: &PackedShape, h: u64) -> Option<u32> {
+    if let Some(n) = shape_cached_packed(unordered, packed, h) {
         return Some(n);
     }
-    shape_register(shape, h)
+    shape_register(unordered, packed, h)
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -1168,7 +1411,7 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 
 /// A placed view's shape and its address. When `normalized` is true, `desc` has
 /// already passed through [`normalize_placed_desc`] (so words 12..16 are zero).
-#[inline]
+#[cfg(test)]
 fn shape_of_placed(unordered: bool, resource: [u32; 14], desc: &[u32; 16], normalized: bool) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     if normalized {
@@ -1308,25 +1551,26 @@ impl Views {
     }
 }
 
-/// Cold fallback when [`words_for_placed`] misses `shape_cached`, encounters a
-/// mip handle, or sees an address outside [`PLACED_ADDRESS_BITS`]. Outlining keeps
-/// `View::Placed` construction and `VIEWS` mutex unwind frames out of `create_placed_srv`.
+/// Cold fallback when [`words_for_placed`] misses [`shape_cached_packed`],
+/// encounters a mip handle, or sees an address outside [`PLACED_ADDRESS_BITS`].
+/// Outlining keeps `View::Placed` construction and `VIEWS` lock unwind frames
+/// out of `create_placed_srv`.
 #[cold]
 #[inline(never)]
 fn words_for_placed_slow(
     unordered: bool,
-    key_res: [u32; 14],
+    packed: &PackedShape,
     desc: &[u32; 16],
     normalized: bool,
-    shape: Shape,
     hash: u64,
     address: u64,
 ) -> [u32; 2] {
     if crate::mips::is_handle(address)
-        && let Some(shape) = shape_number_with_hash(shape, hash)
+        && let Some(shape) = shape_number_with_hash(unordered, packed, hash)
     {
         return mip_words(shape, address);
     }
+    let key_res = packed.resource();
     let norm_desc = if normalized { *desc } else { normalize_placed_desc(unordered, desc) };
     if address >> PLACED_ADDRESS_BITS == 0 {
         if !crate::mips::is_handle(address)
@@ -1343,7 +1587,7 @@ fn words_for_placed_slow(
                 }
             }
         }
-        if let Some(n) = shape_register(shape, hash) {
+        if let Some(n) = shape_register(unordered, packed, hash) {
             #[cfg(feature = "diagnostics")]
             NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return placed_words(n, address);
@@ -1359,17 +1603,17 @@ fn words_for_placed_slow(
 /// [`normalize_placed_desc`] when the caller already normalized `desc`.
 #[inline(always)]
 fn words_for_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], normalized: bool) -> [u32; 2] {
-    let key_res = crate::resource::placed_desc_key(resource);
-    let (shape, address) = shape_of_placed(unordered, key_res, desc, normalized);
-    let hash = shape_hash(&shape);
+    let packed = PackedShape::from_placed(unordered, resource, desc, normalized);
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let hash = shape_hash_packed(unordered, &packed.words);
     if !crate::mips::is_handle(address) && address >> PLACED_ADDRESS_BITS == 0 {
-        if let Some(n) = shape_cached(&shape, hash) {
+        if let Some(n) = shape_cached_packed(unordered, &packed, hash) {
             #[cfg(feature = "diagnostics")]
             NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return placed_words(n, address);
         }
     }
-    words_for_placed_slow(unordered, key_res, desc, normalized, shape, hash, address)
+    words_for_placed_slow(unordered, &packed, desc, normalized, hash, address)
 }
 
 /// The two words that name `view` in a record: the view itself where its
@@ -2776,5 +3020,72 @@ mod placed_view_tests {
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(first[0], third[0]);
         assert_ne!(first[1], third[1]);
+    }
+
+    #[test]
+    fn packed_shape_matches_legacy_shape_and_avx2_eq() {
+        for unordered in [false, true] {
+            for dim in [1u32, 2, 4, 5, 8, 9, 11] {
+                let mut res = [0u32; 14];
+                for (i, w) in res.iter_mut().enumerate() {
+                    *w = 0x1000_0000 + (i as u32) * 17 + dim;
+                }
+                let mut desc = [0u32; 16];
+                for (i, w) in desc.iter_mut().enumerate() {
+                    *w = 0x2000_0000 + (i as u32) * 31 + dim;
+                }
+                desc[1] = dim;
+                let key_res = crate::resource::placed_desc_key(&res);
+                let (legacy, legacy_addr) = shape_of_placed(unordered, key_res, &desc, false);
+                let packed = PackedShape::from_placed(unordered, &res, &desc, false);
+                assert_eq!(packed.to_shape(unordered), legacy);
+                assert_eq!(u64::from(desc[10]) | u64::from(desc[11]) << 32, legacy_addr);
+                assert!(shapes_eq_packed(unordered, &packed.words, &legacy));
+                assert!(shapes_eq(&packed.to_shape(unordered), &legacy));
+                assert!(packed_words_eq(&packed.words, &packed.words));
+                assert!(!shapes_eq_packed(!unordered, &packed.words, &legacy));
+
+                // Flip every single live word (0..24) and ensure both AVX2 comparators reject.
+                for idx in 0..24 {
+                    let mut mutated = packed.words;
+                    mutated[idx] ^= 1;
+                    assert!(!packed_words_eq(&packed.words, &mutated), "packed_words_eq missed word {idx}");
+                    assert!(!shapes_eq_packed(unordered, &mutated, &legacy), "shapes_eq_packed missed word {idx}");
+                    let mutated_shape = PackedShape { words: mutated }.to_shape(unordered);
+                    assert!(!shapes_eq(&mutated_shape, &legacy), "shapes_eq missed word {idx}");
+                }
+
+                // Normalized path matches unnormalized path.
+                let norm = normalize_placed_desc(unordered, &desc);
+                let packed_norm = PackedShape::from_placed(unordered, &res, &norm, true);
+                assert!(packed_words_eq(&packed.words, &packed_norm.words));
+                assert_eq!(
+                    shape_hash_packed(unordered, &packed.words),
+                    shape_hash_packed(unordered, &packed_norm.words),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shader_heaps_snapshot_inline_and_overflow() {
+        let empty = ShaderHeapsSnapshot::from_heaps(&[]);
+        assert_eq!(empty.find(0), None);
+        assert_eq!(empty.find(100), None);
+
+        let heaps = [
+            (100, 200, 1),
+            (300, 400, 2),
+            (500, 600, 3),
+            (700, 800, 4),
+            (900, 1000, 5),
+        ];
+        let snap = ShaderHeapsSnapshot::from_heaps(&heaps);
+        assert_eq!(snap.find(99), None);
+        assert_eq!(snap.find(100), Some(1));
+        assert_eq!(snap.find(250), None);
+        assert_eq!(snap.find(799), Some(4));
+        assert_eq!(snap.find(900), Some(5));
+        assert_eq!(snap.find(1000), None);
     }
 }
