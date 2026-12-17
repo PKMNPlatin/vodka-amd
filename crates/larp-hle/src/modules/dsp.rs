@@ -219,31 +219,40 @@ pub mod conv {
     /// The first word of a trailing partition that is not response.
     const MARKER: u32 = 0xFFFF_ACE1;
 
-    const FFT_LOG2: u32 = N.trailing_zeros();
+    /// Half-size complex FFT length used to compute the 2048-point real FFT
+    /// and Hermitian-symmetric IFFT at half the butterfly and cache cost.
+    const M: usize = BLOCK;
+    const M_LOG2: u32 = M.trailing_zeros();
     const IFFT_SCALE: f32 = 2.0 / N as f32;
+    /// Stride in floats of one packed 8-bin-interleaved `(re[8], im[8])`
+    /// partition: `2048 + 16 = 2064` floats (`8256` bytes, coprime to 4096 B
+    /// so consecutive partitions never alias onto the same L1D cache set).
+    const PART_STRIDE: usize = 2 * BLOCK + 16;
 
     struct FftPlan {
-        bit_rev: [u16; N],
+        bit_rev: [u16; M],
         fwd_re: Vec<f32>,
         fwd_im: Vec<f32>,
         inv_re: Vec<f32>,
         inv_im: Vec<f32>,
+        r_cos: [f32; M],
+        r_sin: [f32; M],
     }
 
     static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
 
     fn fft_plan() -> &'static FftPlan {
         FFT_PLAN.get_or_init(|| {
-            let mut bit_rev = [0; N];
-            let shift = u16::BITS - FFT_LOG2;
-            for i in 0..N {
+            let mut bit_rev = [0; M];
+            let shift = u16::BITS - M_LOG2;
+            for i in 0..M {
                 bit_rev[i] = (i as u16).reverse_bits() >> shift;
             }
-            let mut fwd_re = Vec::with_capacity(N - 1);
-            let mut fwd_im = Vec::with_capacity(N - 1);
-            let mut inv_re = Vec::with_capacity(N - 1);
-            let mut inv_im = Vec::with_capacity(N - 1);
-            for stage in 0..FFT_LOG2 {
+            let mut fwd_re = Vec::with_capacity(M - 1);
+            let mut fwd_im = Vec::with_capacity(M - 1);
+            let mut inv_re = Vec::with_capacity(M - 1);
+            let mut inv_im = Vec::with_capacity(M - 1);
+            for stage in 0..M_LOG2 {
                 let half = 1usize << stage;
                 let len = (half << 1) as f64;
                 for k in 0..half {
@@ -256,12 +265,21 @@ pub mod conv {
                     inv_im.push(s);
                 }
             }
+            let mut r_cos = [0.0f32; M];
+            let mut r_sin = [0.0f32; M];
+            for k in 0..M {
+                let (sin, cos) = (std::f64::consts::PI * (k as f64) / (M as f64)).sin_cos();
+                r_cos[k] = cos as f32;
+                r_sin[k] = sin as f32;
+            }
             FftPlan {
                 bit_rev,
                 fwd_re,
                 fwd_im,
                 inv_re,
                 inv_im,
+                r_cos,
+                r_sin,
             }
         })
     }
@@ -301,11 +319,10 @@ pub mod conv {
         }
     }
 
-    /// In-place radix-2 DIT FFT over split real/imaginary arrays (unnormalized for
-    /// both forward and inverse) so butterfly stages auto-vectorize cleanly.
-    fn fft(re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
-        let plan = fft_plan();
-        for i in 0..N {
+    /// In-place 1024-point radix-2 DIT FFT over split real/imaginary arrays
+    /// (unnormalized for both forward and inverse).
+    fn fft_half(plan: &FftPlan, re: &mut [f32; M], im: &mut [f32; M], inverse: bool) {
+        for i in 0..M {
             let j = plan.bit_rev[i] as usize;
             if i < j {
                 re.swap(i, j);
@@ -341,7 +358,7 @@ pub mod conv {
             rc[3] = a1r - t1r;
             ic[3] = a1i - t1i;
         }
-        for stage in 2..FFT_LOG2 {
+        for stage in 2..M_LOG2 {
             let half = 1usize << stage;
             let step = half << 1;
             let wr = &tw_re[(half - 1)..(half - 1 + half)];
@@ -355,14 +372,16 @@ pub mod conv {
     }
 
     pub struct Convolver {
-        ir_re: Vec<f32>,
-        ir_im: Vec<f32>,
+        /// Packed 8-bin-interleaved `(re[8], im[8])` partitions padded to
+        /// [`PART_STRIDE`] floats each to eliminate 4 KiB L1D set aliasing.
+        ir: Vec<f32>,
+        ring: Vec<f32>,
         num_partitions: usize,
-        ring_re: Vec<f32>,
-        ring_im: Vec<f32>,
         ring_head: usize,
-        fft_re: Box<[f32; N]>,
-        fft_im: Box<[f32; N]>,
+        fft_re: Box<[f32; M]>,
+        fft_im: Box<[f32; M]>,
+        acc_re: Box<[f32; M]>,
+        acc_im: Box<[f32; M]>,
     }
 
     impl Convolver {
@@ -375,59 +394,83 @@ pub mod conv {
             if num_partitions == 0 {
                 return None;
             }
-            let mut ir_re = Vec::with_capacity(num_partitions * BLOCK);
-            let mut ir_im = Vec::with_capacity(num_partitions * BLOCK);
+            let mut ir = vec![0.0f32; num_partitions * PART_STRIDE];
             for p in 0..num_partitions {
                 let part = &ir_slice[p * N..(p + 1) * N];
-                for b in 0..BLOCK {
-                    ir_re.push(part[2 * b]);
-                    ir_im.push(part[2 * b + 1]);
+                let dst = &mut ir[p * PART_STRIDE..p * PART_STRIDE + 2 * BLOCK];
+                for chunk in 0..(BLOCK / 8) {
+                    let b0 = chunk * 8;
+                    let out0 = chunk * 16;
+                    for lane in 0..8 {
+                        dst[out0 + lane] = part[2 * (b0 + lane)];
+                        dst[out0 + 8 + lane] = part[2 * (b0 + lane) + 1];
+                    }
                 }
             }
             Some(Self {
-                ir_re,
-                ir_im,
+                ir,
+                ring: vec![0.0; num_partitions * PART_STRIDE],
                 num_partitions,
-                ring_re: vec![0.0; num_partitions * BLOCK],
-                ring_im: vec![0.0; num_partitions * BLOCK],
                 ring_head: 0,
-                fft_re: Box::new([0.0; N]),
-                fft_im: Box::new([0.0; N]),
+                fft_re: Box::new([0.0; M]),
+                fft_im: Box::new([0.0; M]),
+                acc_re: Box::new([0.0; M]),
+                acc_im: Box::new([0.0; M]),
             })
         }
 
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
+            let plan = fft_plan();
+            // Pack 1024 real samples (zero-padded to 2048) into 512 complex
+            // even/odd samples + 512 zero samples for a 1024-point real FFT.
             // A single NaN or infinity would contaminate every bin and stay
             // in the ring for the entire response (LarpCity #5132).
-            for (dst, &sample) in self.fft_re[..BLOCK].iter_mut().zip(input) {
-                *dst = if sample.is_finite() { sample } else { 0.0 };
+            for n in 0..(BLOCK / 2) {
+                let e = input[2 * n];
+                let o = input[2 * n + 1];
+                self.fft_re[n] = if e.is_finite() { e } else { 0.0 };
+                self.fft_im[n] = if o.is_finite() { o } else { 0.0 };
             }
-            self.fft_re[BLOCK..].fill(0.0);
-            self.fft_im.fill(0.0);
+            self.fft_re[BLOCK / 2..].fill(0.0);
+            self.fft_im[BLOCK / 2..].fill(0.0);
 
-            fft(&mut self.fft_re, &mut self.fft_im, false);
+            fft_half(plan, &mut self.fft_re, &mut self.fft_im, false);
+
+            // Unpack positive-frequency bins `X[0..1024]` into `acc_re`/`acc_im`
+            // temporarily, then store packed 8-bin `(re[8], im[8])` lines into
+            // the current ring slot.
+            self.acc_re[0] = self.fft_re[0] + self.fft_im[0];
+            self.acc_im[0] = 0.0;
+            for k in 1..M {
+                let (zr, zi) = (self.fft_re[k], self.fft_im[k]);
+                let (mr, mi) = (self.fft_re[M - k], self.fft_im[M - k]);
+                let er = 0.5 * (zr + mr);
+                let ei = 0.5 * (zi - mi);
+                let or = 0.5 * (zi + mi);
+                let oi = 0.5 * (mr - zr);
+                let c = plan.r_cos[k];
+                let s = plan.r_sin[k];
+                self.acc_re[k] = er + c * or + s * oi;
+                self.acc_im[k] = ei + c * oi - s * or;
+            }
 
             let head = self.ring_head;
-            let head_offset = head * BLOCK;
-            self.ring_re[head_offset..head_offset + BLOCK].copy_from_slice(&self.fft_re[..BLOCK]);
-            self.ring_im[head_offset..head_offset + BLOCK].copy_from_slice(&self.fft_im[..BLOCK]);
-
-            let split = head_offset + BLOCK;
-            let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);
-            let (ring_im_first, ring_im_second) = self.ring_im.split_at(split);
-            let (ir_re_first, ir_re_second) = self.ir_re.split_at(split);
-            let (ir_im_first, ir_im_second) = self.ir_im.split_at(split);
-
-            let acc_re = &mut self.fft_re[..BLOCK];
-            let acc_im = &mut self.fft_im[..BLOCK];
-            acc_re.fill(0.0);
-            acc_im.fill(0.0);
-            for (rr, ri, ir, ii) in [
-                (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
-                (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
-            ] {
-                accumulate_partitions(acc_re, acc_im, rr, ri, ir, ii);
+            let dst = &mut self.ring[head * PART_STRIDE..head * PART_STRIDE + 2 * BLOCK];
+            for chunk in 0..(BLOCK / 8) {
+                let b0 = chunk * 8;
+                let d0 = chunk * 16;
+                dst[d0..d0 + 8].copy_from_slice(&self.acc_re[b0..b0 + 8]);
+                dst[d0 + 8..d0 + 16].copy_from_slice(&self.acc_im[b0..b0 + 8]);
             }
+
+            accumulate_packed(
+                &mut self.acc_re,
+                &mut self.acc_im,
+                &self.ring,
+                &self.ir,
+                self.num_partitions,
+                head,
+            );
 
             self.ring_head = if head + 1 == self.num_partitions {
                 0
@@ -435,36 +478,46 @@ pub mod conv {
                 head + 1
             };
 
-            self.fft_re[BLOCK] = 0.0;
-            self.fft_im[BLOCK] = 0.0;
-            for b in 1..BLOCK {
-                self.fft_re[N - b] = self.fft_re[b];
-                self.fft_im[N - b] = -self.fft_im[b];
+            // Pack Hermitian spectrum `Y[0..1024]` (`Y[1024] = 0`) into a
+            // 1024-point complex IFFT producing `2M * y[2n]` in `fft_re[n]`
+            // and `2M * y[2n+1]` in `fft_im[n]`.
+            self.fft_re[0] = self.acc_re[0];
+            self.fft_im[0] = self.acc_re[0];
+            for k in 1..M {
+                let (yr, yi) = (self.acc_re[k], self.acc_im[k]);
+                let (mr, mi) = (self.acc_re[M - k], -self.acc_im[M - k]);
+                let sr = yr + mr;
+                let si = yi + mi;
+                let dr = yr - mr;
+                let di = yi - mi;
+                let c = plan.r_cos[k];
+                let s = plan.r_sin[k];
+                self.fft_re[k] = sr - s * dr - c * di;
+                self.fft_im[k] = si + c * dr - s * di;
             }
 
-            fft(&mut self.fft_re, &mut self.fft_im, true);
+            fft_half(plan, &mut self.fft_re, &mut self.fft_im, true);
 
             let gain_start = gains[0];
             let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
-            for (i, (dst, &re)) in output[..BLOCK]
-                .iter_mut()
-                .zip(&self.fft_re[BLOCK..N])
-                .enumerate()
-            {
-                let gain = gain_start + gain_step * (i as f32);
-                *dst = re * IFFT_SCALE * gain;
+            for j in 0..(BLOCK / 2) {
+                let n = (BLOCK / 2) + j;
+                let i0 = 2 * j;
+                let i1 = i0 + 1;
+                output[i0] = self.fft_re[n] * IFFT_SCALE * (gain_start + gain_step * (i0 as f32));
+                output[i1] = self.fft_im[n] * IFFT_SCALE * (gain_start + gain_step * (i1 as f32));
             }
         }
     }
 
     #[inline]
-    fn accumulate_partitions(
-        acc_re: &mut [f32],
-        acc_im: &mut [f32],
-        rr: &[f32],
-        ri: &[f32],
+    fn accumulate_packed(
+        acc_re: &mut [f32; BLOCK],
+        acc_im: &mut [f32; BLOCK],
+        ring: &[f32],
         ir: &[f32],
-        ii: &[f32],
+        num_partitions: usize,
+        head: usize,
     ) {
         #[cfg(target_arch = "x86_64")]
         {
@@ -486,138 +539,124 @@ pub mod conv {
             };
             if has_avx2_fma {
                 // SAFETY: AVX2 + FMA feature presence verified at compile or runtime.
-                unsafe { accumulate_partitions_avx2_fma(acc_re, acc_im, rr, ri, ir, ii) };
+                unsafe {
+                    accumulate_packed_avx2_fma(acc_re, acc_im, ring, ir, num_partitions, head);
+                }
                 return;
             }
         }
-        for (((xr, xi), ir_p), ii_p) in rr
-            .chunks_exact(BLOCK)
-            .rev()
-            .zip(ri.chunks_exact(BLOCK).rev())
-            .zip(ir.chunks_exact(BLOCK))
-            .zip(ii.chunks_exact(BLOCK))
-        {
-            for b in 0..BLOCK {
-                let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
-                acc_re[b] += xr * ir_v - xi * ii_v;
-                acc_im[b] += xr * ii_v + xi * ir_v;
+        acc_re.fill(0.0);
+        acc_im.fill(0.0);
+        let mut mac_part = |r_part: usize, i_part: usize| {
+            let r = &ring[r_part * PART_STRIDE..r_part * PART_STRIDE + 2 * BLOCK];
+            let i = &ir[i_part * PART_STRIDE..i_part * PART_STRIDE + 2 * BLOCK];
+            for chunk in 0..(BLOCK / 8) {
+                let b0 = chunk * 8;
+                let o0 = chunk * 16;
+                for lane in 0..8 {
+                    let (xr, xi) = (r[o0 + lane], r[o0 + 8 + lane]);
+                    let (ir_v, ii_v) = (i[o0 + lane], i[o0 + 8 + lane]);
+                    acc_re[b0 + lane] += xr * ir_v - xi * ii_v;
+                    acc_im[b0 + lane] += xr * ii_v + xi * ir_v;
+                }
             }
+        };
+        for p in 0..=head {
+            mac_part(head - p, p);
+        }
+        for p in (head + 1)..num_partitions {
+            mac_part(num_partitions + head - p, p);
         }
     }
 
-    /// AVX2+FMA 4-partition batched complex MAC over split real/imag buffers.
-    /// Keeps each 8-bin accumulator pair in YMM registers across 4 partitions to
-    /// cut L1 accumulator load/store traffic 4x while streaming partitions linearly.
+    /// AVX2+FMA 32-bin tiled complex MAC over 8-bin-interleaved padded partitions.
+    /// Keeps 8 YMM accumulator registers live across all partitions so `acc_re`
+    /// and `acc_im` are stored once per block with zero intermediate load/store
+    /// traffic and zero 4 KiB L1D set aliasing.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn accumulate_partitions_avx2_fma(
-        acc_re: &mut [f32],
-        acc_im: &mut [f32],
-        rr: &[f32],
-        ri: &[f32],
+    unsafe fn accumulate_packed_avx2_fma(
+        acc_re: &mut [f32; BLOCK],
+        acc_im: &mut [f32; BLOCK],
+        ring: &[f32],
         ir: &[f32],
-        ii: &[f32],
+        num_partitions: usize,
+        head: usize,
     ) {
-        use core::arch::x86_64::{_mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps};
-        const _: () = assert!(BLOCK % 16 == 0);
-        let parts = rr.len() / BLOCK;
-        if parts == 0 {
-            return;
-        }
-        let total = parts * BLOCK;
+        use core::arch::x86_64::{_mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps};
+        const _: () = assert!(BLOCK % 32 == 0);
         assert!(
-            acc_re.len() == BLOCK
-                && acc_im.len() == BLOCK
-                && rr.len() >= total
-                && ri.len() >= total
-                && ir.len() >= total
-                && ii.len() >= total
+            head < num_partitions
+                && ring.len() >= num_partitions * PART_STRIDE
+                && ir.len() >= num_partitions * PART_STRIDE
         );
         let acc_re_p = acc_re.as_mut_ptr();
         let acc_im_p = acc_im.as_mut_ptr();
-        let rr_p = rr.as_ptr();
-        let ri_p = ri.as_ptr();
+        let ring_p = ring.as_ptr();
         let ir_p = ir.as_ptr();
-        let ii_p = ii.as_ptr();
 
-        let mut p = 0usize;
-        while p + 4 <= parts {
-            let r0 = (parts - 1 - p) * BLOCK;
-            let r1 = (parts - 2 - p) * BLOCK;
-            let r2 = (parts - 3 - p) * BLOCK;
-            let r3 = (parts - 4 - p) * BLOCK;
-            let i0 = p * BLOCK;
-            let i1 = (p + 1) * BLOCK;
-            let i2 = (p + 2) * BLOCK;
-            let i3 = (p + 3) * BLOCK;
-            let mut b = 0usize;
-            while b < BLOCK {
-                // SAFETY: all offsets are bounded by `parts * BLOCK` and `BLOCK` per the assert above.
-                unsafe {
-                    let mut ar = _mm256_loadu_ps(acc_re_p.add(b));
-                    let mut ai = _mm256_loadu_ps(acc_im_p.add(b));
+        let mut b = 0usize;
+        while b < BLOCK {
+            let off = b * 2;
+            let mut ar0 = _mm256_setzero_ps();
+            let mut ai0 = _mm256_setzero_ps();
+            let mut ar1 = _mm256_setzero_ps();
+            let mut ai1 = _mm256_setzero_ps();
+            let mut ar2 = _mm256_setzero_ps();
+            let mut ai2 = _mm256_setzero_ps();
+            let mut ar3 = _mm256_setzero_ps();
+            let mut ai3 = _mm256_setzero_ps();
 
-                    macro_rules! mac_part {
-                        ($ro:expr, $io:expr) => {{
-                            let xr = _mm256_loadu_ps(rr_p.add($ro + b));
-                            let xi = _mm256_loadu_ps(ri_p.add($ro + b));
-                            let ir_v = _mm256_loadu_ps(ir_p.add($io + b));
-                            let ii_v = _mm256_loadu_ps(ii_p.add($io + b));
-                            ar = _mm256_fmadd_ps(xr, ir_v, ar);
-                            ar = _mm256_fnmadd_ps(xi, ii_v, ar);
-                            ai = _mm256_fmadd_ps(xr, ii_v, ai);
-                            ai = _mm256_fmadd_ps(xi, ir_v, ai);
-                        }};
+            macro_rules! step_part {
+                ($rp:expr, $ip:expr) => {{
+                    // SAFETY: `$rp < num_partitions`, `$ip < num_partitions`,
+                    // and `off + 64 <= 2 * BLOCK < PART_STRIDE`.
+                    unsafe {
+                        let r_base = ring_p.add($rp * PART_STRIDE + off);
+                        let i_base = ir_p.add($ip * PART_STRIDE + off);
+                        macro_rules! mac_lane {
+                            ($ar:ident, $ai:ident, $k:expr) => {{
+                                let xr = _mm256_loadu_ps(r_base.add($k * 16));
+                                let xi = _mm256_loadu_ps(r_base.add($k * 16 + 8));
+                                let ir_v = _mm256_loadu_ps(i_base.add($k * 16));
+                                let ii_v = _mm256_loadu_ps(i_base.add($k * 16 + 8));
+                                $ar = _mm256_fmadd_ps(xr, ir_v, $ar);
+                                $ar = _mm256_fnmadd_ps(xi, ii_v, $ar);
+                                $ai = _mm256_fmadd_ps(xr, ii_v, $ai);
+                                $ai = _mm256_fmadd_ps(xi, ir_v, $ai);
+                            }};
+                        }
+                        mac_lane!(ar0, ai0, 0);
+                        mac_lane!(ar1, ai1, 1);
+                        mac_lane!(ar2, ai2, 2);
+                        mac_lane!(ar3, ai3, 3);
                     }
-
-                    mac_part!(r0, i0);
-                    mac_part!(r1, i1);
-                    mac_part!(r2, i2);
-                    mac_part!(r3, i3);
-
-                    _mm256_storeu_ps(acc_re_p.add(b), ar);
-                    _mm256_storeu_ps(acc_im_p.add(b), ai);
-                }
-                b += 8;
+                }};
             }
-            p += 4;
-        }
-        while p < parts {
-            let ro = (parts - 1 - p) * BLOCK;
-            let io = p * BLOCK;
-            let mut b = 0usize;
-            while b < BLOCK {
-                // SAFETY: all offsets are bounded by `parts * BLOCK` and `BLOCK` per the assert above.
-                unsafe {
-                    let xr0 = _mm256_loadu_ps(rr_p.add(ro + b));
-                    let xi0 = _mm256_loadu_ps(ri_p.add(ro + b));
-                    let ir0 = _mm256_loadu_ps(ir_p.add(io + b));
-                    let ii0 = _mm256_loadu_ps(ii_p.add(io + b));
-                    let mut ar0 = _mm256_loadu_ps(acc_re_p.add(b));
-                    let mut ai0 = _mm256_loadu_ps(acc_im_p.add(b));
-                    ar0 = _mm256_fmadd_ps(xr0, ir0, ar0);
-                    ar0 = _mm256_fnmadd_ps(xi0, ii0, ar0);
-                    ai0 = _mm256_fmadd_ps(xr0, ii0, ai0);
-                    ai0 = _mm256_fmadd_ps(xi0, ir0, ai0);
-                    _mm256_storeu_ps(acc_re_p.add(b), ar0);
-                    _mm256_storeu_ps(acc_im_p.add(b), ai0);
 
-                    let xr1 = _mm256_loadu_ps(rr_p.add(ro + b + 8));
-                    let xi1 = _mm256_loadu_ps(ri_p.add(ro + b + 8));
-                    let ir1 = _mm256_loadu_ps(ir_p.add(io + b + 8));
-                    let ii1 = _mm256_loadu_ps(ii_p.add(io + b + 8));
-                    let mut ar1 = _mm256_loadu_ps(acc_re_p.add(b + 8));
-                    let mut ai1 = _mm256_loadu_ps(acc_im_p.add(b + 8));
-                    ar1 = _mm256_fmadd_ps(xr1, ir1, ar1);
-                    ar1 = _mm256_fnmadd_ps(xi1, ii1, ar1);
-                    ai1 = _mm256_fmadd_ps(xr1, ii1, ai1);
-                    ai1 = _mm256_fmadd_ps(xi1, ir1, ai1);
-                    _mm256_storeu_ps(acc_re_p.add(b + 8), ar1);
-                    _mm256_storeu_ps(acc_im_p.add(b + 8), ai1);
-                }
-                b += 16;
+            let mut r_idx = head;
+            for p in 0..=head {
+                step_part!(r_idx, p);
+                r_idx = r_idx.wrapping_sub(1);
             }
-            p += 1;
+            let mut r_idx2 = num_partitions - 1;
+            for p in (head + 1)..num_partitions {
+                step_part!(r_idx2, p);
+                r_idx2 = r_idx2.wrapping_sub(1);
+            }
+
+            // SAFETY: `b + 32 <= BLOCK`.
+            unsafe {
+                _mm256_storeu_ps(acc_re_p.add(b), ar0);
+                _mm256_storeu_ps(acc_im_p.add(b), ai0);
+                _mm256_storeu_ps(acc_re_p.add(b + 8), ar1);
+                _mm256_storeu_ps(acc_im_p.add(b + 8), ai1);
+                _mm256_storeu_ps(acc_re_p.add(b + 16), ar2);
+                _mm256_storeu_ps(acc_im_p.add(b + 16), ai2);
+                _mm256_storeu_ps(acc_re_p.add(b + 24), ar3);
+                _mm256_storeu_ps(acc_im_p.add(b + 24), ai3);
+            }
+            b += 32;
         }
     }
 
