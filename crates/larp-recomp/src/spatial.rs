@@ -4027,6 +4027,352 @@ extern "win64" fn recomp_occl_cull_and_bin_mesh_tris(
     }
 }
 
+// ---------------------------------------------------------------------------
+// `OCCL_RasterizeBinnedTriangles` (`+0x5283bf0`, 4,414 B, 0.26% CPU):
+// Rasterizes binned large occluder triangles (`extent > 4`) into a 32×24-quad
+// (64×48 sub-pixel, 12 KiB) macro-tile Hi-Z depth buffer subdivided into 4×4
+// sub-tiles of 8×6 quads.
+//
+// Improvements over original `+0x5283bf0`:
+// - Eliminates the TLS static-local init check (`0x149e4ff40`, constant
+//   `sy * 192 + sx * 8`).
+// - Replaces the 62-instruction 16-lane `vpextrd` + scalar prefix-sum + stack
+//   index list (`23.5%` of original) with 2× `_mm256_movemask_ps` + `tzcnt`/`blsr`,
+//   plus an instant `aabb_mask == 0` early-out before edge evaluation.
+// - Splits each 8-quad sub-tile row into two 4-quad half-passes (`p = 0,1` and
+//   `p = 2,3`) so all 8 `rhs` edge/depth vectors stay live in 8 YMM registers
+//   across all rows — eliminating ALL 76 YMM stack spills/reloads per sub-tile
+//   (`24.6%` spill storm + heavy reloads across all 6 rows) and cutting the
+//   per-triangle row table from 24× YMM (768 B) to 24× XMM (384 B).
+// - Clamps active rows (`r_start..r_end`) and half-columns (`left`/`right`) per
+//   sub-tile with a conservative 0.5-quad (= 1 full sub-pixel) margin, skipping
+//   out-of-AABB border work while preserving bit-exact `vmaxps` semantics on the
+//   `1.0`-cleared reverse-Z tile buffer.
+// - Prefetches upcoming 64-byte `OcclTri` structs 2 triangles ahead.
+
+pub const OCCL_RASTERIZE_BINNED_TRIS_RVA: usize = 0x528_3bf0;
+pub(crate) const OCCL_RASTERIZE_BINNED_TRIS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0x18, 0x07, 0x00, 0x00, 0xc5, 0x78, 0x29, 0xbc, 0x24,
+];
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn occl_raster_half_subtile(
+    sub_base_256: core::arch::x86_64::__m256,
+    neg_a_256: core::arch::x86_64::__m256,
+    step_a: core::arch::x86_64::__m256,
+    step_b: core::arch::x86_64::__m256,
+    rows: &[[core::arch::x86_64::__m128; 4]; 6],
+    r_start: usize,
+    r_end: usize,
+    dst_base: *mut f32,
+) {
+    use core::arch::x86_64::*;
+
+    let va = _mm256_fmadd_ps(neg_a_256, step_a, sub_base_256);
+    let vb = _mm256_fmadd_ps(neg_a_256, step_b, sub_base_256);
+
+    let e0_a = _mm256_shuffle_ps::<0x00>(va, va);
+    let e1_a = _mm256_shuffle_ps::<0x55>(va, va);
+    let e2_a = _mm256_shuffle_ps::<0xaa>(va, va);
+    let z_a = _mm256_shuffle_ps::<0xff>(va, va);
+
+    let e0_b = _mm256_shuffle_ps::<0x00>(vb, vb);
+    let e1_b = _mm256_shuffle_ps::<0x55>(vb, vb);
+    let e2_b = _mm256_shuffle_ps::<0xaa>(vb, vb);
+    let z_b = _mm256_shuffle_ps::<0xff>(vb, vb);
+
+    let mut r = r_start;
+    while r < r_end {
+        unsafe {
+            let row = rows.get_unchecked(r);
+            let r_e0 = _mm256_broadcast_ps(row.get_unchecked(0));
+            let mut ma = _mm256_cmp_ps::<_CMP_LT_OS>(r_e0, e0_a);
+            let mut mb = _mm256_cmp_ps::<_CMP_LT_OS>(r_e0, e0_b);
+
+            let r_e1 = _mm256_broadcast_ps(row.get_unchecked(1));
+            ma = _mm256_and_ps(ma, _mm256_cmp_ps::<_CMP_LT_OS>(r_e1, e1_a));
+            mb = _mm256_and_ps(mb, _mm256_cmp_ps::<_CMP_LT_OS>(r_e1, e1_b));
+
+            let r_e2 = _mm256_broadcast_ps(row.get_unchecked(2));
+            ma = _mm256_and_ps(ma, _mm256_cmp_ps::<_CMP_LT_OS>(r_e2, e2_a));
+            mb = _mm256_and_ps(mb, _mm256_cmp_ps::<_CMP_LT_OS>(r_e2, e2_b));
+
+            let r_z = _mm256_broadcast_ps(row.get_unchecked(3));
+            let za = _mm256_and_ps(ma, _mm256_sub_ps(z_a, r_z));
+            let zb = _mm256_and_ps(mb, _mm256_sub_ps(z_b, r_z));
+
+            let p = dst_base.add(r * 128);
+            let old_a = _mm256_loadu_ps(p);
+            let old_b = _mm256_loadu_ps(p.add(8));
+            _mm256_storeu_ps(p, _mm256_max_ps(old_a, za));
+            _mm256_storeu_ps(p.add(8), _mm256_max_ps(old_b, zb));
+        }
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn occl_rasterize_binned_tris_avx2(
+    indices: *const u16,
+    count: i32,
+    tris: *const u8,
+    zbuf: *mut f32,
+    tile_origin: *const [f32; 4],
+) {
+    use core::arch::x86_64::*;
+
+    if count <= 0 {
+        return;
+    }
+    const ROW_EXPAND: [u32; 16] = [
+        0x0000, 0x000F, 0x00F0, 0x00FF, 0x0F00, 0x0F0F, 0x0FF0, 0x0FFF,
+        0xF000, 0xF00F, 0xF0F0, 0xF0FF, 0xFF00, 0xFF0F, 0xFFF0, 0xFFFF,
+    ];
+
+    let (tx, ty) = unsafe { ((*tile_origin)[0], (*tile_origin)[1]) };
+    let tx_4 = _mm_set1_ps(tx);
+    let ty_4 = _mm_set1_ps(ty);
+    let x_base_4 = _mm_add_ps(tx_4, _mm_setr_ps(0.0, 0.5, 0.0, 0.5));
+    let y_neg_4 = _mm_sub_ps(_mm_setr_ps(-0.0, -0.0, -0.5, -0.5), ty_4);
+    let sub_x_lo = _mm_add_ps(tx_4, _mm_setr_ps(0.0, 8.0, 16.0, 24.0));
+    let sub_x_hi = _mm_add_ps(tx_4, _mm_setr_ps(8.0, 16.0, 24.0, 32.0));
+    let sub_y_lo = _mm_add_ps(ty_4, _mm_setr_ps(0.0, 6.0, 12.0, 18.0));
+    let sub_y_hi = _mm_add_ps(ty_4, _mm_setr_ps(6.0, 12.0, 18.0, 24.0));
+
+    let sub_x_step8 = _mm256_setr_ps(0.0, 8.0, 16.0, 24.0, 0.0, 8.0, 16.0, 24.0);
+    let mul_0_neg1 = _mm256_setr_ps(-0.0, -0.0, -0.0, -0.0, -1.0, -1.0, -1.0, -1.0);
+    let mul_neg2_neg3 = _mm256_setr_ps(-2.0, -2.0, -2.0, -2.0, -3.0, -3.0, -3.0, -3.0);
+    let step_01 = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+    let step_23 = _mm256_setr_ps(2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0);
+    let step_45 = _mm256_setr_ps(4.0, 4.0, 4.0, 4.0, 5.0, 5.0, 5.0, 5.0);
+    let step_67 = _mm256_setr_ps(6.0, 6.0, 6.0, 6.0, 7.0, 7.0, 7.0, 7.0);
+
+    let sign_mask = _mm_set1_ps(-0.0f32);
+    let eight_4 = _mm_set1_ps(8.0f32);
+    let six_4 = _mm_set1_ps(6.0f32);
+
+    let n = count as usize;
+    let mut i = 0usize;
+    while i < n {
+        unsafe {
+            if i + 2 < n {
+                let pf_idx = usize::from(*indices.add(i + 2));
+                _mm_prefetch(tris.add(pf_idx << 6) as *const i8, _MM_HINT_T0);
+            }
+            let tri_idx = usize::from(*indices.add(i));
+            let tri = tris.add(tri_idx << 6) as *const f32;
+
+            // Load triangle AABB `[min_x, max_x, min_y, max_y]` in one 16 B load.
+            let bbox = _mm_loadu_ps(tri.add(12));
+            let min_x4 = _mm_shuffle_ps::<0x00>(bbox, bbox);
+            let max_x4 = _mm_shuffle_ps::<0x55>(bbox, bbox);
+            let min_y4 = _mm_shuffle_ps::<0xaa>(bbox, bbox);
+            let max_y4 = _mm_shuffle_ps::<0xff>(bbox, bbox);
+
+            let col_ok = _mm_and_ps(
+                _mm_cmp_ps::<_CMP_LT_OS>(min_x4, sub_x_hi),
+                _mm_cmp_ps::<_CMP_LT_OS>(sub_x_lo, max_x4),
+            );
+            let row_ok = _mm_and_ps(
+                _mm_cmp_ps::<_CMP_LT_OS>(min_y4, sub_y_hi),
+                _mm_cmp_ps::<_CMP_LT_OS>(sub_y_lo, max_y4),
+            );
+            let col4 = _mm_movemask_ps(col_ok) as u32;
+            let row4 = _mm_movemask_ps(row_ok) as u32;
+            let aabb_mask = (col4 * 0x1111) & *ROW_EXPAND.get_unchecked(row4 as usize);
+            if aabb_mask == 0 {
+                i += 1;
+                continue;
+            }
+
+            let b_vec = _mm_loadu_ps(tri.add(4));
+            let a_vec = _mm_loadu_ps(tri.add(8));
+            let neg_a = _mm_xor_ps(a_vec, sign_mask);
+            let neg_b = _mm_xor_ps(b_vec, sign_mask);
+
+            // Trivial-reject corner of each 8×6 sub-tile (exact match to +0x5283e26..+0x5283f3c).
+            let dx_corner = _mm_and_ps(_mm_cmp_ps::<_CMP_LT_OS>(a_vec, neg_a), eight_4);
+            let dy_corner = _mm_and_ps(_mm_cmp_ps::<_CMP_NLT_US>(b_vec, neg_b), six_4);
+            let mut corner = _mm_mul_ps(a_vec, tx_4);
+            corner = _mm_fnmadd_ps(b_vec, ty_4, corner);
+            corner = _mm_fnmadd_ps(b_vec, dy_corner, corner);
+            corner = _mm_fmadd_ps(a_vec, dx_corner, corner);
+
+            let b6 = _mm_mul_ps(b_vec, six_4);
+            let b6_256 = _mm256_set_m128(b6, b6);
+            let corner_256 = _mm256_set_m128(corner, corner);
+            let rows01 = _mm256_fmadd_ps(b6_256, mul_0_neg1, corner_256);
+            let rows23 = _mm256_fmadd_ps(b6_256, mul_neg2_neg3, corner_256);
+
+            let c_vec = _mm_loadu_ps(tri);
+            let na0 = _mm256_broadcastss_ps(neg_a);
+            let na1 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(neg_a, neg_a));
+            let na2 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(neg_a, neg_a));
+            let e0_rhs = _mm256_fmadd_ps(sub_x_step8, na0, _mm256_broadcastss_ps(c_vec));
+            let e1_rhs = _mm256_fmadd_ps(
+                sub_x_step8,
+                na1,
+                _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(c_vec, c_vec)),
+            );
+            let e2_rhs = _mm256_fmadd_ps(
+                sub_x_step8,
+                na2,
+                _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(c_vec, c_vec)),
+            );
+
+            let pass01 = _mm256_and_ps(
+                _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_LT_OS>(_mm256_shuffle_ps::<0x00>(rows01, rows01), e0_rhs),
+                    _mm256_cmp_ps::<_CMP_LT_OS>(_mm256_shuffle_ps::<0x55>(rows01, rows01), e1_rhs),
+                ),
+                _mm256_cmp_ps::<_CMP_LT_OS>(_mm256_shuffle_ps::<0xaa>(rows01, rows01), e2_rhs),
+            );
+            let pass23 = _mm256_and_ps(
+                _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_LT_OS>(_mm256_shuffle_ps::<0x00>(rows23, rows23), e0_rhs),
+                    _mm256_cmp_ps::<_CMP_LT_OS>(_mm256_shuffle_ps::<0x55>(rows23, rows23), e1_rhs),
+                ),
+                _mm256_cmp_ps::<_CMP_LT_OS>(_mm256_shuffle_ps::<0xaa>(rows23, rows23), e2_rhs),
+            );
+
+            let edge_mask = (_mm256_movemask_ps(pass01) as u32)
+                | ((_mm256_movemask_ps(pass23) as u32) << 8);
+            let mut active = aabb_mask & edge_mask;
+            if active == 0 {
+                i += 1;
+                continue;
+            }
+
+            // Precompute 6×4 128-bit row terms (384 B, 6 cache lines, bit-exact stepping).
+            let mut r0 = _mm_fmadd_ps(
+                _mm_shuffle_ps::<0x00>(b_vec, b_vec),
+                y_neg_4,
+                _mm_mul_ps(_mm_shuffle_ps::<0x00>(a_vec, a_vec), x_base_4),
+            );
+            let mut r1 = _mm_fmadd_ps(
+                _mm_shuffle_ps::<0x55>(b_vec, b_vec),
+                y_neg_4,
+                _mm_mul_ps(_mm_shuffle_ps::<0x55>(a_vec, a_vec), x_base_4),
+            );
+            let mut r2 = _mm_fmadd_ps(
+                _mm_shuffle_ps::<0xaa>(b_vec, b_vec),
+                y_neg_4,
+                _mm_mul_ps(_mm_shuffle_ps::<0xaa>(a_vec, a_vec), x_base_4),
+            );
+            let mut r3 = _mm_fmadd_ps(
+                _mm_shuffle_ps::<0xff>(b_vec, b_vec),
+                y_neg_4,
+                _mm_mul_ps(_mm_shuffle_ps::<0xff>(a_vec, a_vec), x_base_4),
+            );
+            let s0 = _mm_shuffle_ps::<0x00>(neg_b, neg_b);
+            let s1 = _mm_shuffle_ps::<0x55>(neg_b, neg_b);
+            let s2 = _mm_shuffle_ps::<0xaa>(neg_b, neg_b);
+            let s3 = _mm_shuffle_ps::<0xff>(neg_b, neg_b);
+
+            let mut rows = [[r0; 4]; 6];
+            rows[0] = [r0, r1, r2, r3];
+            let mut rr = 1usize;
+            while rr < 6 {
+                r0 = _mm_add_ps(r0, s0);
+                r1 = _mm_add_ps(r1, s1);
+                r2 = _mm_add_ps(r2, s2);
+                r3 = _mm_add_ps(r3, s3);
+                rows[rr] = [r0, r1, r2, r3];
+                rr += 1;
+            }
+
+            let neg_a_256 = _mm256_set_m128(neg_a, neg_a);
+            let tri_min_x = _mm_cvtss_f32(min_x4);
+            let tri_max_x = _mm_cvtss_f32(max_x4);
+            let tri_min_y = _mm_cvtss_f32(min_y4);
+            let tri_max_y = _mm_cvtss_f32(max_y4);
+
+            while active != 0 {
+                let sub = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let sx = sub & 3;
+                let sy = sub >> 2;
+                let sub_x_rel = (sx * 8) as f32;
+                let sub_y_rel = (sy * 6) as f32;
+                let sub_y_world = ty + sub_y_rel;
+
+                // Conservative row range with >= 0.5-quad (= 1 sub-pixel) margin.
+                let r_start = if tri_min_y <= sub_y_world {
+                    0usize
+                } else {
+                    ((tri_min_y - sub_y_world) as usize).min(6)
+                };
+                let r_end = if tri_max_y + 0.5 <= sub_y_world {
+                    0usize
+                } else {
+                    ((tri_max_y + 1.5 - sub_y_world) as usize).min(6)
+                };
+                if r_start >= r_end {
+                    continue;
+                }
+
+                let sub_base = _mm_fnmadd_ps(
+                    a_vec,
+                    _mm_set1_ps(sub_x_rel),
+                    _mm_fmadd_ps(b_vec, _mm_set1_ps(sub_y_rel), c_vec),
+                );
+                let sub_base_256 = _mm256_set_m128(sub_base, sub_base);
+                let sub_zbuf = zbuf.add(sy * 768 + sx * 32);
+                let sub_x_world = tx + sub_x_rel;
+
+                if tri_min_x < sub_x_world + 4.0 {
+                    occl_raster_half_subtile(
+                        sub_base_256,
+                        neg_a_256,
+                        step_01,
+                        step_23,
+                        &rows,
+                        r_start,
+                        r_end,
+                        sub_zbuf,
+                    );
+                }
+                if tri_max_x + 0.5 > sub_x_world + 4.0 {
+                    occl_raster_half_subtile(
+                        sub_base_256,
+                        neg_a_256,
+                        step_45,
+                        step_67,
+                        &rows,
+                        r_start,
+                        r_end,
+                        sub_zbuf.add(16),
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Replacement for `OCCL_RasterizeBinnedTriangles` (`+0x5283bf0`, 4,414 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_occl_rasterize_binned_triangles(
+    indices: *const u16,
+    count: i32,
+    tris: *const u8,
+    zbuf: *mut f32,
+    tile_origin: *const [f32; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        occl_rasterize_binned_tris_avx2(indices, count, tris, zbuf, tile_origin);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (indices, count, tris, zbuf, tile_origin);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // `JOB_WorkStealEntityVFuncLoop` (`+0x4eea9a0`, 205 B, 0.153% CPU).
 // ----------------------------------------------------------------------------
@@ -8424,6 +8770,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_occl_cull_and_bin_mesh_tris as *const () as usize,
         },
         FunctionTarget {
+            name: "OCCL_RasterizeBinnedTriangles",
+            offset: OCCL_RASTERIZE_BINNED_TRIS_RVA,
+            prologue: OCCL_RASTERIZE_BINNED_TRIS_PROLOGUE,
+            replacement: recomp_occl_rasterize_binned_triangles as *const () as usize,
+        },
+        FunctionTarget {
             name: "JOB_WorkStealEntityVFuncLoop",
             offset: JOB_WORK_STEAL_ENTITY_VFUNC_RVA,
             prologue: JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE,
@@ -10998,5 +11350,248 @@ mod tests {
             [1.0, 0.0, 1.0, 1.0],
             [0.0, 1.0, 1.0, 1.0],
         ));
+    }
+
+    #[test]
+    fn occl_rasterize_binned_triangles_matches_scalar_reference() {
+        // Exact instruction-for-instruction scalar translation of `+0x5283bf0`.
+        fn reference_raster(
+            indices: &[u16],
+            tris: &[[[f32; 4]; 4]],
+            zbuf: &mut [f32; 3072],
+            tile_origin: [f32; 4],
+        ) {
+            let tx = tile_origin[0];
+            let ty = tile_origin[1];
+            let x_off = [0.0f32, 0.5, 0.0, 0.5];
+            let y_neg_off = [-0.0f32, -0.0, -0.5, -0.5];
+
+            for &idx in indices {
+                let tri = &tris[idx as usize];
+                let c = tri[0];
+                let b = tri[1];
+                let a = tri[2];
+                let bbox = tri[3];
+                let (min_x, max_x, min_y, max_y) = (bbox[0], bbox[1], bbox[2], bbox[3]);
+
+                let mut active_subs = Vec::new();
+                for sy in 0..4usize {
+                    let row_ok = min_y < ty + (((sy + 1) * 6) as f32) && ty + ((sy * 6) as f32) < max_y;
+                    for sx in 0..4usize {
+                        let col_ok =
+                            min_x < tx + (((sx + 1) * 8) as f32) && tx + ((sx * 8) as f32) < max_x;
+                        if !(row_ok && col_ok) {
+                            continue;
+                        }
+                        let mut edge_ok = true;
+                        for k in 0..3 {
+                            let dx_c = if a[k] < -a[k] { 8.0f32 } else { 0.0f32 };
+                            let dy_c = if !(b[k] < -b[k]) { 6.0f32 } else { 0.0f32 };
+                            let mut corner = a[k] * tx;
+                            corner = (-b[k]).mul_add(ty, corner);
+                            corner = (-b[k]).mul_add(dy_c, corner);
+                            corner = a[k].mul_add(dx_c, corner);
+                            let lhs = (b[k] * 6.0f32).mul_add(-(sy as f32), corner);
+                            let rhs = (-a[k]).mul_add((sx * 8) as f32, c[k]);
+                            if !(lhs < rhs) {
+                                edge_ok = false;
+                                break;
+                            }
+                        }
+                        if edge_ok {
+                            active_subs.push((sx, sy));
+                        }
+                    }
+                }
+                if active_subs.is_empty() {
+                    continue;
+                }
+
+                let mut rows = [[[0.0f32; 4]; 4]; 6];
+                for k in 0..4 {
+                    for s in 0..4 {
+                        rows[0][k][s] = b[k].mul_add(y_neg_off[s] - ty, a[k] * (tx + x_off[s]));
+                    }
+                    for r in 1..6 {
+                        for s in 0..4 {
+                            rows[r][k][s] = rows[r - 1][k][s] + (-b[k]);
+                        }
+                    }
+                }
+
+                for (sx, sy) in active_subs {
+                    let sub_x_rel = (sx * 8) as f32;
+                    let sub_y_rel = (sy * 6) as f32;
+                    let mut sub_base = [0.0f32; 4];
+                    for k in 0..4 {
+                        sub_base[k] = (-a[k]).mul_add(sub_x_rel, b[k].mul_add(sub_y_rel, c[k]));
+                    }
+                    let base_off = sy * 768 + sx * 32;
+                    for r in 0..6 {
+                        for q in 0..8 {
+                            let mut rhs = [0.0f32; 4];
+                            for k in 0..4 {
+                                rhs[k] = (-a[k]).mul_add(q as f32, sub_base[k]);
+                            }
+                            for s in 0..4 {
+                                let inside = rows[r][0][s] < rhs[0]
+                                    && rows[r][1][s] < rhs[1]
+                                    && rows[r][2][s] < rhs[2];
+                                let z = if inside { rhs[3] - rows[r][3][s] } else { 0.0f32 };
+                                let dst = base_off + r * 128 + q * 4 + s;
+                                let old = zbuf[dst];
+                                zbuf[dst] = if old > z { old } else { z };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build a valid 64-byte `OcclTri` using the exact same equations as `OCCL_BinRasterTriangle`.
+        fn make_occl_tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> Option<[[f32; 4]; 4]> {
+            let area2 = (v0[0] - v1[0]) * (v2[1] - v0[1]) - (v0[1] - v1[1]) * (v2[0] - v0[0]);
+            if !(area2 > 1e-4) {
+                return None;
+            }
+            let ex = [v0[0] - v1[0], v1[0] - v2[0], v2[0] - v0[0], 0.0];
+            let ey = [v0[1] - v1[1], v1[1] - v2[1], v2[1] - v0[1], 0.0];
+            let vx = [v0[0], v1[0], v2[0], 0.0];
+            let vy = [v0[1], v1[1], v2[1], 0.0];
+            let inv_area = 1.0 / area2;
+            let inv_z0 = v0[2];
+            let inv_z1 = v1[2];
+            let inv_z2 = v2[2];
+            let dz_dx = ((inv_z1 - inv_z0) * (v2[1] - v0[1]) - (inv_z2 - inv_z0) * (v1[1] - v0[1]))
+                * inv_area;
+            let dz_dy = ((inv_z2 - inv_z0) * (v1[0] - v0[0]) - (inv_z1 - inv_z0) * (v2[0] - v0[0]))
+                * inv_area;
+            let z_const = inv_z0 - dz_dx * v0[0] - dz_dy * v0[1];
+            let mut r0 = [0.0f32; 4];
+            let mut r1 = [0.0f32; 4];
+            let mut r2 = [0.0f32; 4];
+            for k in 0..3 {
+                r0[k] = ey[k] * vx[k] - ex[k] * vy[k];
+                r1[k] = ex[k];
+                r2[k] = ey[k];
+            }
+            r0[3] = z_const;
+            r1[3] = -dz_dy;
+            r2[3] = dz_dx;
+            let min_x = v0[0].min(v1[0]).min(v2[0]).floor();
+            let max_x = v0[0].max(v1[0]).max(v2[0]);
+            let min_y = v0[1].min(v1[1]).min(v2[1]).floor();
+            let max_y = v0[1].max(v1[1]).max(v2[1]);
+            Some([r0, r1, r2, [min_x, max_x, min_y, max_y]])
+        }
+
+        let mut seed = 0x51a7_9b23_c0de_f00du64;
+        let next_f = |s: &mut u64, lo: f32, hi: f32| -> f32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (((*s >> 32) as u32 & 0xffff) as f32 / 65535.0) * (hi - lo)
+        };
+
+        let tile_origins = [
+            [0.0f32, 0.0, 0.0, 0.0],
+            [32.0, 0.0, 32.0, 32.0],
+            [64.0, 24.0, 64.0, 64.0],
+            [96.0, 48.0, 96.0, 96.0],
+        ];
+
+        let mut tris = Vec::new();
+        // Edge-aligned, full-tile, half-subtile-straddling, and off-tile triangles.
+        let special = [
+            ([0.0, 0.0, 2.0], [0.0, 24.0, 3.0], [32.0, 0.0, 4.0]),
+            ([3.5, 5.5, 5.0], [3.5, 18.5, 6.0], [28.5, 12.0, 7.0]),
+            ([4.0, 0.0, 2.5], [4.0, 6.0, 3.5], [8.0, 3.0, 4.5]),
+            ([36.0, 2.0, 8.0], [36.0, 14.0, 9.0], [44.0, 8.0, 10.0]),
+            ([120.0, 60.0, 1.5], [120.0, 70.0, 2.5], [127.0, 65.0, 3.5]),
+            ([10.0, 10.0, 2.0], [10.2, 22.0, 2.5], [10.4, 10.1, 3.0]), // needle-thin
+        ];
+        for (a, b, c) in special {
+            if let Some(t) = make_occl_tri(a, b, c) {
+                tris.push(t);
+            }
+        }
+        // 600 randomized triangles covering all shapes, depths, and screen locations.
+        while tris.len() < 600 {
+            let cx = next_f(&mut seed, -4.0, 132.0);
+            let cy = next_f(&mut seed, -4.0, 76.0);
+            let span = next_f(&mut seed, 1.0, 40.0);
+            let v0 = [
+                cx + next_f(&mut seed, -span, span),
+                cy + next_f(&mut seed, -span, span),
+                next_f(&mut seed, 1.05, 50.0),
+            ];
+            let v1 = [
+                cx + next_f(&mut seed, -span, span),
+                cy + next_f(&mut seed, -span, span),
+                next_f(&mut seed, 1.05, 50.0),
+            ];
+            let v2 = [
+                cx + next_f(&mut seed, -span, span),
+                cy + next_f(&mut seed, -span, span),
+                next_f(&mut seed, 1.05, 50.0),
+            ];
+            if let Some(t) = make_occl_tri(v0, v1, v2).or_else(|| make_occl_tri(v0, v2, v1)) {
+                tris.push(t);
+            }
+        }
+
+        // Non-sequential index order to exercise prefetch + indexing.
+        let indices: Vec<u16> = (0..tris.len() as u16).rev().collect();
+
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let mut total_modified = 0usize;
+            for origin in tile_origins {
+                let mut ref_z = [1.0f32; 3072];
+                let mut avx_z = [1.0f32; 3072];
+                reference_raster(&indices, &tris, &mut ref_z, origin);
+                unsafe {
+                    occl_rasterize_binned_tris_avx2(
+                        indices.as_ptr(),
+                        indices.len() as i32,
+                        tris.as_ptr().cast(),
+                        avx_z.as_mut_ptr(),
+                        &origin,
+                    );
+                }
+                for (k, (&a, &b)) in ref_z.iter().zip(avx_z.iter()).enumerate() {
+                    if a != 1.0 {
+                        total_modified += 1;
+                    }
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "tile origin {origin:?} pixel {k}: ref={a} ({:#x}) vs avx={b} ({:#x})",
+                        a.to_bits(),
+                        b.to_bits()
+                    );
+                }
+            }
+            // Verify the test actually rasterized thousands of pixels across tiles.
+            assert!(total_modified > 4000, "too few rasterized pixels: {total_modified}");
+
+            // Zero / negative count must be a no-op.
+            let mut untouched = [1.0f32; 3072];
+            unsafe {
+                occl_rasterize_binned_tris_avx2(
+                    indices.as_ptr(),
+                    0,
+                    tris.as_ptr().cast(),
+                    untouched.as_mut_ptr(),
+                    &tile_origins[0],
+                );
+                occl_rasterize_binned_tris_avx2(
+                    indices.as_ptr(),
+                    -5,
+                    tris.as_ptr().cast(),
+                    untouched.as_mut_ptr(),
+                    &tile_origins[0],
+                );
+            }
+            assert!(untouched.iter().all(|&v| v.to_bits() == 1.0f32.to_bits()));
+        }
     }
 }

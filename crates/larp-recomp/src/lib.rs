@@ -1129,6 +1129,7 @@ mod tests {
             ("ANIM_ComposeRelativeBoneQuatTransform", spatial::ANIM_COMPOSE_RELATIVE_BONE_QTS_RVA, spatial::ANIM_COMPOSE_RELATIVE_BONE_QTS_PROLOGUE),
             ("OCCL_BinRasterTriangle", spatial::OCCL_BIN_RASTER_TRIANGLE_RVA, spatial::OCCL_BIN_RASTER_TRIANGLE_PROLOGUE),
             ("OCCL_CullAndBinOcclMeshTriangles", spatial::OCCL_CULL_AND_BIN_MESH_TRIS_RVA, spatial::OCCL_CULL_AND_BIN_MESH_TRIS_PROLOGUE),
+            ("OCCL_RasterizeBinnedTriangles", spatial::OCCL_RASTERIZE_BINNED_TRIS_RVA, spatial::OCCL_RASTERIZE_BINNED_TRIS_PROLOGUE),
             ("JOB_WorkStealEntityVFuncLoop", spatial::JOB_WORK_STEAL_ENTITY_VFUNC_RVA, spatial::JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE),
             ("ANIM_DecompressQuantizedChannels", spatial::ANIM_DECOMPRESS_QUANTIZED_CHANNELS_RVA, spatial::ANIM_DECOMPRESS_QUANTIZED_CHANNELS_PROLOGUE),
             ("ANIM_PushCommandSlot", spatial::ANIM_PUSH_COMMAND_SLOT_RVA, spatial::ANIM_PUSH_COMMAND_SLOT_PROLOGUE),
