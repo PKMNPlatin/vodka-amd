@@ -136,9 +136,17 @@ use crate::object::This;
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
-/// the submitting thread looks.
-const IDLE_FRAMES: u64 = 4;
-const SWEEP_FRAMES: u64 = 4;
+/// the submitting thread looks. Under normal VRAM and staging-slot headroom,
+/// sweeping every 30 frames with a 60-frame idle window keeps periodic passes
+/// (shadow cascades, probes, decals, occluded draws) staged instead of
+/// evicting and recreating them every 4 frames and invalidating `MOVED` caches.
+/// Under VRAM or staging-slot pressure, both drop back to 4 frames.
+const IDLE_FRAMES: u64 = 60;
+const SWEEP_FRAMES: u64 = 30;
+const PRESSURE_IDLE_FRAMES: u64 = 4;
+const PRESSURE_SWEEP_FRAMES: u64 = 4;
+/// Frames of inactivity after which an idle thread's per-frame `FrameSet` ends.
+const DEAD_MINE_FRAMES: u64 = 16;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -2818,20 +2826,38 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
-/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
-/// the sets of threads that make views no more. Called before a submission
-/// starts, by the thread that submits.
+/// Periodically lets go of kept views no list used recently and of those that
+/// answer no more, and ends the sets of threads that make views no more.
+/// Called before a submission starts, by the thread that submits.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+    if frame < last + PRESSURE_SWEEP_FRAMES {
+        return;
+    }
+    let under_pressure = crate::cardmem::tight_budget()
+        || heap().is_some_and(|h| {
+            let handed = h.next.load(Relaxed);
+            if handed <= h.slots / 2 {
+                return false;
+            }
+            let free = h.free.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
+            handed.saturating_sub(free) > h.slots / 2
+        });
+    let (sweep_interval, idle_frames) = if under_pressure {
+        (PRESSURE_SWEEP_FRAMES, PRESSURE_IDLE_FRAMES as u32)
+    } else {
+        (SWEEP_FRAMES, IDLE_FRAMES as u32)
+    };
+    if frame < last + sweep_interval
+        || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err()
+    {
         return;
     }
     let now = (frame.saturating_add(1)).min(u64::from(u32::MAX)) as u32;
-    let idle_frames = IDLE_FRAMES as u32;
     let mut ended: Vec<Ended> = Vec::new();
+    let mut any_moved = false;
     let mut sweep_live = Live::default();
     sweep_live.begin();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
@@ -2856,7 +2882,7 @@ pub(crate) fn sweep() {
                     continue;
                 }
                 if key != 0 {
-                    moved_now();
+                    any_moved = true;
                 }
                 let e = &page.entries[n];
                 // (Busy: a making; looked at again next time.)
@@ -2883,6 +2909,11 @@ pub(crate) fn sweep() {
                 }
             }
         }
+    }
+    // Publish one `MOVED` bump for all swept keys before `retire_all` stamps
+    // them under `ORDER`, avoiding per-slot cache-line bouncing on `MOVED`.
+    if any_moved {
+        moved_now();
     }
     sweep_live.end();
     for shared in &SHARED {
@@ -2916,7 +2947,7 @@ pub(crate) fn sweep() {
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+        if frame >= mine.framed_in + DEAD_MINE_FRAMES {
             mine.next_set(frame);
         }
     }
