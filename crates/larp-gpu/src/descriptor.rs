@@ -240,19 +240,10 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
-/// Runs `f` on `handle`'s host heap slot once materialized, or queues `index`
-/// in `pending` for replay on first bind when `heap.host` is not yet created.
-fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
-    let Some((heap, index)) = shader_slot(handle) else {
-        return;
-    };
-    let fast = heap.host_fast.0.load(std::sync::atomic::Ordering::Acquire);
-    if !fast.is_null() {
-        // SAFETY: `host_fast` is published with Release after `heap.host` owns
-        // the `Arc<HostHeap>`, which lives for the entire lifetime of `heap`.
-        f(unsafe { &*fast }, index);
-        return;
-    }
+/// Cold fallback for [`with_host_or_pending`] when `heap.host_fast` is not yet published.
+#[cold]
+#[inline(never)]
+fn with_host_or_pending_slow(heap: &Heap, index: u32, f: impl FnOnce(&host::HostHeap, u32)) {
     // The host heap is there (it is published once, after the writes that
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
@@ -272,6 +263,23 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
             }
         }
     }
+}
+
+/// Runs `f` on `handle`'s host heap slot once materialized, or queues `index`
+/// in `pending` for replay on first bind when `heap.host` is not yet created.
+#[inline(always)]
+fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
+    let Some((heap, index)) = shader_slot(handle) else {
+        return;
+    };
+    let fast = heap.host_fast.0.load(std::sync::atomic::Ordering::Acquire);
+    if !fast.is_null() {
+        // SAFETY: `host_fast` is published with Release after `heap.host` owns
+        // the `Arc<HostHeap>`, which lives for the entire lifetime of `heap`.
+        f(unsafe { &*fast }, index);
+        return;
+    }
+    with_host_or_pending_slow(heap, index, f);
 }
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
@@ -363,8 +371,50 @@ fn remake_known(handle: u64, by: host::By, key: u64, view: &View) {
     with_host_or_pending(handle, |host, index| host.remake_known(index, handle, by, key, view));
 }
 
+/// Cold helper for [`remake_known_placed_buffer`] so `View::Placed` construction
+/// and `HostHeap::remake_known` do not inflate `create_placed_srv`'s stack frame.
+#[cold]
+#[inline(never)]
+fn remake_known_placed_slow(
+    heap: &Heap,
+    index: u32,
+    handle: u64,
+    by: host::By,
+    key: u64,
+    unordered: bool,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+) {
+    let fast = heap.host_fast.0.load(std::sync::atomic::Ordering::Acquire);
+    if !fast.is_null() {
+        let view = View::Placed(unordered, *resource, *desc);
+        // SAFETY: `host_fast` lives for the lifetime of `heap`.
+        unsafe { &*fast }.remake_known(index, handle, by, key, &view);
+        return;
+    }
+    with_host_or_pending_slow(heap, index, |host, idx| {
+        let view = View::Placed(unordered, *resource, *desc);
+        host.remake_known(idx, handle, by, key, &view);
+    });
+}
+
+#[inline(always)]
+fn remake_known_placed_buffer(
+    handle: u64,
+    by: host::By,
+    key: u64,
+    unordered: bool,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+) {
+    if let Some((heap, index)) = shader_slot(handle) {
+        remake_known_placed_slow(heap, index, handle, by, key, unordered, resource, desc);
+    }
+}
+
 /// [`remake_known`] that constructs [`View`] only when `handle` lies in a
 /// materialized shader-visible heap.
+#[cfg_attr(not(test), allow(dead_code))]
 fn remake_known_lazy(handle: u64, by: host::By, key: u64, make_view: impl FnOnce() -> View) {
     with_host_or_pending(handle, |host, index| {
         let view = make_view();
@@ -767,23 +817,56 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 /// its high bits in [`SHAPE_INDEX`]. Processes the 28 `u32` words as 14 `u64`
 /// pairs across two independent multiply-xor lanes (~4.5x lower latency than
 /// 28 serial 32-bit multiplies).
-#[inline]
+#[inline(always)]
 fn shape_hash(shape: &Shape) -> u64 {
     const K0: u64 = 0x9E37_79B9_7F4A_7C15;
     const K1: u64 = 0xBF58_476D_1CE4_E5B9;
     let mut h0 = u64::from(shape.0).wrapping_mul(K0);
     let mut h1 = K1;
-    let a = &shape.1;
-    let b = &shape.2;
-    for i in 0..7 {
-        let w0 = u64::from(a[2 * i]) | (u64::from(a[2 * i + 1]) << 32);
-        let w1 = u64::from(b[2 * i]) | (u64::from(b[2 * i + 1]) << 32);
-        h0 = (h0 ^ w0).wrapping_mul(K0);
-        h1 = (h1 ^ w1).wrapping_mul(K1);
+    let a = shape.1.as_ptr() as *const u64;
+    let b = shape.2.as_ptr() as *const u64;
+    // SAFETY: `shape.1` is 56 B (7 u64s) and `shape.2` is 56 B (words 10..14 are
+    // always zeroed by `shape_of_placed`, so only the first 5 u64s vary).
+    unsafe {
+        for i in 0..5 {
+            h0 = (h0 ^ a.add(i).read_unaligned()).wrapping_mul(K0);
+            h1 = (h1 ^ b.add(i).read_unaligned()).wrapping_mul(K1);
+        }
+        h0 = (h0 ^ a.add(5).read_unaligned()).wrapping_mul(K0);
+        h0 = (h0 ^ a.add(6).read_unaligned()).wrapping_mul(K0);
     }
     let mut h = h0 ^ h1.rotate_left(27);
     h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^ (h >> 31)
+}
+
+/// Branchless wide comparison for [`Shape`] (1 byte + 56 bytes + 40 live bytes;
+/// `shape.2[10..14]` are always zero).
+#[inline(always)]
+fn shapes_eq(a: &Shape, b: &Shape) -> bool {
+    if a.0 != b.0 {
+        return false;
+    }
+    let a1 = a.1.as_ptr() as *const u64;
+    let b1 = b.1.as_ptr() as *const u64;
+    let a2 = a.2.as_ptr() as *const u64;
+    let b2 = b.2.as_ptr() as *const u64;
+    // SAFETY: `Shape` arrays are 56 B (7 u64s); words `shape.2[10..14]` are always 0.
+    unsafe {
+        let mut diff = (a1.read_unaligned() ^ b1.read_unaligned())
+            | (a1.add(1).read_unaligned() ^ b1.add(1).read_unaligned())
+            | (a1.add(2).read_unaligned() ^ b1.add(2).read_unaligned())
+            | (a1.add(3).read_unaligned() ^ b1.add(3).read_unaligned())
+            | (a1.add(4).read_unaligned() ^ b1.add(4).read_unaligned())
+            | (a1.add(5).read_unaligned() ^ b1.add(5).read_unaligned())
+            | (a1.add(6).read_unaligned() ^ b1.add(6).read_unaligned());
+        diff |= (a2.read_unaligned() ^ b2.read_unaligned())
+            | (a2.add(1).read_unaligned() ^ b2.add(1).read_unaligned())
+            | (a2.add(2).read_unaligned() ^ b2.add(2).read_unaligned())
+            | (a2.add(3).read_unaligned() ^ b2.add(3).read_unaligned())
+            | (a2.add(4).read_unaligned() ^ b2.add(4).read_unaligned());
+        diff == 0
+    }
 }
 
 /// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],
@@ -814,7 +897,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
         }
         if (entry & SHAPE_TAG_MASK) == tag {
             let n = (entry & SHAPE_INDEX_MASK) - 1;
-            if shape_at(n as usize) == Some(shape) {
+            if shape_at(n as usize).is_some_and(|stored| shapes_eq(stored, shape)) {
                 return Ok(n);
             }
         }
@@ -903,16 +986,41 @@ fn shape_cached(shape: &Shape, h: u64) -> Option<u32> {
     let known = SHAPE_NUMBERS.with(|kept| {
         let table = kept.get_table()?;
         let s = &table[set];
-        for w in 0..4 {
-            let num_plus_one = s.numbers[w];
-            if num_plus_one != 0 && s.hashes[w] == h {
-                let n = num_plus_one - 1;
-                if shape_at(n as usize).is_some_and(|stored| stored == shape) {
-                    return Some(n);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use core::arch::x86_64::*;
+            // SAFETY: `ShapeSet` is 64-byte aligned, so `s.hashes` is 32-byte aligned.
+            let mut mask = unsafe {
+                let vh = _mm256_load_si256(s.hashes.as_ptr().cast::<__m256i>());
+                let cmp = _mm256_cmpeq_epi64(vh, _mm256_set1_epi64x(h as i64));
+                _mm256_movemask_pd(_mm256_castsi256_pd(cmp)) as u32
+            };
+            while mask != 0 {
+                let w = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let num_plus_one = s.numbers[w];
+                if num_plus_one != 0 {
+                    let n = num_plus_one - 1;
+                    if shape_at(n as usize).is_some_and(|stored| shapes_eq(stored, shape)) {
+                        return Some(n);
+                    }
                 }
             }
+            None
         }
-        None
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            for w in 0..4 {
+                let num_plus_one = s.numbers[w];
+                if num_plus_one != 0 && s.hashes[w] == h {
+                    let n = num_plus_one - 1;
+                    if shape_at(n as usize).is_some_and(|stored| shapes_eq(stored, shape)) {
+                        return Some(n);
+                    }
+                }
+            }
+            None
+        }
     });
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
@@ -1200,28 +1308,27 @@ impl Views {
     }
 }
 
-/// The two words that name a placed view without cloning it or repeating
-/// [`normalize_placed_desc`] when the caller already normalized `desc`.
-fn words_for_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], normalized: bool) -> [u32; 2] {
-    let key_res = crate::resource::placed_desc_key(resource);
-    let (shape, address) = shape_of_placed(unordered, key_res, desc, normalized);
-    let hash = shape_hash(&shape);
+/// Cold fallback when [`words_for_placed`] misses `shape_cached`, encounters a
+/// mip handle, or sees an address outside [`PLACED_ADDRESS_BITS`]. Outlining keeps
+/// `View::Placed` construction and `VIEWS` mutex unwind frames out of `create_placed_srv`.
+#[cold]
+#[inline(never)]
+fn words_for_placed_slow(
+    unordered: bool,
+    key_res: [u32; 14],
+    desc: &[u32; 16],
+    normalized: bool,
+    shape: Shape,
+    hash: u64,
+    address: u64,
+) -> [u32; 2] {
     if crate::mips::is_handle(address)
         && let Some(shape) = shape_number_with_hash(shape, hash)
     {
         return mip_words(shape, address);
     }
+    let norm_desc = if normalized { *desc } else { normalize_placed_desc(unordered, desc) };
     if address >> PLACED_ADDRESS_BITS == 0 {
-        // Fast path: check TLS 4-way tag cache then lock-free SHAPE_INDEX once.
-        // Any cached/indexed shape is already registered, so `setnames`
-        // cannot claim it; this eliminates a second `shape_hash` and
-        // global `SHAPE_INDEX` probe on every recurring placed view.
-        if let Some(n) = shape_cached(&shape, hash) {
-            #[cfg(feature = "diagnostics")]
-            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return placed_words(n, address);
-        }
-        let norm_desc = if normalized { *desc } else { normalize_placed_desc(unordered, desc) };
         if !crate::mips::is_handle(address)
             && key_res[0] == 1
             && setnames::enabled()
@@ -1241,16 +1348,28 @@ fn words_for_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], nor
             NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return placed_words(n, address);
         }
-        return VIEWS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(View::Placed(unordered, key_res, norm_desc));
     }
-    let norm_desc = if normalized { *desc } else { normalize_placed_desc(unordered, desc) };
     VIEWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entry(View::Placed(unordered, key_res, norm_desc))
+}
+
+/// The two words that name a placed view without cloning it or repeating
+/// [`normalize_placed_desc`] when the caller already normalized `desc`.
+#[inline(always)]
+fn words_for_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], normalized: bool) -> [u32; 2] {
+    let key_res = crate::resource::placed_desc_key(resource);
+    let (shape, address) = shape_of_placed(unordered, key_res, desc, normalized);
+    let hash = shape_hash(&shape);
+    if !crate::mips::is_handle(address) && address >> PLACED_ADDRESS_BITS == 0 {
+        if let Some(n) = shape_cached(&shape, hash) {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return placed_words(n, address);
+        }
+    }
+    words_for_placed_slow(unordered, key_res, desc, normalized, shape, hash, address)
 }
 
 /// The two words that name `view` in a record: the view itself where its
@@ -2120,6 +2239,33 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+#[cold]
+#[inline(never)]
+fn create_placed_srv_mip(resource: *const [u32; 14], desc: *const [u32; 16], handle: u64) {
+    let resource = unsafe { resource.read_unaligned() };
+    let desc = unsafe { desc.read_unaligned() };
+    crate::mips::view_of(&resource, &desc, handle, true);
+}
+
+#[cold]
+#[inline(never)]
+fn create_placed_srv_texture(resource: *const [u32; 14], desc: *const [u32; 16], handle: u64) {
+    let resource = unsafe { resource.read_unaligned() };
+    let desc = unsafe { desc.read_unaligned() };
+    let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
+    // A texture of `crate::texevents`: its levels go up now, and the
+    // slot is made after their copy, at the next submission.
+    if crate::texevents::takes(&view) {
+        crate::texevents::placed(&view);
+        if handle != 0 {
+            event_record(handle, view);
+        }
+        return;
+    }
+    crate::texevents::left(&view);
+    placed_record(handle, view);
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -2143,40 +2289,25 @@ pub(crate) extern "system" fn create_placed_srv(
         (r0, u64::from(lo) | u64::from(hi) << 32)
     };
     if crate::mips::is_handle(addr) {
-        let resource = unsafe { resource.read_unaligned() };
-        let desc = unsafe { desc.read_unaligned() };
-        crate::mips::view_of(&resource, &desc, handle, true);
+        create_placed_srv_mip(resource, desc, handle);
         return;
     }
     // Buffer SRVs (`D3D12_RESOURCE_DIMENSION_BUFFER == 1`) are never
     // managed by `texevents` (`takes` and `left` both bail on `r[0] == 1`).
-    if res0 == 1 {
-        if handle == 0 {
-            return;
-        }
-        let resource = unsafe { resource.read_unaligned() };
-        let mut desc = unsafe { desc.read_unaligned() };
-        let used = placed_desc_used_words(false, desc[1]);
-        desc[used..10].fill(0);
-        desc[3] = 0;
-        desc[12..16].fill(0);
-        placed_buffer_record(handle, false, &resource, &desc);
+    if res0 != 1 {
+        create_placed_srv_texture(resource, desc, handle);
+        return;
+    }
+    if handle == 0 {
         return;
     }
     let resource = unsafe { resource.read_unaligned() };
-    let desc = unsafe { desc.read_unaligned() };
-    let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
-    // A texture of `crate::texevents`: its levels go up now, and the
-    // slot is made after their copy, at the next submission.
-    if crate::texevents::takes(&view) {
-        crate::texevents::placed(&view);
-        if handle != 0 {
-            event_record(handle, view);
-        }
-        return;
-    }
-    crate::texevents::left(&view);
-    placed_record(handle, view);
+    let mut desc = unsafe { desc.read_unaligned() };
+    let used = placed_desc_used_words(false, desc[1]);
+    desc[used..10].fill(0);
+    desc[3] = 0;
+    desc[12..16].fill(0);
+    placed_buffer_record(handle, false, &resource, &desc);
 }
 
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
@@ -2275,7 +2406,7 @@ fn placed_buffer_record(handle: u64, unordered: bool, resource: &[u32; 14], desc
     let carried = stage::carry_placed_buffer(unordered, resource, desc, i, generation);
     write_words(handle, i, generation, Some(carried));
     let key = u64::from(generation) << 32 | u64::from(i);
-    remake_known_lazy(handle, host::By::Write, key, || View::Placed(unordered, *resource, *desc));
+    remake_known_placed_buffer(handle, host::By::Write, key, unordered, resource, desc);
 }
 
 /// [`record`] of a view of placed memory: a view of per-frame memory has

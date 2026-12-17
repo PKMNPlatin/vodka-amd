@@ -2467,6 +2467,47 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
 
 /// [`carry`] for placed buffer views (`resource[0] == 1`) without requiring the
 /// caller to construct a 128-byte [`View::Placed`] up front. Only the rare
+#[cold]
+#[inline(never)]
+fn carry_placed_buffer_piece(i: u32, generation: u32, address: u64) -> [u32; 5] {
+    count(N::NamedPieces);
+    let r = Record { i, generation, carried: [0; 5] };
+    match named(u64::from(generation) << 32 | u64::from(i), address) {
+        Some((entry, at)) => entry_words(&r, entry, at),
+        None => [0; 5],
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn carry_placed_buffer_framed(
+    unordered: bool,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    i: u32,
+    generation: u32,
+    range: (u64, u64),
+) -> [u32; 5] {
+    let Some(heap) = heap() else { return [0; 5] };
+    with_mine(|m| {
+        m.begin();
+        if !within(&m.heap, range.0, range.1) {
+            return [0; 5];
+        }
+        let Ok((framed, position)) = m.frame(heap, View::Placed(unordered, *resource, *desc), range) else {
+            return [0; 5];
+        };
+        count(N::Carried);
+        #[cfg(feature = "diagnostics")]
+        count(N::CarriedClass + memory_class(&m.heap, range));
+        let r = Record { i, generation, carried: [0; 5] };
+        carried_words(
+            &r,
+            &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
+        )
+    })
+}
+
 /// non-fed graphics-heap fallback materializes `View::Placed`.
 pub(crate) fn carry_placed_buffer(
     unordered: bool,
@@ -2483,12 +2524,7 @@ pub(crate) fn carry_placed_buffer(
     let range = (address, address.saturating_add(len.max(1)));
     // A view of a piece: the piece's release ends it (`crate::pieces`).
     if crate::pieces::holds(range.0, 1) {
-        count(N::NamedPieces);
-        let r = Record { i, generation, carried: [0; 5] };
-        return match named(u64::from(generation) << 32 | u64::from(i), range.0) {
-            Some((entry, at)) => entry_words(&r, entry, at),
-            None => [0; 5],
-        };
+        return carry_placed_buffer_piece(i, generation, range.0);
     }
     // A view of bytes of the fed heap: the record carries where they lie,
     // and no view of them is made here.
@@ -2509,24 +2545,7 @@ pub(crate) fn carry_placed_buffer(
     if !crate::regions::in_graphics_heap(range.0 as usize, range.1 as usize) {
         return [0; 5];
     }
-    let Some(heap) = heap() else { return [0; 5] };
-    with_mine(|m| {
-        m.begin();
-        if !within(&m.heap, range.0, range.1) {
-            return [0; 5];
-        }
-        let Ok((framed, position)) = m.frame(heap, View::Placed(unordered, *resource, *desc), range) else {
-            return [0; 5];
-        };
-        count(N::Carried);
-        #[cfg(feature = "diagnostics")]
-        count(N::CarriedClass + memory_class(&m.heap, range));
-        let r = Record { i, generation, carried: [0; 5] };
-        carried_words(
-            &r,
-            &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
-        )
-    })
+    carry_placed_buffer_framed(unordered, resource, desc, i, generation, range)
 }
 
 /// A thread's own: the staging slots it took and has not used, its set of
