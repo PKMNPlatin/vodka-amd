@@ -1151,6 +1151,9 @@ struct Structure {
     resource: ID3D12Resource,
     /// Its card address: its name for one the title allocates, its range's for a prebuilt one.
     gpu: u64,
+    /// Inline cached `range.as_ref().map_or(NONE, |r| r.at as u32)` so `rt::live`
+    /// fills the GPU offsets array without pointer-chasing every `Arc<Range>`.
+    range_at: u32,
     /// The host's size of it.
     size: u64,
     /// Its range of a [`Slab`] for a rehydrate or an oversized bottom level.
@@ -1159,6 +1162,9 @@ struct Structure {
     /// by the record, the top levels built over it ([`Holds`]) and every list and heap slot that
     /// names it. `None` in a slab or a block made whole.
     span: Option<Arc<Span>>,
+    /// Bundled RAII keep-alive (`lease`, `span`, `range`) for bottom levels so
+    /// `rt::live` takes one `Arc::clone` instead of up to three per BLAS.
+    blas_keep: Option<Arc<BlasKeep>>,
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
@@ -1181,8 +1187,6 @@ struct Structure {
     /// A bottom level's copy of its positions, a top level's instance
     /// array (none for a bottom level whose copy was refused, or with no triangles).
     range: Option<Arc<Range>>,
-    /// A top level: the copies of the bottom levels alive when it was built.
-    ranges: Option<Arc<Vec<Arc<Range>>>>,
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
@@ -1475,7 +1479,6 @@ struct Live {
     entries: u32,
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
-    ranges: Arc<Vec<Arc<Range>>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Live {}
@@ -1498,7 +1501,7 @@ fn live() -> Arc<Live> {
         return live.clone();
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, buffers, ranges, leases, spans) = {
+    let (at, table, offsets, buffers, keeps) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1511,32 +1514,24 @@ fn live() -> Arc<Live> {
         let mut offsets: Vec<u32> = Vec::with_capacity(cap);
         let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
-        let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
-        let mut leases: Vec<Arc<Lease>> = Vec::with_capacity(cap);
-        let mut spans: Vec<Arc<Span>> = Vec::with_capacity(cap);
+        let mut keeps: Vec<Arc<BlasKeep>> = Vec::with_capacity(cap);
         if let Some(m) = m.as_ref() {
-            // Single pass directly into output vectors, deduplicating slab
-            // ID3D12Resources by raw COM pointer BEFORE cloning (avoids thousands
-            // of redundant COM AddRef/Release + Arc refcount bounces per BLAS update).
+            // Single pass directly into output vectors: reads cached `range_at`
+            // inline without chasing `Arc<Range>`, deduplicates slab resources
+            // before COM cloning, and clones one bundled `Arc<BlasKeep>` per BLAS.
             for (&a, s) in m.iter().filter(|(_, s)| !s.top) {
                 table.push(a);
                 table.push(s.gpu);
-                offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                offsets.push(s.range_at);
                 if seen_bufs.insert(s.resource.as_raw() as usize) {
                     buffers.push(s.resource.clone());
                 }
-                if let Some(r) = &s.range {
-                    ranges.push(r.clone());
-                }
-                if let Some(l) = &s.lease {
-                    leases.push(l.clone());
-                }
-                if let Some(sp) = &s.span {
-                    spans.push(sp.clone());
+                if let Some(keep) = &s.blas_keep {
+                    keeps.push(keep.clone());
                 }
             }
         }
-        (at, table, offsets, buffers, ranges, leases, spans)
+        (at, table, offsets, buffers, keeps)
     };
     let entries = (table.len() / 2) as u32;
     let gpu = upload_live_tables(&table, &offsets);
@@ -1547,8 +1542,7 @@ fn live() -> Arc<Live> {
         offsets,
         entries,
         gpu,
-        ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        holds: Arc::new(Holds { buffers, keeps }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     let old = kept.replace((at, live.clone()));
@@ -1602,13 +1596,40 @@ fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
 /// structure's, and no chunk of a bottom level's memory is unmapped, while the top level stands
 /// or a list that built or used it is not reset (a top-level build may read its bottom levels).
 /// (A range of the arena is the title's to hand out again, by its own order.)
+/// Per-BLAS bundled RAII keep-alive holding its slab [`Lease`], reserved-block
+/// [`Span`], and positions pool [`Range`] behind a single [`Arc`].
+struct BlasKeep {
+    #[allow(dead_code)]
+    lease: Option<Arc<Lease>>,
+    #[allow(dead_code)]
+    span: Option<Arc<Span>>,
+    #[allow(dead_code)]
+    range: Option<Arc<Range>>,
+}
+
+impl BlasKeep {
+    fn from_parts(
+        top: bool,
+        lease: &Option<Arc<Lease>>,
+        span: &Option<Arc<Span>>,
+        range: &Option<Arc<Range>>,
+    ) -> Option<Arc<Self>> {
+        if top || (lease.is_none() && span.is_none() && range.is_none()) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            lease: lease.clone(),
+            span: span.clone(),
+            range: range.clone(),
+        }))
+    }
+}
+
 struct Holds {
     #[allow(dead_code)]
     buffers: Vec<ID3D12Resource>,
     #[allow(dead_code)]
-    leases: Vec<Arc<Lease>>,
-    #[allow(dead_code)]
-    spans: Vec<Arc<Span>>,
+    keeps: Vec<Arc<BlasKeep>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -1745,9 +1766,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         }
         if let Some(prev) = &s.prev_holds {
             keep_holds(list, prev);
-        }
-        if let Some(r) = &s.ranges {
-            list.hold(Box::new(r.clone()));
         }
         let array = match &s.range {
             Some(r) => {
@@ -3086,7 +3104,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
-        let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+        let from_range = from.range.clone();
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
@@ -3174,15 +3192,19 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        let range_at = range.as_ref().map_or(NONE, |r| r.at as u32);
+        let blas_keep = BlasKeep::from_parts(top, &lease, &span, &range);
         if let Some(old) = put(
             m,
             dest,
             Structure {
                 resource,
                 gpu,
+                range_at,
                 size,
                 lease,
                 span,
+                blas_keep,
                 top,
                 updatable,
                 build_flags,
@@ -3192,7 +3214,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 prev_span: None,
                 build_gen: BUILD_GEN.fetch_add(1, Ordering::Relaxed),
                 range,
-                ranges,
                 compactable,
                 compacted,
                 updated,
@@ -4187,7 +4208,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
-    type InstanceTable = (u64, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    type InstanceTable = (u64, Arc<Holds>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     let mut table_upload = None;
     let mut bound_table = None;
@@ -4253,7 +4274,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, (out_gpu, live.holds.clone(), live.ranges.clone())));
+        tables.push((k, (out_gpu, live.holds.clone())));
         written.push(out);
     }
     if !written.is_empty() {
@@ -4402,14 +4423,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if let Some(lease) = &lease {
                 l.hold(Box::new(lease.clone()));
             }
-            let (holds, ranges) = instances.map_or((None, None), |(_, holds, ranges)| {
-                (Some(holds.clone()), Some(ranges.clone()))
-            });
+            let holds = instances.map(|(_, holds)| holds.clone());
             if let Some(h) = &holds {
                 keep_holds(l, h);
-            }
-            if let Some(r) = &ranges {
-                l.hold(Box::new(r.clone()));
             }
             // A bottom level's copy: in its own range again where its structure is built in
             // place (an update always is) and the range is large enough, else in a new one. A
@@ -4480,15 +4496,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (slot, None, false)
             };
             let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
+            let range_at = range.as_ref().map_or(NONE, |r| r.at as u32);
+            let blas_keep = BlasKeep::from_parts(job.top, &lease, &span, &range);
             if let Some(old) = put(
                 m,
                 job.dest,
                 Structure {
                     resource,
                     gpu,
+                    range_at,
                     size,
                     lease,
                     span,
+                    blas_keep,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
                     build_flags: flags & !PERFORM_UPDATE,
@@ -4498,7 +4518,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     prev_span,
                     build_gen,
                     range,
-                    ranges,
                     compactable: stored_compactable,
                     compacted,
                     updated,
@@ -5375,6 +5394,7 @@ impl StaticCompactions {
         let mut swapped = 0u64;
         let mut from_bytes = 0u64;
         let mut to_bytes = 0u64;
+        let mut old_keeps: Vec<Arc<BlasKeep>> = Vec::new();
         {
             let mut m = map();
             if let Some(m) = m.as_mut() {
@@ -5392,6 +5412,10 @@ impl StaticCompactions {
                     if let Some(old) = s.lease.replace(item.new_lease.clone()) {
                         self.old_leases.push(old);
                     }
+                    let new_keep = BlasKeep::from_parts(false, &s.lease, &s.span, &s.range);
+                    if let Some(old_keep) = std::mem::replace(&mut s.blas_keep, new_keep) {
+                        old_keeps.push(old_keep);
+                    }
                     swapped += 1;
                     from_bytes += item.src_size;
                     to_bytes += item.new_lease.len;
@@ -5406,7 +5430,7 @@ impl StaticCompactions {
             C[C_COMPACTED_FROM].fetch_add(from_bytes, Ordering::Relaxed);
             C[C_COMPACTED_TO].fetch_add(to_bytes, Ordering::Relaxed);
         }
-        crate::host::retire((self.keep_resources, self.old_leases));
+        crate::host::retire((self.keep_resources, self.old_leases, old_keeps));
     }
 }
 
