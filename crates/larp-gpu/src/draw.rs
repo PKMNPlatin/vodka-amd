@@ -2646,21 +2646,21 @@ impl Seen {
     #[inline(always)]
     fn ready_from_flags(&mut self, list: &HostList, f: u8, kind: ResourceType, texture: bool) -> Option<Lasts> {
         if texture {
-            if kind != ResourceType::Srv {
+            if kind != ResourceType::Srv || f & SEEN_TEXTURE == 0 {
                 return None;
             }
             if self.textures_now(list) {
                 return None;
             }
-            (f & SEEN_TEXTURE != 0).then_some(Lasts::Textures)
+            Some(Lasts::Textures)
         } else if kind == ResourceType::Uav {
             if f & SEEN_OWNED_WRITE != 0 {
                 return Some(Lasts::List);
             }
-            if self.refreshes_now(list) {
+            if f & SEEN_WRITE == 0 || self.refreshes_now(list) {
                 return None;
             }
-            (f & SEEN_WRITE != 0).then_some(Lasts::Buffers)
+            Some(Lasts::Buffers)
         } else {
             if f & SEEN_OWNED_READ != 0 {
                 return Some(Lasts::List);
@@ -2668,10 +2668,10 @@ impl Seen {
             if f & SEEN_OBJECT_READ != 0 {
                 return Some(Lasts::Opening);
             }
-            if self.refreshes_now(list) {
+            if f & SEEN_READ == 0 || self.refreshes_now(list) {
                 return None;
             }
-            (f & SEEN_READ != 0).then_some(Lasts::Buffers)
+            Some(Lasts::Buffers)
         }
     }
 
@@ -2790,29 +2790,41 @@ impl Seen {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn invalidate_buffers(&mut self, epoch: u64) {
+        self.refresh = epoch;
+        for n in self.buf_dirty.drain(..) {
+            self.flags[n as usize] &= !SEEN_BUF_MASK;
+        }
+        self.buffers_emptied += 1;
+    }
+
     #[inline(always)]
     fn refreshes_now(&mut self, list: &HostList) -> bool {
         let epoch = list.refresh_key().1;
         if epoch != self.refresh {
-            self.refresh = epoch;
-            for n in self.buf_dirty.drain(..) {
-                self.flags[n as usize] &= !SEEN_BUF_MASK;
-            }
-            self.buffers_emptied += 1;
+            self.invalidate_buffers(epoch);
             return true;
         }
         false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalidate_textures(&mut self, writes: u64) {
+        self.textures = writes;
+        for n in self.tex_dirty.drain(..) {
+            self.flags[n as usize] &= !SEEN_TEXTURE;
+        }
+        self.textures_emptied += 1;
     }
 
     #[inline(always)]
     fn textures_now(&mut self, list: &HostList) -> bool {
         let writes = list.texture_writes();
         if writes != self.textures {
-            self.textures = writes;
-            for n in self.tex_dirty.drain(..) {
-                self.flags[n as usize] &= !SEEN_TEXTURE;
-            }
-            self.textures_emptied += 1;
+            self.invalidate_textures(writes);
             return true;
         }
         false
@@ -3307,6 +3319,8 @@ struct DirectMemo {
     /// True once at least one live 2-way set entry evicted into `at` in the
     /// current epoch; while false, `get` skips probing `at` completely.
     spilled: bool,
+    /// Inline 1-entry MRU slot checked before hashing or dereferencing `fast`.
+    last: DirectSlot,
     fast: Box<[DirectSet; DIRECT_FAST_SETS]>,
     at: crate::host::FastMap<(u64, u32, u32), (Option<u64>, u64)>,
 }
@@ -3317,6 +3331,7 @@ impl Default for DirectMemo {
             list: (0, 0),
             epoch: 1,
             spilled: false,
+            last: DirectSlot::default(),
             fast: Box::new([DirectSet::default(); DIRECT_FAST_SETS]),
             at: crate::host::FastMap::default(),
         }
@@ -3329,6 +3344,7 @@ impl DirectMemo {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.epoch = 1;
+            self.last = DirectSlot::default();
             self.fast.fill(DirectSet::default());
         }
     }
@@ -3354,13 +3370,18 @@ impl DirectMemo {
             self.bump_epoch();
             return None;
         }
+        let epoch = self.epoch;
+        if self.last.epoch == epoch && self.last.key == key {
+            return self.last.valid_for(fills).then_some((self.last.decode_gpu(), self.last.made != 0));
+        }
         let idx = direct_fast_idx(key);
         let set = &self.fast[idx].0;
-        let epoch = self.epoch;
         if set[0].epoch == epoch && set[0].key == key {
+            self.last = set[0];
             return set[0].valid_for(fills).then_some((set[0].decode_gpu(), set[0].made != 0));
         }
         if set[1].epoch == epoch && set[1].key == key {
+            self.last = set[1];
             return set[1].valid_for(fills).then_some((set[1].decode_gpu(), set[1].made != 0));
         }
         if !self.spilled {
@@ -3414,6 +3435,7 @@ impl DirectMemo {
             made,
             epoch: self.epoch,
         };
+        self.last = slot;
         let idx = direct_fast_idx(key);
         let set = &mut self.fast[idx].0;
         if set[0].epoch != self.epoch || set[0].key == key {
@@ -6330,10 +6352,13 @@ impl State {
         if !compute {
             self.flush_replay(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
-        } else {
-            crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+        let card_times = crate::cardzones::times();
+        if card_times {
+            if compute || crate::cardzones::draws_by_pipeline() {
+                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            } else {
+                crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+            }
         }
         let l = &list.list;
         if CAST_USE_DIRTY.get() {
@@ -6460,7 +6485,7 @@ impl State {
             None
         };
         let mut counts_dirty = false;
-        let use_stage_memo = cfg!(not(feature = "diagnostics")) && !crate::cardzones::times();
+        let use_stage_memo = cfg!(not(feature = "diagnostics")) && !card_times;
         for (stage_idx, stage) in p.stages.iter().enumerate() {
             #[cfg(target_arch = "x86_64")]
             unsafe {
@@ -8971,6 +8996,7 @@ impl State {
                     continue;
                 }
             }
+            snapshot.entries.clear();
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.try_stand(&mut built, |state, built| {
@@ -9076,8 +9102,8 @@ impl State {
                         crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                     }
                     for &(k, kind, entry) in viewed.iter() {
-                        let record = if persistent {
-                            snapshot.entries[entry]
+                        let record = if let Some(&rec) = snapshot.entries.get(entry) {
+                            rec
                         } else {
                             crate::descriptor::record_words(table + u64::from(k) * 32)
                         };
