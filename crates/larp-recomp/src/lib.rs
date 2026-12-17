@@ -1146,6 +1146,8 @@ mod tests {
             ("TASK_DeduplicateAndMergeFlags32", spatial::TASK_DEDUPLICATE_MERGE_FLAGS32_RVA, spatial::TASK_DEDUPLICATE_MERGE_FLAGS32_PROLOGUE),
             ("LIGHT_BuildLightDescFromPool", spatial::LIGHT_BUILD_DESC_FROM_POOL_RVA, spatial::LIGHT_BUILD_DESC_FROM_POOL_PROLOGUE),
             ("OCCL_ProjectBoxSilhouette", spatial::OCCL_PROJECT_BOX_SILHOUETTE_RVA, spatial::OCCL_PROJECT_BOX_SILHOUETTE_PROLOGUE),
+            ("OCCL_TestBoxAgainstHiZ", core_rt::OCCL_TEST_BOX_AGAINST_HIZ_RVA, core_rt::OCCL_TEST_BOX_AGAINST_HIZ_PROLOGUE),
+            ("OCCL_TestPolyAgainstHiZ", core_rt::OCCL_TEST_POLY_AGAINST_HIZ_RVA, core_rt::OCCL_TEST_POLY_AGAINST_HIZ_PROLOGUE),
             ("PHYS_ComputeBoundCompositeAabb", spatial::PHYS_COMPUTE_BOUND_COMPOSITE_AABB_RVA, spatial::PHYS_COMPUTE_BOUND_COMPOSITE_AABB_PROLOGUE),
             ("RAGE_SetTlsBitsetPlaneFlags", core_rt::SET_TLS_BITSET_PLANE_FLAGS_RVA, core_rt::SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE),
             ("RAGE_PushAndCopyFivePlaneBitset", core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA, core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE),

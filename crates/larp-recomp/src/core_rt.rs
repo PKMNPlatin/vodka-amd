@@ -1165,6 +1165,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             prologue: OCCL_TEST_POLY_AGAINST_HIZ_PROLOGUE,
             replacement: recomp_occl_test_poly_against_hiz as *const () as usize,
         },
+        FunctionTarget {
+            name: "OCCL_TestBoxAgainstHiZ",
+            offset: OCCL_TEST_BOX_AGAINST_HIZ_RVA,
+            prologue: OCCL_TEST_BOX_AGAINST_HIZ_PROLOGUE,
+            replacement: recomp_occl_test_box_against_hiz as *const () as usize,
+        },
     ];
 
     let mut replaced = 0usize;
@@ -4163,6 +4169,7 @@ pub const PHYS_CLASSIFY_BOX_OUTCODE_AND_TEST_PROLOGUE: &[u8] = &[
 ];
 
 const PHYS_OUTCODE_TABLE_RVA: usize = 0x0668_0960;
+#[cfg(not(target_arch = "x86_64"))]
 const PHYS_BOX_TEST_INNER_FN_RVA: usize = 0x0483_4f00;
 
 pub extern "win64" fn recomp_phys_classify_box_outcode_and_test(
@@ -4240,19 +4247,38 @@ pub extern "win64" fn recomp_phys_classify_box_outcode_and_test(
         let v11 = arg11.read();
         let v12 = arg12.read();
         let code_u16 = ((tbl_byte as u16) << 8) | (outcode as u16);
-        let inner: unsafe extern "win64" fn(
-            *mut [f32; 4],
-            *const u8,
-            *const [f32; 4],
-            f32,
-            *const u8,
-            *const [[f32; 4]; 8],
-            u16,
-            *const [f32; 4],
-            *const [f32; 4],
-            *const [f32; 4],
-        ) = std::mem::transmute(base + PHYS_BOX_TEST_INNER_FN_RVA);
-        inner(out_res, arg3, &v4, arg5_f32, arg6, &corners, code_u16, &v10, &v11, &v12);
+        #[cfg(target_arch = "x86_64")]
+        {
+            occl_test_box_against_hiz_inner(
+                base,
+                out_res,
+                arg3 as *const [f32; 4],
+                &v4,
+                arg5_f32,
+                arg6,
+                corners.as_ptr(),
+                code_u16,
+                &v10,
+                &v11,
+                &v12,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let inner: unsafe extern "win64" fn(
+                *mut [f32; 4],
+                *const u8,
+                *const [f32; 4],
+                f32,
+                *const u8,
+                *const [[f32; 4]; 8],
+                u16,
+                *const [f32; 4],
+                *const [f32; 4],
+                *const [f32; 4],
+            ) = std::mem::transmute(base + PHYS_BOX_TEST_INNER_FN_RVA);
+            inner(out_res, arg3, &v4, arg5_f32, arg6, &corners, code_u16, &v10, &v11, &v12);
+        }
     }
 }
 
@@ -6525,6 +6551,465 @@ pub extern "win64" fn recomp_occl_test_poly_against_hiz(
     }
 }
 
+// ---------------------------------------------------------------------------
+// `OCCL_TestBoxAgainstHiZ` (`+0x4834f00`, 1,708 B):
+// Projects an AABB silhouette (`OCCL_ProjectBoxSilhouette`), checks viewport &
+// near-plane early accept, probes silhouette vertices against Hi-Z (`+0x55d3e10`),
+// checks polygon-vs-bbox area ratio (`+0x55d3d30`), and dispatches to either:
+//   - Path A: fast 2D Hi-Z box scan (replaced here with immediate early-exit
+//     and 16-pixel cache-line interior scans, eliminating the original's
+//     no-early-exit scan, per-tile `abs(tx) <= hx` recomputation, and stack spills).
+//   - Path B: 6-edge polygon Hi-Z test (`occl_test_poly_against_hiz_avx2`, called
+//     directly without Win64 trampoline/XMM6..15 save-restore overhead).
+
+pub const OCCL_TEST_BOX_AGAINST_HIZ_RVA: usize = 0x0483_4f00;
+pub const OCCL_TEST_BOX_AGAINST_HIZ_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x20, 0x03, 0x00, 0x00, 0xc5, 0x78,
+    0x29, 0xbc, 0x24, 0x10, 0x03, 0x00, 0x00, 0xc5, 0x78, 0x29, 0xb4, 0x24,
+];
+
+/// Inline replacement for `+0x55d3e10`: probes each projected silhouette vertex
+/// against the 64x36 Hi-Z depth buffer (`hiz < test_z`). Returns `true` on first
+/// visible vertex.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn occl_probe_silhouette_verts_hiz_avx2(
+    test_z: core::arch::x86_64::__m128,
+    verts: *const [f32; 4],
+    count: usize,
+    hiz_buf: *const u8,
+) -> bool {
+    use core::arch::x86_64::*;
+    let zero = _mm_setzero_si128();
+    let max_xy = _mm_setr_epi32(63, 35, 63, 35);
+    let mut i = 0usize;
+    while i + 1 < count {
+        // SAFETY: `i + 1 < count` within caller's `out_verts` buffer.
+        unsafe {
+            let v0 = _mm_loadu_ps(verts.add(i).cast());
+            let v1 = _mm_loadu_ps(verts.add(i + 1).cast());
+            let pair = _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(v0), _mm_castps_pd(v1)));
+            let iv = _mm_min_epi32(_mm_max_epi32(_mm_cvttps_epi32(pair), zero), max_xy);
+            let x0 = _mm_cvtsi128_si32(iv) as usize;
+            let y0 = _mm_extract_epi32::<1>(iv) as usize;
+            let h0 = _mm_loadu_ps(hiz_buf.add((y0 << 10) | (x0 << 4)).cast());
+            let c0 = _mm_cmplt_ps(h0, test_z);
+            if _mm_testz_ps(c0, c0) == 0 {
+                return true;
+            }
+            let x1 = _mm_extract_epi32::<2>(iv) as usize;
+            let y1 = _mm_extract_epi32::<3>(iv) as usize;
+            let h1 = _mm_loadu_ps(hiz_buf.add((y1 << 10) | (x1 << 4)).cast());
+            let c1 = _mm_cmplt_ps(h1, test_z);
+            if _mm_testz_ps(c1, c1) == 0 {
+                return true;
+            }
+        }
+        i += 2;
+    }
+    if i < count {
+        unsafe {
+            let v0 = _mm_loadu_ps(verts.add(i).cast());
+            let iv = _mm_min_epi32(_mm_max_epi32(_mm_cvttps_epi32(v0), zero), max_xy);
+            let x0 = _mm_cvtsi128_si32(iv) as usize;
+            let y0 = _mm_extract_epi32::<1>(iv) as usize;
+            let h0 = _mm_loadu_ps(hiz_buf.add((y0 << 10) | (x0 << 4)).cast());
+            let c0 = _mm_cmplt_ps(h0, test_z);
+            if _mm_testz_ps(c0, c0) == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inline replacement for `+0x55d3d30`: returns `true` when the projected
+/// silhouette should use the tight AABB Hi-Z scan (Path A) rather than the
+/// 6-edge polygon Hi-Z test (Path B).
+#[inline]
+fn occl_use_box_hiz_scan(verts: &[[f32; 4]], out_min: [f32; 4], out_max: [f32; 4]) -> bool {
+    let n = verts.len();
+    let mut acc = (verts[n - 1][0] - verts[0][0]) * (verts[n - 1][1] + verts[0][1]);
+    for i in 0..(n - 1) {
+        acc += (verts[i][0] - verts[i + 1][0]) * (verts[i][1] + verts[i + 1][1]);
+    }
+    let dx = out_max[0] - out_min[0];
+    let dy = out_max[1] - out_min[1];
+    if dx < 1.0 {
+        return true;
+    }
+    let poly_area = -0.5 * acc;
+    if poly_area < 4.0 {
+        return true;
+    }
+    if dx * dy - poly_area < 3.0 {
+        return true;
+    }
+    dy < 1.0
+}
+
+/// Fast early-exit Path A Hi-Z box scan matching `+0x4835153..+0x4835340`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn occl_box_hiz_scan_avx2(
+    hiz_buf: *const u8,
+    out_min: [f32; 4],
+    out_max: [f32; 4],
+    test_z_128: core::arch::x86_64::__m128,
+) -> bool {
+    use core::arch::x86_64::*;
+
+    let x0_f = (2.0 * (0.5 * out_min[0]).trunc()).clamp(0.0, 64.0);
+    let x1_f = out_max[0].ceil().clamp(0.0, 64.0);
+    let y0_f = (2.0 * (0.5 * out_min[1]).trunc()).clamp(0.0, 36.0);
+    let y1_f = out_max[1].ceil().clamp(0.0, 36.0);
+    let x0 = x0_f as i32;
+    let x1 = x1_f as i32;
+    let y0 = y0_f as i32;
+    let y1 = y1_f as i32;
+    let nx = x1 - x0;
+    let ny = y1 - y0;
+    if nx <= 0 || ny <= 0 {
+        return false;
+    }
+
+    let cmin_x = out_min[0].clamp(0.0, 64.0);
+    let cmin_y = out_min[1].clamp(0.0, 36.0);
+    let cmax_x = out_max[0].clamp(0.0, 64.0);
+    let cmax_y = out_max[1].clamp(0.0, 36.0);
+    let px0 = 0.5 * (2.0 * cmin_x - 0.25).trunc();
+    let py0 = 0.5 * (2.0 * cmin_y - 0.25).trunc();
+    let px1 = 0.5 * (2.0 * cmax_x + 0.25).ceil();
+    let py1 = 0.5 * (2.0 * cmax_y + 0.25).ceil();
+    let cx = 0.5 * (px1 + px0);
+    let cy = 0.5 * (py1 + py0);
+    let hx = 0.5 * (px1 - px0);
+    let hy = 0.5 * (py1 - py0);
+    if !(hx >= 0.0) || !(hy >= 0.0) {
+        return false;
+    }
+
+    // Match the original's 2-tile X and 2-row Y stepping (`x0` and `y0` are even,
+    // `x1 <= 64`, `y1 <= 36`, so `(x0 + pairs*2) <= 64` and `(y0 + ny_even) <= 36`).
+    let pairs = ((nx as usize) + 1) >> 1;
+    let ny_even = ((ny as usize) + 1) & !1;
+
+    let v_cx = _mm_set1_ps(cx);
+    let v_hx = _mm_set1_ps(hx);
+    let v_hy = _mm_set1_ps(hy);
+    let v_abs = _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff));
+    let v_one = _mm_set1_ps(1.0);
+    let v_qx = _mm_setr_ps(0.0, 0.5, 0.0, 0.5);
+    let x_mask_at = |tile_x: f32| -> __m128 {
+        let tx = _mm_sub_ps(_mm_add_ps(_mm_set1_ps(tile_x), v_qx), v_cx);
+        _mm_cmple_ps(_mm_and_ps(tx, v_abs), v_hx)
+    };
+
+    let m_pair0 = _mm256_set_m128(x_mask_at(x0_f + 1.0), x_mask_at(x0_f));
+    let has_last_pair = pairs >= 2;
+    let interior_end = if has_last_pair { pairs - 1 } else { pairs };
+    let m_pair_last = if has_last_pair {
+        let last_tile = (pairs - 1) * 2;
+        _mm256_set_m128(
+            x_mask_at(x0_f + (last_tile + 1) as f32),
+            x_mask_at(x0_f + last_tile as f32),
+        )
+    } else {
+        _mm256_setzero_ps()
+    };
+
+    let v_test_z = _mm256_set_m128(test_z_128, test_z_128);
+    let mut ty = _mm_sub_ps(_mm_add_ps(_mm_set1_ps(y0_f), _mm_setr_ps(0.0, 0.0, 0.5, 0.5)), _mm_set1_ps(cy));
+    let mut row_ptr = unsafe { hiz_buf.add(((y0 as usize) << 10) + ((x0 as usize) << 4)) };
+
+    for _y in 0..ny_even {
+        let y_mask = _mm_cmple_ps(_mm_and_ps(ty, v_abs), v_hy);
+        let y_bits = _mm_movemask_ps(y_mask);
+        if y_bits != 0 {
+            if y_bits == 0xF {
+                // Full-coverage interior row: zero Y-masking needed.
+                let h0 = unsafe { _mm256_loadu_ps(row_ptr as *const f32) };
+                let c0 = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(h0, v_test_z), m_pair0);
+                if _mm256_testz_ps(c0, c0) == 0 {
+                    return true;
+                }
+                let mut p = 1usize;
+                while p + 1 < interior_end {
+                    let off = p << 5;
+                    let ha = unsafe { _mm256_loadu_ps(row_ptr.add(off) as *const f32) };
+                    let hb = unsafe { _mm256_loadu_ps(row_ptr.add(off + 32) as *const f32) };
+                    let ca = _mm256_cmp_ps::<_CMP_LT_OQ>(ha, v_test_z);
+                    let cb = _mm256_cmp_ps::<_CMP_LT_OQ>(hb, v_test_z);
+                    let both = _mm256_or_ps(ca, cb);
+                    if _mm256_testz_ps(both, both) == 0 {
+                        return true;
+                    }
+                    p += 2;
+                }
+                if p < interior_end {
+                    let ha = unsafe { _mm256_loadu_ps(row_ptr.add(p << 5) as *const f32) };
+                    let ca = _mm256_cmp_ps::<_CMP_LT_OQ>(ha, v_test_z);
+                    if _mm256_testz_ps(ca, ca) == 0 {
+                        return true;
+                    }
+                }
+                if has_last_pair {
+                    let hl = unsafe { _mm256_loadu_ps(row_ptr.add((pairs - 1) << 5) as *const f32) };
+                    let cl = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(hl, v_test_z), m_pair_last);
+                    if _mm256_testz_ps(cl, cl) == 0 {
+                        return true;
+                    }
+                }
+            } else {
+                // Partial top/bottom row: mask with `y_mask_256`.
+                let ym = _mm256_set_m128(y_mask, y_mask);
+                let h0 = unsafe { _mm256_loadu_ps(row_ptr as *const f32) };
+                let c0 = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(h0, v_test_z), _mm256_and_ps(m_pair0, ym));
+                if _mm256_testz_ps(c0, c0) == 0 {
+                    return true;
+                }
+                let mut p = 1usize;
+                while p + 1 < interior_end {
+                    let off = p << 5;
+                    let ha = unsafe { _mm256_loadu_ps(row_ptr.add(off) as *const f32) };
+                    let hb = unsafe { _mm256_loadu_ps(row_ptr.add(off + 32) as *const f32) };
+                    let ca = _mm256_cmp_ps::<_CMP_LT_OQ>(ha, v_test_z);
+                    let cb = _mm256_cmp_ps::<_CMP_LT_OQ>(hb, v_test_z);
+                    let both = _mm256_and_ps(_mm256_or_ps(ca, cb), ym);
+                    if _mm256_testz_ps(both, both) == 0 {
+                        return true;
+                    }
+                    p += 2;
+                }
+                if p < interior_end {
+                    let ha = unsafe { _mm256_loadu_ps(row_ptr.add(p << 5) as *const f32) };
+                    let ca = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(ha, v_test_z), ym);
+                    if _mm256_testz_ps(ca, ca) == 0 {
+                        return true;
+                    }
+                }
+                if has_last_pair {
+                    let hl = unsafe { _mm256_loadu_ps(row_ptr.add((pairs - 1) << 5) as *const f32) };
+                    let cl = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(hl, v_test_z), _mm256_and_ps(m_pair_last, ym));
+                    if _mm256_testz_ps(cl, cl) == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        row_ptr = unsafe { row_ptr.add(0x400) };
+        ty = _mm_add_ps(ty, v_one);
+    }
+
+    false
+}
+
+/// Builds the two 3×4 half-space edge blocks `(edges_a, edges_b)` for Path B
+/// matching `+0x48353bd..+0x48354c0`.
+#[inline]
+fn occl_build_poly_edges(verts: &[[f32; 4]], count: usize) -> ([[f32; 4]; 3], [[f32; 4]; 3]) {
+    let n = count.min(11).max(3);
+    let i3 = 3 % n;
+    let i4 = 4 % n;
+    let i5 = 5 % n;
+    let i6 = 6 % n;
+    let build_quad = |a: [f32; 4], b: [f32; 4], c: [f32; 4], d: [f32; 4]| -> [[f32; 4]; 3] {
+        let xs = [a[0], b[0], c[0], d[0]];
+        let ys = [a[1], b[1], c[1], d[1]];
+        let dx = [xs[0] - xs[1], xs[1] - xs[2], xs[2] - xs[3], xs[3] - xs[0]];
+        let dy = [ys[0] - ys[1], ys[1] - ys[2], ys[2] - ys[3], ys[3] - ys[0]];
+        let eq_c = [
+            xs[0] * dy[0] - ys[0] * dx[0],
+            xs[1] * dy[1] - ys[1] * dx[1],
+            xs[2] * dy[2] - ys[2] * dx[2],
+            xs[3] * dy[3] - ys[3] * dx[3],
+        ];
+        [dx, dy, eq_c]
+    };
+    let edges_a = build_quad(verts[0], verts[1], verts[2], verts[i3]);
+    let edges_b = build_quad(verts[i3], verts[i4], verts[i5], verts[i6]);
+    (edges_a, edges_b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn occl_test_box_against_hiz_avx2(
+    base: usize,
+    out_vis: *mut [f32; 4],
+    mat: *const [f32; 4],
+    depth_scale: *const [f32; 4],
+    near_z: f32,
+    hiz_buf: *const u8,
+    box_verts: *const [f32; 4],
+    packed_code: u16,
+    near_bias: *const [f32; 4],
+    screen_bounds: *const [f32; 4],
+    z_threshold: *const [f32; 4],
+) {
+    use core::arch::x86_64::*;
+
+    #[repr(C, align(16))]
+    struct Aligned16<T>(T);
+
+    let mut out_min = Aligned16([f32::MAX; 4]);
+    let mut out_max = Aligned16([-f32::MAX; 4]);
+    let mut out_min_z = Aligned16([f32::MAX; 4]);
+    let mut out_verts = Aligned16([[0.0f32; 4]; 16]);
+    let mut out_count: i32 = 0;
+    let ds_copy = Aligned16(unsafe { *depth_scale });
+
+    let ok = unsafe {
+        crate::spatial::occl_project_box_silhouette_direct(
+            base,
+            mat,
+            box_verts,
+            packed_code,
+            &ds_copy.0,
+            near_z,
+            &mut out_min.0,
+            &mut out_max.0,
+            &mut out_min_z.0,
+            out_verts.0.as_mut_ptr(),
+            &mut out_count,
+        )
+    };
+    if ok == 0 {
+        unsafe { out_vis.write([0.0f32; 4]) };
+        return;
+    }
+    if out_count <= 0 {
+        unsafe { out_vis.write([f32::MAX; 4]) };
+        return;
+    }
+
+    // Viewport / screen-bounds check (`+0x4835013..+0x4835069`).
+    let v_min = unsafe { _mm_load_ps(out_min.0.as_ptr()) };
+    let v_max = unsafe { _mm_load_ps(out_max.0.as_ptr()) };
+    let v_zero = _mm_setzero_ps();
+    let v_clamp = _mm_setr_ps(64.0, 36.0, 64.0, 64.0);
+    let cmin = _mm_min_ps(_mm_max_ps(v_min, v_zero), v_clamp);
+    let cmax = _mm_min_ps(_mm_max_ps(v_max, v_zero), v_clamp);
+    let sb = unsafe { _mm_loadu_ps(screen_bounds.cast()) };
+    let sb_hi = _mm_shuffle_ps::<0xfe>(sb, sb);
+    let oob = _mm_or_ps(_mm_cmplt_ps(cmin, sb), _mm_cmplt_ps(sb_hi, cmax));
+    let oob_xy = _mm_castpd_ps(_mm_move_sd(_mm_setzero_pd(), _mm_castps_pd(oob)));
+    if _mm_testz_ps(oob_xy, oob_xy) == 0 {
+        unsafe { out_vis.write([1.0f32; 4]) };
+        return;
+    }
+
+    // Near-plane / Z-threshold early accept (`+0x483506f..+0x483508b`).
+    let v_min_z = unsafe { _mm_load_ps(out_min_z.0.as_ptr()) };
+    let v_zt = unsafe { _mm_loadu_ps(z_threshold.cast()) };
+    // `vcmpnltps` (`!(v_min_z < v_zt)`): if zero lanes pass, box is closer than threshold -> visible.
+    let ge_mask = _mm_cmpge_ps(v_min_z, v_zt);
+    let nlt_mask = _mm_or_ps(ge_mask, _mm_cmpunord_ps(v_min_z, v_zt));
+    if _mm_movemask_ps(nlt_mask) == 0 {
+        unsafe { out_vis.write([1.0f32; 4]) };
+        return;
+    }
+
+    // Compute `test_z = rcp_nr1(max(FLT_MIN, out_min_z - *near_bias))` matching `+0x48350c2..+0x48350d6`.
+    let v_bias = unsafe { _mm_loadu_ps(near_bias.cast()) };
+    let v_eps = _mm_set1_ps(f32::from_bits(0x0080_0000));
+    let v_one = _mm_set1_ps(1.0);
+    let denom = _mm_max_ps(_mm_sub_ps(v_min_z, v_bias), v_eps);
+    let r0 = _mm_rcp_ps(denom);
+    let err = _mm_fmsub_ps(denom, r0, v_one);
+    let v_test_z = _mm_fnmadd_ps(err, r0, r0);
+
+    // Quick silhouette vertex probe against Hi-Z (`+0x55d3e10`).
+    let count = out_count as usize;
+    if unsafe { occl_probe_silhouette_verts_hiz_avx2(v_test_z, out_verts.0.as_ptr(), count, hiz_buf) } {
+        unsafe { out_vis.write([1.0f32; 4]) };
+        return;
+    }
+
+    // Decide between Path A (fast box scan) and Path B (6-edge poly Hi-Z test).
+    let visible = if occl_use_box_hiz_scan(&out_verts.0[..count], out_min.0, out_max.0) {
+        unsafe { occl_box_hiz_scan_avx2(hiz_buf, out_min.0, out_max.0, v_test_z) }
+    } else {
+        let (edges_a, edges_b) = occl_build_poly_edges(&out_verts.0[..count], count);
+        let mut tz_arr = [0.0f32; 4];
+        unsafe { _mm_storeu_ps(tz_arr.as_mut_ptr(), v_test_z) };
+        let bbox = [out_min.0[0], out_max.0[0], out_min.0[1], out_max.0[1]];
+        unsafe { occl_test_poly_against_hiz_avx2(hiz_buf, edges_a.as_ptr(), edges_b.as_ptr(), tz_arr, bbox) }
+    };
+    unsafe { out_vis.write(if visible { [f32::MAX; 4] } else { [0.0f32; 4] }) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn occl_test_box_against_hiz_inner(
+    base: usize,
+    out_vis: *mut [f32; 4],
+    mat: *const [f32; 4],
+    depth_scale: *const [f32; 4],
+    near_z: f32,
+    hiz_buf: *const u8,
+    box_verts: *const [f32; 4],
+    packed_code: u16,
+    near_bias: *const [f32; 4],
+    screen_bounds: *const [f32; 4],
+    z_threshold: *const [f32; 4],
+) {
+    // SAFETY: caller verifies AVX2+FMA / valid pointers (title requires AVX2+FMA).
+    unsafe {
+        occl_test_box_against_hiz_avx2(
+            base,
+            out_vis,
+            mat,
+            depth_scale,
+            near_z,
+            hiz_buf,
+            box_verts,
+            packed_code,
+            near_bias,
+            screen_bounds,
+            z_threshold,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub extern "win64" fn recomp_occl_test_box_against_hiz(
+    out_vis: *mut [f32; 4],
+    mat: *const [f32; 4],
+    depth_scale: *const [f32; 4],
+    near_z: f32,
+    hiz_buf: *const u8,
+    box_verts: *const [f32; 4],
+    packed_code: u16,
+    near_bias: *const [f32; 4],
+    screen_bounds: *const [f32; 4],
+    z_threshold: *const [f32; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        occl_test_box_against_hiz_inner(
+            base,
+            out_vis,
+            mat,
+            depth_scale,
+            near_z,
+            hiz_buf,
+            box_verts,
+            packed_code,
+            near_bias,
+            screen_bounds,
+            z_threshold,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (out_vis, mat, depth_scale, near_z, hiz_buf, box_verts, packed_code, near_bias, screen_bounds, z_threshold);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7274,6 +7759,110 @@ mod tests {
                 };
                 assert_eq!(v, s, "fuzz mismatch for bb={bb:?} tz4={tz4:?}");
             }
+        }
+    }
+
+    #[test]
+    fn occl_test_box_hiz_scan_and_helpers_match_reference() {
+        // Exact scalar reference of `+0x4835153..+0x4835340` (Path A).
+        fn box_scan_ref(hiz: &[f32], out_min: [f32; 4], out_max: [f32; 4], tz: [f32; 4]) -> bool {
+            let x0 = (2.0 * (0.5 * out_min[0]).trunc()).clamp(0.0, 64.0) as i32;
+            let x1 = out_max[0].ceil().clamp(0.0, 64.0) as i32;
+            let y0 = (2.0 * (0.5 * out_min[1]).trunc()).clamp(0.0, 36.0) as i32;
+            let y1 = out_max[1].ceil().clamp(0.0, 36.0) as i32;
+            let nx = x1 - x0;
+            let ny = y1 - y0;
+            if nx <= 0 || ny <= 0 {
+                return false;
+            }
+            let px0 = 0.5 * (2.0 * out_min[0].clamp(0.0, 64.0) - 0.25).trunc();
+            let py0 = 0.5 * (2.0 * out_min[1].clamp(0.0, 36.0) - 0.25).trunc();
+            let px1 = 0.5 * (2.0 * out_max[0].clamp(0.0, 64.0) + 0.25).ceil();
+            let py1 = 0.5 * (2.0 * out_max[1].clamp(0.0, 36.0) + 0.25).ceil();
+            let cx = 0.5 * (px1 + px0);
+            let cy = 0.5 * (py1 + py0);
+            let hx = 0.5 * (px1 - px0);
+            let hy = 0.5 * (py1 - py0);
+            const QX: [f32; 4] = [0.0, 0.5, 0.0, 0.5];
+            const QY: [f32; 4] = [0.0, 0.0, 0.5, 0.5];
+            let pairs = ((nx as usize) + 1) >> 1;
+            let ny_even = ((ny as usize) + 1) & !1;
+            for y in 0..ny_even {
+                for x in 0..(pairs * 2) {
+                    let tile = ((y0 as usize) + y) * 64 + (x0 as usize) + x;
+                    for lane in 0..4 {
+                        let tx = (x0 as f32) + (x as f32) + QX[lane] - cx;
+                        let ty = (y0 as f32) + (y as f32) + QY[lane] - cy;
+                        if tx.abs() <= hx && ty.abs() <= hy && hiz[tile * 4 + lane] < tz[lane] {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+
+        // Verify 32-byte aligned Hi-Z buffer for `_mm256_load_ps`.
+        #[repr(C, align(32))]
+        struct AlignedHiz([f32; 64 * 36 * 4]);
+        let mut hiz = Box::new(AlignedHiz([0.9f32; 64 * 36 * 4]));
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (*s >> 32) as u32
+        };
+        let next_f = |s: &mut u64, lo: f32, hi: f32| -> f32 {
+            lo + ((next_u32(s) & 0xffff) as f32 / 65535.0) * (hi - lo)
+        };
+
+        for _ in 0..500 {
+            hiz.0.fill(0.9);
+            for _ in 0..10 {
+                let idx = (next_u32(&mut seed) as usize) % (64 * 36 * 4);
+                hiz.0[idx] = next_f(&mut seed, 0.0, 1.0);
+            }
+            let x0 = next_f(&mut seed, -1.0, 62.0);
+            let x1 = x0 + next_f(&mut seed, 0.05, 18.0);
+            let y0 = next_f(&mut seed, -1.0, 34.0);
+            let y1 = y0 + next_f(&mut seed, 0.05, 12.0);
+            let out_min = [x0, y0, 0.0, 0.0];
+            let out_max = [x1, y1, 0.0, 0.0];
+            let tz = [
+                next_f(&mut seed, 0.1, 0.9),
+                next_f(&mut seed, 0.1, 0.9),
+                next_f(&mut seed, 0.1, 0.9),
+                next_f(&mut seed, 0.1, 0.9),
+            ];
+            let expected = box_scan_ref(&hiz.0, out_min, out_max, tz);
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                let got = unsafe {
+                    let vtz = core::arch::x86_64::_mm_loadu_ps(tz.as_ptr());
+                    occl_box_hiz_scan_avx2(hiz.0.as_ptr() as *const u8, out_min, out_max, vtz)
+                };
+                assert_eq!(got, expected, "box_scan mismatch min={out_min:?} max={out_max:?}");
+            }
+        }
+
+        // Verify area-ratio threshold (`+0x55d3d30`): CW square [10..20, 10..20] has area 100 (wasted 0 < 3 => true),
+        // thin diamond inside [10..20, 10..20] has area 50 (wasted 50 >= 3 => false).
+        let sq = [[10.0, 10.0, 0.0, 0.0], [10.0, 20.0, 0.0, 0.0], [20.0, 20.0, 0.0, 0.0], [20.0, 10.0, 0.0, 0.0]];
+        assert!(occl_use_box_hiz_scan(&sq, [10.0, 10.0, 0.0, 0.0], [20.0, 20.0, 0.0, 0.0]));
+        let diamond = [[15.0, 10.0, 0.0, 0.0], [10.0, 15.0, 0.0, 0.0], [15.0, 20.0, 0.0, 0.0], [20.0, 15.0, 0.0, 0.0]];
+        assert!(!occl_use_box_hiz_scan(&diamond, [10.0, 10.0, 0.0, 0.0], [20.0, 20.0, 0.0, 0.0]));
+
+        // Verify vertex probe (`+0x55d3e10`): hit on odd trailing vertex.
+        hiz.0.fill(1.0);
+        hiz.0[(15 * 64 + 20) * 4 + 1] = 0.2;
+        let tri = [[1.0, 1.0, 0.0, 0.0], [2.0, 2.0, 0.0, 0.0], [20.7, 15.4, 0.0, 0.0]];
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            let hit = unsafe {
+                let vtz = core::arch::x86_64::_mm_set1_ps(0.5);
+                occl_probe_silhouette_verts_hiz_avx2(vtz, tri.as_ptr(), 3, hiz.0.as_ptr() as *const u8)
+            };
+            assert!(hit);
         }
     }
 }

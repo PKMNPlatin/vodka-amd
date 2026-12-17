@@ -7548,6 +7548,49 @@ unsafe fn occl_project_box_silhouette_avx2(
     }
 }
 
+/// Direct Rust entry point for `OCCL_ProjectBoxSilhouette` (`+0x4e94350`) used
+/// by `core_rt::recomp_occl_test_box_against_hiz` to avoid Win64 detour + XMM6..15
+/// callee-save overhead on every box occlusion test.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) unsafe fn occl_project_box_silhouette_direct(
+    base: usize,
+    mat: *const [f32; 4],
+    box_verts: *const [f32; 4],
+    packed_code: u16,
+    depth_scale: *const [f32; 4],
+    near_z: f32,
+    out_min: *mut [f32; 4],
+    out_max: *mut [f32; 4],
+    out_min_z: *mut [f32; 4],
+    out_verts: *mut [f32; 4],
+    out_count: *mut i32,
+) -> u8 {
+    // SAFETY: caller provides valid title `base` and aligned silhouette buffers.
+    unsafe {
+        occl_project_box_silhouette_avx2(
+            mat,
+            box_verts,
+            packed_code,
+            depth_scale,
+            near_z,
+            out_min,
+            out_max,
+            out_min_z,
+            out_verts,
+            out_count,
+            (base + OCCL_SIL_TABLE_RVA) as *const u8,
+            (base + OCCL_FACE_VERTS_RVA) as *const u8,
+            std::mem::transmute::<usize, OcclClip3Fn>(base + OCCL_CLIP_LEFT_RVA),
+            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_RIGHT_RVA),
+            std::mem::transmute::<usize, OcclClip3Fn>(base + OCCL_CLIP_TOP_RVA),
+            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_BOTTOM_RVA),
+            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_NEAR_RVA),
+        )
+    }
+}
+
 /// Replacement for `OCCL_ProjectBoxSilhouette` (`+0x4e94350`, 1,884 B).
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn recomp_occl_project_box_silhouette(
