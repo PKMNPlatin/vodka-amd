@@ -4572,19 +4572,30 @@ enum Step {
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
 }
 
+/// Pre-partitioned snapshot of owned (`Shadow::only_held()`) heap-picked buffer
+/// copies, cached independently of unowned span churn so resizing or adding an
+/// unowned copy never re-clones thousands of `Arc<Shadow>` and `Arc<Object>`s.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) struct HeldOwnedShadows {
+    /// Owned copies (`Shadow::only_held()`) kept alive until list reset.
+    pub(crate) owned: Box<[std::sync::Arc<crate::shadow::Shadow>]>,
+    /// Pointer keys (`Arc::as_ptr(s) as usize`) for fast `Touch::held` union.
+    pub(crate) owned_keys: Box<[usize]>,
+    /// Buffer objects of owned copies (scanned only when `bufobj::any_lock_open()`).
+    pub(crate) uploaded: Box<[std::sync::Arc<crate::bufobj::Object>]>,
+    /// Total bytes covered by owned spans at snapshot time (for debug logs).
+    pub(crate) owned_bytes: u64,
+}
+
 /// Pre-partitioned snapshot of heap-picked buffer copies kept alive as a single
 /// `Arc` per list instead of cloning and inserting thousands of `Arc<Shadow>`
 /// entries into [`Deferred::copies_held`] every frame in `State::heap_buffers`.
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 pub(crate) struct HeldShadowBatch {
     /// Owned copies (`Shadow::only_held()`) kept alive until list reset.
-    pub(crate) owned: Box<[std::sync::Arc<crate::shadow::Shadow>]>,
-    /// Pointer keys (`Arc::as_ptr(s) as usize`) for fast `Touch::held` union.
-    pub(crate) owned_keys: Box<[usize]>,
+    pub(crate) owned: std::sync::Arc<HeldOwnedShadows>,
     /// Non-owned copies that still need `DeferredRefreshBatch::refresh`.
     pub(crate) unowned: Box<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>,
-    /// Buffer objects of owned copies (scanned only when `bufobj::any_lock_open()`).
-    pub(crate) uploaded: Box<[std::sync::Arc<crate::bufobj::Object>]>,
     /// Total distinct copies represented by this snapshot (for debug logs).
     pub(crate) total_copies: usize,
     /// Total bytes covered by all spans in this snapshot (for debug logs).
@@ -4613,7 +4624,7 @@ struct Deferred {
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     /// Whole snapshots of owned heap copies kept alive with a single `Arc`
     /// clone per pass ([`DeferredRefreshBatch::hold_shadow_batch`]).
-    held_batches: Vec<std::sync::Arc<HeldShadowBatch>>,
+    held_batches: Vec<std::sync::Arc<HeldOwnedShadows>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -4688,7 +4699,7 @@ impl DeferredRefreshBatch<'_> {
 
     #[cfg(not(feature = "diagnostics"))]
     #[inline]
-    pub(crate) fn hold_shadow_batch(&mut self, batch: &std::sync::Arc<HeldShadowBatch>) {
+    pub(crate) fn hold_shadow_batch(&mut self, batch: &std::sync::Arc<HeldOwnedShadows>) {
         if !self.deferred.held_batches.iter().any(|b| std::sync::Arc::ptr_eq(b, batch)) {
             self.deferred.held_batches.push(std::sync::Arc::clone(batch));
         }

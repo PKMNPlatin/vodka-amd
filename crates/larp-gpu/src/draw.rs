@@ -3238,12 +3238,19 @@ struct Picks<T = crate::shadow::Shadow> {
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
     spans: crate::host::FastMap<usize, Span<T>>,
+    /// Keys in `spans` whose copy is NOT `only_held` (the small subset that
+    /// still needs `DeferredRefreshBatch::refresh`), so rebuilding `unowned`
+    /// never scans thousands of owned spans.
+    unowned_keys: crate::host::FastSet<usize>,
     /// The slots whose view reads a copy.
     views: u32,
     /// Cached snapshot of `(shadow, min_from, max_to)` for every entry in
     /// `spans`. Adding/removing a copy or moving an outer endpoint clears
     /// the cache immediately. A pass already using the old slice owns its own reference.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// Cached snapshot of owned (`only_held`) copies, invalidated only when an
+    /// owned span is added or removed.
+    published_owned: Option<std::sync::Arc<crate::host::HeldOwnedShadows>>,
     /// Pre-partitioned snapshot for non-diagnostics `heap_buffers` execution.
     published_batch: Option<std::sync::Arc<crate::host::HeldShadowBatch>>,
 }
@@ -3262,9 +3269,113 @@ impl<T> Default for Picks<T> {
             by_bucket: Default::default(),
             large_watches: Default::default(),
             spans: Default::default(),
+            unowned_keys: Default::default(),
             views: 0,
             published: None,
+            published_owned: None,
             published_batch: None,
+        }
+    }
+}
+
+/// Whether a picked copy is owned (`only_held`) and therefore requires no
+/// per-frame CPU refresh range tracking in `published_batch.unowned`.
+trait PickCopy {
+    fn is_only_held(&self) -> bool;
+}
+
+impl PickCopy for crate::shadow::Shadow {
+    #[inline(always)]
+    fn is_only_held(&self) -> bool {
+        self.only_held()
+    }
+}
+
+#[cfg(test)]
+impl PickCopy for u32 {
+    fn is_only_held(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+impl PickCopy for () {
+    fn is_only_held(&self) -> bool {
+        false
+    }
+}
+
+/// Multiset of endpoint offsets for one [`Span`]: stores the ~95% single-offset
+/// case inline with zero heap allocations and spills to a `BTreeMap` only when
+/// views of the same copy have multiple distinct start or end offsets.
+enum Endpoints {
+    Single(u64, u32),
+    Many(std::collections::BTreeMap<u64, u32>),
+}
+
+impl Endpoints {
+    #[inline(always)]
+    fn new(val: u64) -> Self {
+        Self::Single(val, 1)
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, val: u64) {
+        match self {
+            Self::Single(v, n) if *v == val => *n += 1,
+            Self::Single(v, n) => {
+                let mut map = std::collections::BTreeMap::new();
+                map.insert(*v, *n);
+                map.insert(val, 1);
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => {
+                *map.entry(val).or_default() += 1;
+            }
+        }
+    }
+
+    /// Removes one occurrence of `val`. Returns `(key_removed, now_empty)`.
+    #[inline(always)]
+    fn remove(&mut self, val: u64) -> (bool, bool) {
+        match self {
+            Self::Single(v, n) if *v == val => {
+                *n -= 1;
+                (*n == 0, *n == 0)
+            }
+            Self::Single(..) => (false, false),
+            Self::Many(map) => {
+                if let Some(n) = map.get_mut(&val) {
+                    *n -= 1;
+                    if *n == 0 {
+                        map.remove(&val);
+                        if map.len() == 1
+                            && let Some((&k, &c)) = map.iter().next()
+                        {
+                            *self = Self::Single(k, c);
+                            return (true, false);
+                        }
+                        return (true, map.is_empty());
+                    }
+                }
+                (false, map.is_empty())
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn min(&self) -> u64 {
+        match self {
+            Self::Single(v, _) => *v,
+            Self::Many(map) => *map.keys().next().unwrap(),
+        }
+    }
+
+    #[inline(always)]
+    fn max(&self) -> u64 {
+        match self {
+            Self::Single(v, _) => *v,
+            Self::Many(map) => *map.keys().next_back().unwrap(),
         }
     }
 }
@@ -3274,10 +3385,11 @@ impl<T> Default for Picks<T> {
 /// they cover is from the lowest beginning to the highest end.
 struct Span<T = crate::shadow::Shadow> {
     shadow: std::sync::Arc<T>,
-    from: std::collections::BTreeMap<u64, u32>,
-    to: std::collections::BTreeMap<u64, u32>,
+    from: Endpoints,
+    to: Endpoints,
     min_from: u64,
     max_to: u64,
+    only_held: bool,
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -3309,7 +3421,7 @@ fn forget_heap_at(host_ptr: usize) {
 const WATCH_BUCKET_SHIFT: u32 = 20;
 const WATCH_LARGE: u64 = 4 << WATCH_BUCKET_SHIFT;
 
-impl<T> Picks<T> {
+impl<T: PickCopy> Picks<T> {
     fn index_watch(&mut self, watch: (u64, u64)) {
         let (start, end) = watch;
         if end <= start {
@@ -3409,41 +3521,30 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                let mut from_removed = false;
-                if let Some(n) = span.from.get_mut(from) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.from.remove(from);
-                        from_removed = true;
-                    }
-                }
-                let mut to_removed = false;
-                if let Some(n) = span.to.get_mut(to) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.to.remove(to);
-                        to_removed = true;
-                    }
-                }
-                if span.from.is_empty() {
+                let (from_removed, from_empty) = span.from.remove(*from);
+                let (to_removed, _) = span.to.remove(*to);
+                if from_empty {
+                    let only_held = span.only_held;
                     self.spans.remove(&key);
-                    (self.published, self.published_batch) = (None, None);
+                    self.published = None;
+                    self.published_batch = None;
+                    if only_held {
+                        self.published_owned = None;
+                    } else {
+                        self.unowned_keys.remove(&key);
+                    }
                 } else {
                     if from_removed && *from == span.min_from {
-                        span.min_from = *span.from.keys().next().unwrap();
+                        span.min_from = span.from.min();
                         self.published = None;
-                        if self.published_batch.as_ref().is_some_and(|b| {
-                            b.unowned.iter().any(|(s, ..)| std::sync::Arc::as_ptr(s) as usize == key)
-                        }) {
+                        if !span.only_held {
                             self.published_batch = None;
                         }
                     }
                     if to_removed && *to == span.max_to {
-                        span.max_to = *span.to.keys().next_back().unwrap();
+                        span.max_to = span.to.max();
                         self.published = None;
-                        if self.published_batch.as_ref().is_some_and(|b| {
-                            b.unowned.iter().any(|(s, ..)| std::sync::Arc::as_ptr(s) as usize == key)
-                        }) {
+                        if !span.only_held {
                             self.published_batch = None;
                         }
                     }
@@ -3467,36 +3568,42 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &picked.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                *span.from.entry(*from).or_default() += 1;
-                *span.to.entry(*to).or_default() += 1;
+                span.from.insert(*from);
+                span.to.insert(*to);
                 if *from < span.min_from {
                     span.min_from = *from;
                     self.published = None;
-                    if self.published_batch.as_ref().is_some_and(|b| {
-                        b.unowned.iter().any(|(s, ..)| std::sync::Arc::as_ptr(s) as usize == key)
-                    }) {
+                    if !span.only_held {
                         self.published_batch = None;
                     }
                 }
                 if *to > span.max_to {
                     span.max_to = *to;
                     self.published = None;
-                    if self.published_batch.as_ref().is_some_and(|b| {
-                        b.unowned.iter().any(|(s, ..)| std::sync::Arc::as_ptr(s) as usize == key)
-                    }) {
+                    if !span.only_held {
                         self.published_batch = None;
                     }
                 }
             } else {
-                let mut from_map = std::collections::BTreeMap::new();
-                from_map.insert(*from, 1);
-                let mut to_map = std::collections::BTreeMap::new();
-                to_map.insert(*to, 1);
+                let only_held = shadow.is_only_held();
                 self.spans.insert(
                     key,
-                    Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
+                    Span {
+                        shadow: shadow.clone(),
+                        from: Endpoints::new(*from),
+                        to: Endpoints::new(*to),
+                        min_from: *from,
+                        max_to: *to,
+                        only_held,
+                    },
                 );
-                (self.published, self.published_batch) = (None, None);
+                self.published = None;
+                self.published_batch = None;
+                if only_held {
+                    self.published_owned = None;
+                } else {
+                    self.unowned_keys.insert(key);
+                }
             }
             self.views += 1;
         }
@@ -3576,34 +3683,48 @@ impl Picks<crate::shadow::Shadow> {
     /// keeps all owned copies alive with one `Arc` clone and only touches
     /// `bufobj::Object` entries when a write lock is actually open.
     fn published_heap_batch(&mut self) -> std::sync::Arc<crate::host::HeldShadowBatch> {
-        let batch = self.published_batch.get_or_insert_with(|| {
-            let mut owned = Vec::with_capacity(self.spans.len());
-            let mut owned_keys = Vec::with_capacity(self.spans.len());
-            let mut unowned = Vec::new();
+        if let Some(batch) = &self.published_batch {
+            return std::sync::Arc::clone(batch);
+        }
+        let owned_part = std::sync::Arc::clone(self.published_owned.get_or_insert_with(|| {
+            let owned_cap = self.spans.len().saturating_sub(self.unowned_keys.len());
+            let mut owned = Vec::with_capacity(owned_cap);
+            let mut owned_keys = Vec::with_capacity(owned_cap);
             let mut uploaded = Vec::new();
-            let mut total_bytes = 0u64;
+            let mut owned_bytes = 0u64;
             for span in self.spans.values() {
-                total_bytes = total_bytes.saturating_add(span.max_to.saturating_sub(span.min_from));
-                if span.shadow.only_held() {
+                if span.only_held {
+                    owned_bytes = owned_bytes.saturating_add(span.max_to.saturating_sub(span.min_from));
                     owned_keys.push(std::sync::Arc::as_ptr(&span.shadow) as usize);
                     if let Some(obj) = span.shadow.uploaded_object() {
                         uploaded.push(std::sync::Arc::clone(obj));
                     }
                     owned.push(std::sync::Arc::clone(&span.shadow));
-                } else {
-                    unowned.push((std::sync::Arc::clone(&span.shadow), span.min_from, span.max_to));
                 }
             }
-            std::sync::Arc::new(crate::host::HeldShadowBatch {
+            std::sync::Arc::new(crate::host::HeldOwnedShadows {
                 owned: owned.into_boxed_slice(),
                 owned_keys: owned_keys.into_boxed_slice(),
-                unowned: unowned.into_boxed_slice(),
                 uploaded: uploaded.into_boxed_slice(),
-                total_copies: self.spans.len(),
-                total_bytes,
+                owned_bytes,
             })
+        }));
+        let mut unowned = Vec::with_capacity(self.unowned_keys.len());
+        let mut total_bytes = owned_part.owned_bytes;
+        for &key in &self.unowned_keys {
+            if let Some(span) = self.spans.get(&key) {
+                total_bytes = total_bytes.saturating_add(span.max_to.saturating_sub(span.min_from));
+                unowned.push((std::sync::Arc::clone(&span.shadow), span.min_from, span.max_to));
+            }
+        }
+        let built = std::sync::Arc::new(crate::host::HeldShadowBatch {
+            owned: owned_part,
+            unowned: unowned.into_boxed_slice(),
+            total_copies: self.spans.len(),
+            total_bytes,
         });
-        std::sync::Arc::clone(batch)
+        self.published_batch = Some(std::sync::Arc::clone(&built));
+        built
     }
 }
 
@@ -6369,11 +6490,11 @@ impl State {
             let batch_snap = picks.published_heap_batch();
             drop(kept);
             list.defer_refresh_batch(|batch| {
-                if !batch_snap.owned.is_empty() {
-                    batch.hold_shadow_batch(&batch_snap);
+                if !batch_snap.owned.owned.is_empty() {
+                    batch.hold_shadow_batch(&batch_snap.owned);
                 }
-                if !batch_snap.uploaded.is_empty() && crate::bufobj::any_lock_open() {
-                    let objs = &batch_snap.uploaded;
+                if !batch_snap.owned.uploaded.is_empty() && crate::bufobj::any_lock_open() {
+                    let objs = &batch_snap.owned.uploaded;
                     for i in 0..objs.len() {
                         #[cfg(target_arch = "x86_64")]
                         if i + 4 < objs.len() {
