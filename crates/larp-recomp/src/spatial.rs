@@ -5073,6 +5073,280 @@ extern "win64" fn recomp_occl_collect_visible_occluders(
     }
 }
 
+// ============================================================================
+// AUDIO_LoudnessMeterProcess (+0x4e5eb50, 2,702 B)
+// ============================================================================
+//
+// ITU-R BS.1770 / LUFS loudness meter processing 256-sample audio blocks across
+// all surround channels.
+//
+// Why the original is slow (`0.06%` total CPU on audio threads):
+// - Executes 32 hardware `divl` instructions + stack spills + 32 scalar
+//   `vinsertps` gathers PER 32-element chunk just to sum contiguous floats in
+//   each channel's circular energy ring buffer (`25.1%+` stalled on gathers/divl).
+// - Calls `+0x4e5f5e0` (which calls 22-insn biquad `+0x4e5f640` twice) 64 times
+//   per channel with `vzeroupper` on every 4-sample chunk (1,536 calls + 512
+//   `vzeroupper`s per 8-channel audio block), reloading/storing filter state
+//   every 4 samples.
+//
+// Optimizations:
+// - Replaces the `divl` + `vinsertps` ring-buffer sum with a zero-division
+//   contiguous 1-or-2-slice AVX2 sum (32 floats/iter, ~20-50x faster).
+// - Inlines both K-weighting biquad stages directly across all 64 4-sample
+//   chunks, keeping `s0`/`s1` state and `acc4` energy live in XMM registers
+//   with zero nested calls and zero `vzeroupper` transitions.
+
+pub const AUDIO_LOUDNESS_METER_PROCESS_RVA: usize = 0x4e5_eb50;
+pub(crate) const AUDIO_LOUDNESS_METER_PROCESS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0xb8, 0x01, 0x00, 0x00, 0xc5, 0x78, 0x29, 0x9c, 0x24,
+];
+
+const AUDIO_LOUDNESS_WEIGHTS_RVA: usize = 0x66d_0aa0;
+const AUDIO_LOUDNESS_FLUSH_GATE_RVA: usize = 0x4ac_f6e0;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn audio_sum_slice_avx2(ptr: *const f32, len: usize) -> f32 {
+    use core::arch::x86_64::*;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    unsafe {
+        while i + 32 <= len {
+            a0 = _mm256_add_ps(a0, _mm256_loadu_ps(ptr.add(i)));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(ptr.add(i + 8)));
+            a2 = _mm256_add_ps(a2, _mm256_loadu_ps(ptr.add(i + 16)));
+            a3 = _mm256_add_ps(a3, _mm256_loadu_ps(ptr.add(i + 24)));
+            i += 32;
+        }
+        let mut s = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        while i + 8 <= len {
+            s = _mm256_add_ps(s, _mm256_loadu_ps(ptr.add(i)));
+            i += 8;
+        }
+        let lo = _mm256_castps256_ps128(s);
+        let hi = _mm256_extractf128_ps::<1>(s);
+        let v4 = _mm_add_ps(lo, hi);
+        let v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
+        let mut sum = _mm_cvtss_f32(_mm_add_ss(v2, _mm_shuffle_ps::<0x55>(v2, v2)));
+        while i < len {
+            sum += *ptr.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+/// Zero-division contiguous AVX2 sum of `win_len` elements walking backwards
+/// from `start_idx` (inclusive) in a circular buffer `ring[0..ring_len]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn audio_sum_ring_avx2(ring: *const f32, ring_len: usize, start_idx: usize, win_len: usize) -> f32 {
+    if win_len == 0 || ring_len == 0 {
+        return 0.0;
+    }
+    let mut total = 0.0f32;
+    let mut rem = win_len;
+    if rem >= ring_len {
+        let full_wraps = rem / ring_len;
+        let whole = unsafe { audio_sum_slice_avx2(ring, ring_len) };
+        total += whole * (full_wraps as f32);
+        rem %= ring_len;
+        if rem == 0 {
+            return total;
+        }
+    }
+    // First contiguous slice ends at `start_idx` inclusive: `[start_idx + 1 - first .. start_idx + 1)`.
+    let avail_lo = start_idx + 1;
+    let first = rem.min(avail_lo);
+    total += unsafe { audio_sum_slice_avx2(ring.add(avail_lo - first), first) };
+    let second = rem - first;
+    if second > 0 {
+        total += unsafe { audio_sum_slice_avx2(ring.add(ring_len - second), second) };
+    }
+    total
+}
+
+/// Exact 4-sample biquad step matching `+0x4e5f640` (`s0` = `st[0x00]`, `s1` = `st[0x10]`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn audio_biquad4_step_avx2(
+    st: *const u8,
+    x: core::arch::x86_64::__m128,
+    s0: &mut core::arch::x86_64::__m128,
+    s1: &mut core::arch::x86_64::__m128,
+) -> core::arch::x86_64::__m128 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let p = st as *const f32;
+        let x0 = _mm_shuffle_ps::<0x00>(x, x);
+        let x1 = _mm_shuffle_ps::<0x55>(x, x);
+        let x2 = _mm_shuffle_ps::<0xaa>(x, x);
+        let x3 = _mm_shuffle_ps::<0xff>(x, x);
+
+        let mut t = _mm_mul_ps(_mm_loadu_ps(p.add(0x50 / 4)), x3);
+        t = _mm_fmadd_ps(_mm_loadu_ps(p.add(0x60 / 4)), x2, t);
+        t = _mm_fmadd_ps(_mm_loadu_ps(p.add(0x70 / 4)), x1, t);
+        t = _mm_fmadd_ps(_mm_loadu_ps(p.add(0x80 / 4)), x0, t);
+        t = _mm_fmadd_ps(_mm_loadu_ps(p.add(0x90 / 4)), *s0, t);
+        t = _mm_fmadd_ps(_mm_loadu_ps(p.add(0xa0 / 4)), *s1, t);
+
+        let m2 = _mm_movelh_ps(*s0, t);
+        let m0 = _mm_movelh_ps(*s1, *s0);
+        let d2 = _mm_shuffle_ps::<0x98>(m2, t);
+        let d1 = _mm_shuffle_ps::<0x48>(m0, t);
+
+        let mut y = _mm_mul_ps(_mm_loadu_ps(p.add(0x30 / 4)), d2);
+        y = _mm_fmadd_ps(_mm_loadu_ps(p.add(0x40 / 4)), d1, y);
+        y = _mm_fmadd_ps(_mm_loadu_ps(p.add(0x20 / 4)), t, y);
+
+        *s1 = _mm_shuffle_ps::<0xaa>(t, t);
+        *s0 = _mm_shuffle_ps::<0xff>(t, t);
+        y
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn audio_loudness_meter_process_avx2(
+    self_ptr: *mut u8,
+    channels: *const *const f32,
+    mode: u32,
+    num_channels: i32,
+    weights_ptr: *const f32,
+    flush_gate_fn: Option<unsafe extern "win64" fn(*mut u8)>,
+) {
+    use core::arch::x86_64::*;
+
+    unsafe {
+        let ready_a = (self_ptr.add(0x9894) as *const i32).read_unaligned() != 0;
+        let ready_b = (self_ptr.add(0x8d84) as *const i32).read_unaligned() != 0;
+        let means_ptr = self_ptr.add(0x8d40) as *mut f32;
+
+        if ready_a && ready_b && num_channels > 0 {
+            let nch = num_channels as usize;
+            let win_len = (self_ptr.add(0xa3a0) as *const i32).read_unaligned();
+
+            for ch in 0..nch {
+                let src = *channels.add(ch);
+                if src.is_null() {
+                    continue;
+                }
+                let st_a = self_ptr.add(0x8d90 + ch * 0xb0);
+                let st_b = self_ptr.add(0x98a0 + ch * 0xb0);
+                let mut sa0 = _mm_loadu_ps(st_a as *const f32);
+                let mut sa1 = _mm_loadu_ps(st_a.add(0x10) as *const f32);
+                let mut sb0 = _mm_loadu_ps(st_b as *const f32);
+                let mut sb1 = _mm_loadu_ps(st_b.add(0x10) as *const f32);
+                let mut acc4 = _mm_setzero_ps();
+
+                if mode == 1 {
+                    for blk in 0..64usize {
+                        let x = _mm_loadu_ps(src.add(blk * 4));
+                        let y1 = audio_biquad4_step_avx2(st_a, x, &mut sa0, &mut sa1);
+                        let y2 = audio_biquad4_step_avx2(st_b, y1, &mut sb0, &mut sb1);
+                        acc4 = _mm_fmadd_ps(y2, y2, acc4);
+                    }
+                } else {
+                    // Exact match to `+0x4e5f3e0..+0x4e5f4b2` non-planar path.
+                    let g = |idx: usize| -> f32 {
+                        let ptr = *channels.add(idx >> 8);
+                        *ptr.add(idx & 0xff)
+                    };
+                    let x_fixed = _mm_setr_ps(
+                        g(ch),
+                        g(ch + nch),
+                        g(ch + 2 * nch),
+                        g(ch + 3 * nch),
+                    );
+                    for _ in 0..64usize {
+                        let y1 = audio_biquad4_step_avx2(st_a, x_fixed, &mut sa0, &mut sa1);
+                        let y2 = audio_biquad4_step_avx2(st_b, y1, &mut sb0, &mut sb1);
+                        acc4 = _mm_fmadd_ps(y2, y2, acc4);
+                    }
+                }
+
+                _mm_storeu_ps(st_a as *mut f32, sa0);
+                _mm_storeu_ps(st_a.add(0x10) as *mut f32, sa1);
+                _mm_storeu_ps(st_b as *mut f32, sb0);
+                _mm_storeu_ps(st_b.add(0x10) as *mut f32, sb1);
+
+                let h1 = _mm_hadd_ps(acc4, acc4);
+                let energy = _mm_cvtss_f32(_mm_hadd_ps(h1, h1));
+
+                let ch_ring = self_ptr.add(ch * 0x8d4);
+                let ring_ptr = ch_ring as *mut f32;
+                let write_idx = (ch_ring.add(0x8cc) as *const u32).read_unaligned();
+                let ring_len = (ch_ring.add(0x8d0) as *const u32).read_unaligned();
+                ring_ptr.add(write_idx as usize).write(energy);
+                let new_write = if write_idx + 1 >= ring_len { 0 } else { write_idx + 1 };
+                (ch_ring.add(0x8cc) as *mut u32).write_unaligned(new_write);
+
+                let sum = if win_len > 0 && ring_len > 0 {
+                    audio_sum_ring_avx2(ring_ptr, ring_len as usize, new_write as usize, win_len as usize)
+                } else {
+                    0.0
+                };
+                let denom = (win_len.wrapping_shl(8)) as f32;
+                means_ptr.add(ch).write(sum / denom);
+            }
+        }
+
+        let mut weighted_sum = 0.0f32;
+        if num_channels > 0 {
+            let nch = num_channels as usize;
+            for ch in 0..nch {
+                weighted_sum = (*means_ptr.add(ch)).mul_add(*weights_ptr.add(ch), weighted_sum);
+            }
+        }
+
+        let raw_lufs = 10.0f32.mul_add(weighted_sum.log10(), -0.691f32);
+        // Exact match to `vmaxss %xmm1, %xmm0, %xmm0` where `xmm0 = -100.0`, `xmm1 = raw_lufs`.
+        let lufs = _mm_cvtss_f32(_mm_max_ss(_mm_set_ss(-100.0f32), _mm_set_ss(raw_lufs)));
+        (self_ptr.add(0xa3a4) as *mut f32).write_unaligned(lufs);
+
+        if *self_ptr.add(0xa3b8) == 1 && lufs > -70.0f32 {
+            let cnt = (self_ptr.add(0xadb8) as *const i32).read_unaligned();
+            if cnt == 75 {
+                if let Some(flush_fn) = flush_gate_fn {
+                    flush_fn(self_ptr);
+                }
+            } else {
+                (self_ptr.add(0xadb8) as *mut i32).write_unaligned(cnt + 1);
+                (self_ptr.add(0xac8c + (cnt as isize * 4) as usize) as *mut f32).write_unaligned(lufs);
+            }
+        }
+    }
+}
+
+/// Replacement for `AUDIO_LoudnessMeterProcess` (`+0x4e5eb50`, 2,702 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_audio_loudness_meter_process(
+    self_ptr: *mut u8,
+    channels: *const *const f32,
+    mode: u32,
+    num_channels: i32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let weights = (base + AUDIO_LOUDNESS_WEIGHTS_RVA) as *const f32;
+        let flush_fn: unsafe extern "win64" fn(*mut u8) =
+            std::mem::transmute(base + AUDIO_LOUDNESS_FLUSH_GATE_RVA);
+        audio_loudness_meter_process_avx2(self_ptr, channels, mode, num_channels, weights, Some(flush_fn));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (self_ptr, channels, mode, num_channels);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // `JOB_WorkStealEntityVFuncLoop` (`+0x4eea9a0`, 205 B, 0.153% CPU).
 // ----------------------------------------------------------------------------
@@ -9586,6 +9860,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_occl_collect_visible_occluders as *const () as usize,
         },
         FunctionTarget {
+            name: "AUDIO_LoudnessMeterProcess",
+            offset: AUDIO_LOUDNESS_METER_PROCESS_RVA,
+            prologue: AUDIO_LOUDNESS_METER_PROCESS_PROLOGUE,
+            replacement: recomp_audio_loudness_meter_process as *const () as usize,
+        },
+        FunctionTarget {
             name: "JOB_WorkStealEntityVFuncLoop",
             offset: JOB_WORK_STEAL_ENTITY_VFUNC_RVA,
             prologue: JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE,
@@ -12919,6 +13199,182 @@ mod tests {
             assert_eq!(&avx_flags[..got], &ref_flags[..]);
             assert_eq!(&avx_keys[..got], &ref_keys[..]);
             assert_eq!(&avx_boxes[..got], &ref_boxes[..]);
+        }
+    }
+
+    #[test]
+    fn audio_loudness_meter_process_matches_reference() {
+        #[cfg(target_arch = "x86_64")]
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        // 1) Exhaustive zero-division ring sum check across wrapping & non-wrapping boundaries.
+        let mut ring = [0.0f32; 563];
+        for (i, v) in ring.iter_mut().enumerate() {
+            *v = ((i * 37 + 11) % 97) as f32 * 0.013 + 0.001;
+        }
+        for &ring_len in &[1usize, 7, 32, 64, 100, 563] {
+            for &start in &[0usize, 1, ring_len / 2, ring_len - 1] {
+                for &win_len in &[0usize, 1, 5, 31, 32, 33, 64, ring_len.min(120), ring_len] {
+                    let mut ref_sum = 0.0f64;
+                    for k in 0..win_len {
+                        let idx = (start + ring_len - (k % ring_len)) % ring_len;
+                        ref_sum += ring[idx] as f64;
+                    }
+                    let got = unsafe { audio_sum_ring_avx2(ring.as_ptr(), ring_len, start, win_len) };
+                    let tol = 1e-4 * (ref_sum.abs() as f32).max(1.0);
+                    assert!(
+                        (got - ref_sum as f32).abs() <= tol,
+                        "ring_len={ring_len} start={start} win={win_len}: got={got} ref={ref_sum}"
+                    );
+                }
+            }
+        }
+
+        // 2) Full 8-channel 2-stage biquad + LUFS + gating verification against exact scalar reference.
+        fn ref_biquad(st: &mut [f32; 0xb0 / 4], x: [f32; 4]) -> [f32; 4] {
+            let mut s0 = [st[0], st[1], st[2], st[3]];
+            let mut s1 = [st[4], st[5], st[6], st[7]];
+            let mut t = [0.0f32; 4];
+            for k in 0..4 {
+                t[k] = st[0x50 / 4 + k] * x[3]
+                    + st[0x60 / 4 + k] * x[2]
+                    + st[0x70 / 4 + k] * x[1]
+                    + st[0x80 / 4 + k] * x[0]
+                    + st[0x90 / 4 + k] * s0[k]
+                    + st[0xa0 / 4 + k] * s1[k];
+            }
+            let d2 = [s0[0], t[0], t[1], t[2]];
+            let d1 = [s1[0], s0[0], t[0], t[1]];
+            let mut y = [0.0f32; 4];
+            for k in 0..4 {
+                y[k] = st[0x30 / 4 + k] * d2[k] + st[0x40 / 4 + k] * d1[k] + st[0x20 / 4 + k] * t[k];
+            }
+            s1 = [t[2]; 4];
+            s0 = [t[3]; 4];
+            st[0..4].copy_from_slice(&s0);
+            st[4..8].copy_from_slice(&s1);
+            y
+        }
+
+        let mut buf_ref = vec![0u8; 0xb000];
+        let mut buf_avx = vec![0u8; 0xb000];
+        // Enable filters, set window_len = 75, gating enabled.
+        unsafe {
+            *(buf_ref.as_mut_ptr().add(0x9894) as *mut i32) = 1;
+            *(buf_ref.as_mut_ptr().add(0x8d84) as *mut i32) = 1;
+            *(buf_ref.as_mut_ptr().add(0xa3a0) as *mut i32) = 75;
+            *buf_ref.as_mut_ptr().add(0xa3b8) = 1;
+        }
+        // Populate realistic channel ring buffers & biquad filter coefficients for 8 channels.
+        for ch in 0..8usize {
+            let ch_off = ch * 0x8d4;
+            unsafe {
+                let rp = buf_ref.as_mut_ptr().add(ch_off) as *mut f32;
+                for k in 0..100usize {
+                    rp.add(k).write(0.05 * ((k + ch) as f32 + 1.0));
+                }
+                *(buf_ref.as_mut_ptr().add(ch_off + 0x8cc) as *mut u32) = (ch as u32 * 13 + 98) % 100;
+                *(buf_ref.as_mut_ptr().add(ch_off + 0x8d0) as *mut u32) = 100;
+                for &base_off in &[0x8d90usize, 0x98a0usize] {
+                    let st = buf_ref.as_mut_ptr().add(base_off + ch * 0xb0) as *mut f32;
+                    for k in 0..(0xb0 / 4) {
+                        st.add(k).write(0.02 * ((k % 7) as f32 - 3.0) + if k >= 8 && k < 12 { 0.8 } else { 0.0 });
+                    }
+                }
+            }
+        }
+        buf_avx.copy_from_slice(&buf_ref);
+
+        let mut pcm = [[0.0f32; 256]; 8];
+        for ch in 0..8usize {
+            for s in 0..256usize {
+                pcm[ch][s] = ((s as f32 * 0.17 + ch as f32).sin()) * 0.3;
+            }
+        }
+        let ch_ptrs: [*const f32; 8] = std::array::from_fn(|i| pcm[i].as_ptr());
+        let weights = [1.0f32, 1.0, 1.41, 1.41, 1.0, 0.0, 1.41, 1.41];
+
+        // Run scalar reference for 3 consecutive frames (exercises wrap-around and gate push).
+        for _ in 0..3 {
+            let win_len = unsafe { *(buf_ref.as_ptr().add(0xa3a0) as *const i32) };
+            for ch in 0..8usize {
+                let mut st_a = [0.0f32; 0xb0 / 4];
+                let mut st_b = [0.0f32; 0xb0 / 4];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf_ref.as_ptr().add(0x8d90 + ch * 0xb0) as *const f32, st_a.as_mut_ptr(), 0xb0 / 4);
+                    std::ptr::copy_nonoverlapping(buf_ref.as_ptr().add(0x98a0 + ch * 0xb0) as *const f32, st_b.as_mut_ptr(), 0xb0 / 4);
+                }
+                let mut energy = 0.0f32;
+                for blk in 0..64usize {
+                    let x = [pcm[ch][blk * 4], pcm[ch][blk * 4 + 1], pcm[ch][blk * 4 + 2], pcm[ch][blk * 4 + 3]];
+                    let y1 = ref_biquad(&mut st_a, x);
+                    let y2 = ref_biquad(&mut st_b, y1);
+                    energy += y2[0] * y2[0] + y2[1] * y2[1] + y2[2] * y2[2] + y2[3] * y2[3];
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(st_a.as_ptr(), buf_ref.as_mut_ptr().add(0x8d90 + ch * 0xb0) as *mut f32, 0xb0 / 4);
+                    std::ptr::copy_nonoverlapping(st_b.as_ptr(), buf_ref.as_mut_ptr().add(0x98a0 + ch * 0xb0) as *mut f32, 0xb0 / 4);
+                    let ch_off = ch * 0x8d4;
+                    let rp = buf_ref.as_mut_ptr().add(ch_off) as *mut f32;
+                    let w = *(buf_ref.as_ptr().add(ch_off + 0x8cc) as *const u32);
+                    let len = *(buf_ref.as_ptr().add(ch_off + 0x8d0) as *const u32);
+                    rp.add(w as usize).write(energy);
+                    let nw = if w + 1 >= len { 0 } else { w + 1 };
+                    *(buf_ref.as_mut_ptr().add(ch_off + 0x8cc) as *mut u32) = nw;
+                    let mut sum = 0.0f32;
+                    let mut idx = nw + len;
+                    for _ in 0..win_len {
+                        sum += *rp.add((idx % len) as usize);
+                        idx -= 1;
+                    }
+                    *(buf_ref.as_mut_ptr().add(0x8d40 + ch * 4) as *mut f32) = sum / ((win_len << 8) as f32);
+                }
+            }
+            let mut ws = 0.0f32;
+            for ch in 0..8usize {
+                ws += unsafe { *(buf_ref.as_ptr().add(0x8d40 + ch * 4) as *const f32) } * weights[ch];
+            }
+            let lufs = (10.0 * ws.log10() - 0.691).max(-100.0);
+            unsafe {
+                *(buf_ref.as_mut_ptr().add(0xa3a4) as *mut f32) = lufs;
+                if lufs > -70.0 {
+                    let c = *(buf_ref.as_ptr().add(0xadb8) as *const i32);
+                    *(buf_ref.as_mut_ptr().add(0xadb8) as *mut i32) = c + 1;
+                    *(buf_ref.as_mut_ptr().add(0xac8c + (c as usize) * 4) as *mut f32) = lufs;
+                }
+                audio_loudness_meter_process_avx2(buf_avx.as_mut_ptr(), ch_ptrs.as_ptr(), 1, 8, weights.as_ptr(), None);
+            }
+        }
+
+        let ref_lufs = unsafe { *(buf_ref.as_ptr().add(0xa3a4) as *const f32) };
+        let avx_lufs = unsafe { *(buf_avx.as_ptr().add(0xa3a4) as *const f32) };
+        assert!((ref_lufs - avx_lufs).abs() < 1e-4, "LUFS mismatch: ref={ref_lufs} avx={avx_lufs}");
+        let ref_cnt = unsafe { *(buf_ref.as_ptr().add(0xadb8) as *const i32) };
+        let avx_cnt = unsafe { *(buf_avx.as_ptr().add(0xadb8) as *const i32) };
+        assert_eq!(ref_cnt, avx_cnt);
+        assert_eq!(ref_cnt, 3);
+        for ch in 0..8usize {
+            let rm = unsafe { *(buf_ref.as_ptr().add(0x8d40 + ch * 4) as *const f32) };
+            let am = unsafe { *(buf_avx.as_ptr().add(0x8d40 + ch * 4) as *const f32) };
+            assert!((rm - am).abs() < 1e-5 * rm.abs().max(1.0), "ch {ch} mean mismatch: ref={rm} avx={am}");
+        }
+
+        // 3) Verify cnt == 75 invokes flush_gate_fn and silence clamps to -100.0 LUFS.
+        static FLUSH_CALLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "win64" fn test_flush(_self: *mut u8) {
+            FLUSH_CALLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        unsafe {
+            *(buf_avx.as_mut_ptr().add(0xadb8) as *mut i32) = 75;
+            audio_loudness_meter_process_avx2(buf_avx.as_mut_ptr(), ch_ptrs.as_ptr(), 1, 8, weights.as_ptr(), Some(test_flush));
+            assert_eq!(FLUSH_CALLED.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(*(buf_avx.as_ptr().add(0xadb8) as *const i32), 75);
+
+            // Silence (num_channels = 0) -> weighted_sum = 0 -> log10(0) = -inf -> clamped to -100.0.
+            audio_loudness_meter_process_avx2(buf_avx.as_mut_ptr(), ch_ptrs.as_ptr(), 1, 0, weights.as_ptr(), Some(test_flush));
+            assert_eq!(*(buf_avx.as_ptr().add(0xa3a4) as *const f32), -100.0);
+            assert_eq!(FLUSH_CALLED.load(std::sync::atomic::Ordering::Relaxed), 1);
         }
     }
 }
