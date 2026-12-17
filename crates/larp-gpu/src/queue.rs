@@ -357,6 +357,23 @@ impl Ahead {
         self.lists
     }
 
+    pub(crate) fn queue(&self) -> usize {
+        self.queue
+    }
+
+    pub(crate) fn can_merge(&self) -> bool {
+        self.tail.is_empty() && self.head.len() == 1
+    }
+
+    pub(crate) fn merge(&mut self, mut other: Ahead) {
+        if let (Some((taken_a, order_a)), Some((taken_b, order_b))) = (self.head.first_mut(), other.head.pop()) {
+            let base = taken_a.len();
+            taken_a.extend(taken_b);
+            order_a.extend(order_b.into_iter().map(|i| i + base));
+            self.lists += other.lists;
+        }
+    }
+
     pub(crate) fn run(self) {
         let this = self.queue as This;
         let Some(host) = crate::host::host() else {
@@ -903,7 +920,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     crate::framewaits::signalled(fence as usize, value);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
-        crate::submitahead::push_call(move || {
+        crate::submitahead::push_signal(queue, move || {
             let _ = signal_now(queue as This, fence.as_this(), value);
         });
         return S_OK;

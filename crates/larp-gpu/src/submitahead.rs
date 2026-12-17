@@ -90,11 +90,29 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether `LARP_SUBMIT_MERGE` coalescing of back-to-back queued same-queue
+/// submissions is active (default on; set `0`/`off`/`false` to disable).
+fn merge_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_SUBMIT_MERGE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// Maximum number of additional submissions / total lists merged into one host
+/// `ExecuteCommandLists` batch from calls already waiting in `LINE`.
+const MAX_MERGE_SUBS: usize = 6;
+const MAX_MERGE_LISTS: usize = 48;
+
 /// A call queued for `larp-submit-ahead`.
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
-    /// A queue `Signal` or `Wait`.
+    /// A queue `Signal` on `queue` (safe to defer behind a merged same-queue batch).
+    Signal { queue: usize, call: Box<dyn FnOnce() + Send> },
+    /// A queue `Wait` (acts as a barrier against submission merging).
     Call(Box<dyn FnOnce() + Send>),
 }
 
@@ -163,7 +181,9 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// Additional submissions merged into an earlier same-queue batch.
+const MERGED: usize = LATE + 1;
+const N: usize = MERGED + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -223,7 +243,13 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
-/// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
+/// Enqueues a queue `Signal` behind pending calls ([`busy`]).
+pub(crate) fn push_signal(queue: usize, call: impl FnOnce() + Send + 'static) {
+    add(OTHER, 1);
+    push(Work::Signal { queue, call: Box::new(call) });
+}
+
+/// Enqueues a queue `Wait` behind pending calls ([`busy`]).
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
     push(Work::Call(Box::new(call)));
@@ -258,7 +284,7 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
-        Work::Call(call) => call(),
+        Work::Signal { call, .. } | Work::Call(call) => call(),
     }
 }
 
@@ -273,7 +299,12 @@ fn worker() {
         use windows::Win32::System::Threading::*;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    let do_merge = merge_on();
+    let mut deferred_signals: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
     loop {
+        deferred_signals.clear();
+        let mut done_count = 1u64;
+        let mut merged_subs = 0u64;
         let (work, at) = {
             let mut line = lock();
             while line.queue.is_empty() {
@@ -281,18 +312,70 @@ fn worker() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
                 line.worker_sleeping = false;
             }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
+            let Some((mut work, at)) = line.queue.pop_front() else { continue };
+            if do_merge
+                && let Work::Lists(ref mut ahead) = work
+                && ahead.can_merge()
+            {
+                let target_q = ahead.queue();
+                while (merged_subs as usize) < MAX_MERGE_SUBS && ahead.lists() < MAX_MERGE_LISTS {
+                    match line.queue.front() {
+                        Some((Work::Lists(next), _))
+                            if next.queue() == target_q
+                                && next.can_merge()
+                                && ahead.lists() + next.lists() <= MAX_MERGE_LISTS =>
+                        {
+                            if let Some((Work::Lists(next), _)) = line.queue.pop_front() {
+                                ahead.merge(next);
+                                merged_subs += 1;
+                                done_count += 1;
+                            }
+                        }
+                        Some((Work::Signal { queue, .. }, _))
+                            if *queue == target_q
+                                && matches!(
+                                    line.queue.get(1),
+                                    Some((Work::Lists(next), _))
+                                        if next.queue() == target_q
+                                            && next.can_merge()
+                                            && ahead.lists() + next.lists() <= MAX_MERGE_LISTS
+                                ) =>
+                        {
+                            if let Some((Work::Signal { call, .. }, _)) = line.queue.pop_front() {
+                                deferred_signals.push(call);
+                                done_count += 1;
+                            }
+                            if let Some((Work::Lists(next), _)) = line.queue.pop_front() {
+                                ahead.merge(next);
+                                merged_subs += 1;
+                                done_count += 1;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
             (work, at)
         };
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
         add(DELAY_US, delay);
+        if merged_subs > 0 {
+            add(MERGED, merged_subs);
+        }
         STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
         if delay > LATE_US {
             add(LATE, 1);
         }
         let began = Instant::now();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(work);
+            for sig in deferred_signals.drain(..) {
+                sig();
+            }
+        }))
+        .is_err()
+        {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
             std::process::abort();
@@ -300,7 +383,7 @@ fn worker() {
         add(RUN_US, began.elapsed().as_micros() as u64);
         let wake = {
             let mut line = lock();
-            line.done += 1;
+            line.done += done_count;
             DONE.store(line.done, Release);
             line.waiters > 0
         };
@@ -323,13 +406,14 @@ pub(crate) fn line(frames: f64) {
     let (present, fence, release, other) =
         (drain(Drain::Present), drain(Drain::Fence), drain(Drain::Release), drain(Drain::Other));
     tracing::info!(
-        "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
+        "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists, {:.1} merged) \
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
          {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
          enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
         per(s[CALLS]),
         per(s[LISTS]),
+        per(s[MERGED]),
         per(s[OTHER]),
         ms(s[TAKE_US]),
         present.1,
