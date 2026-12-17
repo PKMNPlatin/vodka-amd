@@ -6085,12 +6085,173 @@ pub const OCCL_TEST_POLY_AGAINST_HIZ_PROLOGUE: &[u8] = &[
 ];
 
 #[cfg(target_arch = "x86_64")]
+struct LazyPolyEdges {
+    thr: [core::arch::x86_64::__m256; 6],
+    base_e0: [core::arch::x86_64::__m256; 6],
+    step_x2: [core::arch::x86_64::__m256; 6],
+    step_y: [core::arch::x86_64::__m256; 6],
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn init_poly_edges_avx2(
+    edges_a: *const [f32; 4],
+    edges_b: *const [f32; 4],
+    x0_f: f32,
+    y0_f: f32,
+) -> LazyPolyEdges {
+    use core::arch::x86_64::*;
+    let ay = unsafe { *edges_a };
+    let ax = unsafe { *edges_a.add(1) };
+    let ac = unsafe { *edges_a.add(2) };
+    let by = unsafe { *edges_b };
+    let bx = unsafe { *edges_b.add(1) };
+    let bc = unsafe { *edges_b.add(2) };
+
+    let sy = [ay[0], ay[1], ay[2], by[0], by[1], by[2]];
+    let sx = [ax[0], ax[1], ax[2], bx[0], bx[1], bx[2]];
+    let sc = [ac[0], ac[1], ac[2], bc[0], bc[1], bc[2]];
+
+    let px_pat = _mm256_setr_ps(0.0, 0.5, 0.0, 0.5, 1.0, 1.5, 1.0, 1.5);
+    let py_pat = _mm256_setr_ps(0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5);
+
+    let mut thr = [_mm256_setzero_ps(); 6];
+    let mut base_e0 = [_mm256_setzero_ps(); 6];
+    let mut step_x2 = [_mm256_setzero_ps(); 6];
+    let mut step_y = [_mm256_setzero_ps(); 6];
+
+    for k in 0..6 {
+        let off_y = if sy[k] < 0.0 { 0.5f32 } else { 0.0f32 };
+        let off_x = if sx[k] <= 0.0 { 0.5f32 } else { 0.0f32 };
+        let t = sc[k] + sy[k] * y0_f - sx[k] * x0_f - sx[k] * off_x - sy[k] * off_y;
+        thr[k] = _mm256_set1_ps(t);
+        let vsx = _mm256_set1_ps(sx[k]);
+        let vsy = _mm256_set1_ps(sy[k]);
+        base_e0[k] = _mm256_fnmadd_ps(vsy, py_pat, _mm256_mul_ps(vsx, px_pat));
+        step_x2[k] = _mm256_set1_ps(2.0 * sx[k]);
+        step_y[k] = vsy;
+    }
+
+    LazyPolyEdges { thr, base_e0, step_x2, step_y }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn eval_poly_pair_avx2(
+    edges: &LazyPolyEdges,
+    depth_x: core::arch::x86_64::__m256,
+    pair_idx: usize,
+    y_idx: usize,
+) -> bool {
+    use core::arch::x86_64::*;
+    let vp = _mm256_set1_ps(pair_idx as f32);
+    let vy = _mm256_set1_ps(y_idx as f32);
+    let m0 = _mm256_cmp_ps::<_CMP_LT_OQ>(
+        _mm256_fnmadd_ps(vy, edges.step_y[0], _mm256_fmadd_ps(vp, edges.step_x2[0], edges.base_e0[0])),
+        edges.thr[0],
+    );
+    let m1 = _mm256_cmp_ps::<_CMP_LT_OQ>(
+        _mm256_fnmadd_ps(vy, edges.step_y[1], _mm256_fmadd_ps(vp, edges.step_x2[1], edges.base_e0[1])),
+        edges.thr[1],
+    );
+    let m2 = _mm256_cmp_ps::<_CMP_LT_OQ>(
+        _mm256_fnmadd_ps(vy, edges.step_y[2], _mm256_fmadd_ps(vp, edges.step_x2[2], edges.base_e0[2])),
+        edges.thr[2],
+    );
+    let m3 = _mm256_cmp_ps::<_CMP_LT_OQ>(
+        _mm256_fnmadd_ps(vy, edges.step_y[3], _mm256_fmadd_ps(vp, edges.step_x2[3], edges.base_e0[3])),
+        edges.thr[3],
+    );
+    let m4 = _mm256_cmp_ps::<_CMP_LT_OQ>(
+        _mm256_fnmadd_ps(vy, edges.step_y[4], _mm256_fmadd_ps(vp, edges.step_x2[4], edges.base_e0[4])),
+        edges.thr[4],
+    );
+    let m5 = _mm256_cmp_ps::<_CMP_LT_OQ>(
+        _mm256_fnmadd_ps(vy, edges.step_y[5], _mm256_fmadd_ps(vp, edges.step_x2[5], edges.base_e0[5])),
+        edges.thr[5],
+    );
+    let vis = _mm256_and_ps(
+        depth_x,
+        _mm256_and_ps(_mm256_and_ps(m0, m1), _mm256_and_ps(_mm256_and_ps(m2, m3), _mm256_and_ps(m4, m5))),
+    );
+    _mm256_testz_ps(vis, vis) == 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn eval_poly_tail_avx2(
+    edges: &LazyPolyEdges,
+    depth_x: core::arch::x86_64::__m128,
+    pair_idx: usize,
+    y_idx: usize,
+) -> bool {
+    use core::arch::x86_64::*;
+    let vp = _mm_set1_ps(pair_idx as f32);
+    let vy = _mm_set1_ps(y_idx as f32);
+    let m0 = _mm_cmplt_ps(
+        _mm_fnmadd_ps(
+            vy,
+            _mm256_castps256_ps128(edges.step_y[0]),
+            _mm_fmadd_ps(vp, _mm256_castps256_ps128(edges.step_x2[0]), _mm256_castps256_ps128(edges.base_e0[0])),
+        ),
+        _mm256_castps256_ps128(edges.thr[0]),
+    );
+    let m1 = _mm_cmplt_ps(
+        _mm_fnmadd_ps(
+            vy,
+            _mm256_castps256_ps128(edges.step_y[1]),
+            _mm_fmadd_ps(vp, _mm256_castps256_ps128(edges.step_x2[1]), _mm256_castps256_ps128(edges.base_e0[1])),
+        ),
+        _mm256_castps256_ps128(edges.thr[1]),
+    );
+    let m2 = _mm_cmplt_ps(
+        _mm_fnmadd_ps(
+            vy,
+            _mm256_castps256_ps128(edges.step_y[2]),
+            _mm_fmadd_ps(vp, _mm256_castps256_ps128(edges.step_x2[2]), _mm256_castps256_ps128(edges.base_e0[2])),
+        ),
+        _mm256_castps256_ps128(edges.thr[2]),
+    );
+    let m3 = _mm_cmplt_ps(
+        _mm_fnmadd_ps(
+            vy,
+            _mm256_castps256_ps128(edges.step_y[3]),
+            _mm_fmadd_ps(vp, _mm256_castps256_ps128(edges.step_x2[3]), _mm256_castps256_ps128(edges.base_e0[3])),
+        ),
+        _mm256_castps256_ps128(edges.thr[3]),
+    );
+    let m4 = _mm_cmplt_ps(
+        _mm_fnmadd_ps(
+            vy,
+            _mm256_castps256_ps128(edges.step_y[4]),
+            _mm_fmadd_ps(vp, _mm256_castps256_ps128(edges.step_x2[4]), _mm256_castps256_ps128(edges.base_e0[4])),
+        ),
+        _mm256_castps256_ps128(edges.thr[4]),
+    );
+    let m5 = _mm_cmplt_ps(
+        _mm_fnmadd_ps(
+            vy,
+            _mm256_castps256_ps128(edges.step_y[5]),
+            _mm_fmadd_ps(vp, _mm256_castps256_ps128(edges.step_x2[5]), _mm256_castps256_ps128(edges.base_e0[5])),
+        ),
+        _mm256_castps256_ps128(edges.thr[5]),
+    );
+    let vis = _mm_and_ps(
+        depth_x,
+        _mm_and_ps(_mm_and_ps(m0, m1), _mm_and_ps(_mm_and_ps(m2, m3), _mm_and_ps(m4, m5))),
+    );
+    _mm_testz_ps(vis, vis) == 0
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn occl_test_poly_against_hiz_avx2(
     hiz_buf: *const u8,
     edges_a: *const [f32; 4],
     edges_b: *const [f32; 4],
-    test_z_val: f32,
+    test_z_val: [f32; 4],
     bbox: [f32; 4],
 ) -> bool {
     use core::arch::x86_64::*;
@@ -6119,116 +6280,124 @@ unsafe fn occl_test_poly_against_hiz_avx2(
     let cy = 0.5 * (py1 + py0);
     let hx = 0.5 * (px1 - px0);
     let hy = 0.5 * (py1 - py0);
+    if !(hx >= 0.0) || !(hy >= 0.0) {
+        return false;
+    }
 
-    // Precompute 4-pixel X coverage mask per tile (max 64 tiles + 1 zero pad = 65).
-    let mut x_masks = [[0u32; 4]; 66];
     let v_cx = _mm_set1_ps(cx);
     let v_hx = _mm_set1_ps(hx);
+    let v_hy = _mm_set1_ps(hy);
     let v_abs = _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff));
     let v_one = _mm_set1_ps(1.0);
-    let mut tx = _mm_sub_ps(_mm_add_ps(_mm_set1_ps(x0_f), _mm_setr_ps(0.25, 0.75, 0.25, 0.75)), v_cx);
-    for k in 0..(nx as usize) {
-        let m = _mm_cmple_ps(_mm_and_ps(tx, v_abs), v_hx);
-        unsafe { _mm_storeu_ps(x_masks[k].as_mut_ptr() as *mut f32, m) };
-        tx = _mm_add_ps(tx, v_one);
-    }
-
-    // Load the 6 half-space edge equations (sy, sx, c).
-    let ay = unsafe { *edges_a };
-    let ax = unsafe { *edges_a.add(1) };
-    let ac = unsafe { *edges_a.add(2) };
-    let by = unsafe { *edges_b };
-    let bx = unsafe { *edges_b.add(1) };
-    let bc = unsafe { *edges_b.add(2) };
-
-    let sy = [ay[0], ay[1], ay[2], by[0], by[1], by[2]];
-    let sx = [ax[0], ax[1], ax[2], bx[0], bx[1], bx[2]];
-    let sc = [ac[0], ac[1], ac[2], bc[0], bc[1], bc[2]];
-
-    let px_pat = _mm256_setr_ps(0.0, 0.5, 0.0, 0.5, 1.0, 1.5, 1.0, 1.5);
-    let py_pat = _mm256_setr_ps(0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5);
-
-    let mut thr = [_mm256_setzero_ps(); 6];
-    let mut base_e = [_mm256_setzero_ps(); 6];
-    let mut step_x2 = [_mm256_setzero_ps(); 6];
-    let mut step_y = [_mm256_setzero_ps(); 6];
-
-    for k in 0..6 {
-        let off_y = if sy[k] < 0.0 { 0.5f32 } else { 0.0f32 };
-        let off_x = if sx[k] <= 0.0 { 0.5f32 } else { 0.0f32 };
-        let t = sc[k] + sy[k] * y0_f - sx[k] * x0_f - sx[k] * off_x - sy[k] * off_y;
-        thr[k] = _mm256_set1_ps(t);
-        let vsx = _mm256_set1_ps(sx[k]);
-        let vsy = _mm256_set1_ps(sy[k]);
-        base_e[k] = _mm256_fnmadd_ps(vsy, py_pat, _mm256_mul_ps(vsx, px_pat));
-        step_x2[k] = _mm256_set1_ps(2.0 * sx[k]);
-        step_y[k] = vsy;
-    }
-
-    let v_test_z = _mm256_set1_ps(test_z_val);
-    let v_test_z_128 = _mm_set1_ps(test_z_val);
-    let v_hy = _mm_set1_ps(hy);
-    let mut ty = _mm_sub_ps(_mm_add_ps(_mm_set1_ps(y0_f), _mm_setr_ps(0.25, 0.25, 0.75, 0.75)), _mm_set1_ps(cy));
+    let v_qx = _mm_setr_ps(0.25, 0.75, 0.25, 0.75);
+    let x_mask_at = |tile_x: f32| -> __m128 {
+        let tx = _mm_sub_ps(_mm_add_ps(_mm_set1_ps(tile_x), v_qx), v_cx);
+        _mm_cmple_ps(_mm_and_ps(tx, v_abs), v_hx)
+    };
 
     let pairs = (nx as usize) >> 1;
     let has_tail = (nx & 1) != 0;
-    let mut row_ptr = unsafe { hiz_buf.add(((y0 as usize) << 10) + ((x0 as usize) << 4)) };
-    let x_masks_ptr = x_masks.as_ptr() as *const f32;
+    // Only the very first pair (tiles 0..=1), the very last pair (if even width >= 4),
+    // and the odd tail tile can have partial X coverage masks; every interior pair
+    // `1..interior_end` has 100% coverage and needs zero X-mask loads or ANDs.
+    let m_pair0 = if pairs > 0 {
+        _mm256_set_m128(x_mask_at(x0_f + 1.0), x_mask_at(x0_f))
+    } else {
+        _mm256_setzero_ps()
+    };
+    let has_last_pair = !has_tail && pairs >= 2;
+    let interior_end = if has_last_pair { pairs - 1 } else { pairs };
+    let m_pair_last = if has_last_pair {
+        _mm256_set_m128(x_mask_at(x0_f + (nx - 1) as f32), x_mask_at(x0_f + (nx - 2) as f32))
+    } else {
+        _mm256_setzero_ps()
+    };
+    let m_tail = if has_tail {
+        x_mask_at(x0_f + (nx - 1) as f32)
+    } else {
+        _mm_setzero_ps()
+    };
 
-    for _y in 0..(ny as usize) {
+    // Exact 4-lane `test_z` broadcast matching `+0x4835b9b` (`vinsertf128`).
+    let v_test_z_128 = unsafe { _mm_loadu_ps(test_z_val.as_ptr()) };
+    let v_test_z = _mm256_set_m128(v_test_z_128, v_test_z_128);
+    let mut ty = _mm_sub_ps(_mm_add_ps(_mm_set1_ps(y0_f), _mm_setr_ps(0.25, 0.25, 0.75, 0.75)), _mm_set1_ps(cy));
+
+    let mut row_ptr = unsafe { hiz_buf.add(((y0 as usize) << 10) + ((x0 as usize) << 4)) };
+    // Lazily load and prepare the 6 half-space edge equations ONLY on the first
+    // tile that actually passes Hi-Z depth (`hiz < test_z`), so fully-occluded
+    // polygons never load `edges_a`/`edges_b` or step 6 YMM vectors per row.
+    let mut lazy_edges: Option<LazyPolyEdges> = None;
+
+    for y in 0..(ny as usize) {
         let y_hit = _mm_cmple_ps(_mm_and_ps(ty, v_abs), v_hy);
         if _mm_testz_ps(y_hit, y_hit) == 0 {
-            for p in 0..pairs {
-                let off = p << 5; // 32 bytes = 8 floats
-                let hiz = unsafe { _mm256_loadu_ps(row_ptr.add(off) as *const f32) };
-                let xm = unsafe { _mm256_loadu_ps(x_masks_ptr.add(p << 3)) };
-                let depth_x = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(hiz, v_test_z), xm);
-                // Fast depth-first skip: if all 8 pixels are occluded or outside X,
-                // skip evaluating all 6 half-space edge equations.
+            if pairs > 0 {
+                let h0 = unsafe { _mm256_loadu_ps(row_ptr as *const f32) };
+                let depth_x = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(h0, v_test_z), m_pair0);
                 if _mm256_testz_ps(depth_x, depth_x) == 0 {
-                    let vp = _mm256_set1_ps(p as f32);
-                    let m0 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_fmadd_ps(vp, step_x2[0], base_e[0]), thr[0]);
-                    let m1 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_fmadd_ps(vp, step_x2[1], base_e[1]), thr[1]);
-                    let m2 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_fmadd_ps(vp, step_x2[2], base_e[2]), thr[2]);
-                    let m3 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_fmadd_ps(vp, step_x2[3], base_e[3]), thr[3]);
-                    let m4 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_fmadd_ps(vp, step_x2[4], base_e[4]), thr[4]);
-                    let m5 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_fmadd_ps(vp, step_x2[5], base_e[5]), thr[5]);
-                    let vis = _mm256_and_ps(
-                        depth_x,
-                        _mm256_and_ps(_mm256_and_ps(m0, m1), _mm256_and_ps(_mm256_and_ps(m2, m3), _mm256_and_ps(m4, m5))),
-                    );
-                    if _mm256_testz_ps(vis, vis) == 0 {
+                    let e = lazy_edges.get_or_insert_with(|| unsafe { init_poly_edges_avx2(edges_a, edges_b, x0_f, y0_f) });
+                    if unsafe { eval_poly_pair_avx2(e, depth_x, 0, y) } {
                         return true;
+                    }
+                }
+
+                // Interior full-coverage pairs: unrolled 2 pairs (16 pixels = 1 cache line) per branch.
+                let mut p = 1usize;
+                while p + 1 < interior_end {
+                    let off = p << 5;
+                    let ha = unsafe { _mm256_loadu_ps(row_ptr.add(off) as *const f32) };
+                    let hb = unsafe { _mm256_loadu_ps(row_ptr.add(off + 32) as *const f32) };
+                    let ca = _mm256_cmp_ps::<_CMP_LT_OQ>(ha, v_test_z);
+                    let cb = _mm256_cmp_ps::<_CMP_LT_OQ>(hb, v_test_z);
+                    let both = _mm256_or_ps(ca, cb);
+                    if _mm256_testz_ps(both, both) == 0 {
+                        let e = lazy_edges.get_or_insert_with(|| unsafe { init_poly_edges_avx2(edges_a, edges_b, x0_f, y0_f) });
+                        if _mm256_testz_ps(ca, ca) == 0 && unsafe { eval_poly_pair_avx2(e, ca, p, y) } {
+                            return true;
+                        }
+                        if _mm256_testz_ps(cb, cb) == 0 && unsafe { eval_poly_pair_avx2(e, cb, p + 1, y) } {
+                            return true;
+                        }
+                    }
+                    p += 2;
+                }
+                if p < interior_end {
+                    let ha = unsafe { _mm256_loadu_ps(row_ptr.add(p << 5) as *const f32) };
+                    let ca = _mm256_cmp_ps::<_CMP_LT_OQ>(ha, v_test_z);
+                    if _mm256_testz_ps(ca, ca) == 0 {
+                        let e = lazy_edges.get_or_insert_with(|| unsafe { init_poly_edges_avx2(edges_a, edges_b, x0_f, y0_f) });
+                        if unsafe { eval_poly_pair_avx2(e, ca, p, y) } {
+                            return true;
+                        }
+                    }
+                }
+
+                if has_last_pair {
+                    let lp = pairs - 1;
+                    let hl = unsafe { _mm256_loadu_ps(row_ptr.add(lp << 5) as *const f32) };
+                    let depth_x = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(hl, v_test_z), m_pair_last);
+                    if _mm256_testz_ps(depth_x, depth_x) == 0 {
+                        let e = lazy_edges.get_or_insert_with(|| unsafe { init_poly_edges_avx2(edges_a, edges_b, x0_f, y0_f) });
+                        if unsafe { eval_poly_pair_avx2(e, depth_x, lp, y) } {
+                            return true;
+                        }
                     }
                 }
             }
 
             if has_tail {
                 let hiz = unsafe { _mm_loadu_ps(row_ptr.add(pairs << 5) as *const f32) };
-                let xm = unsafe { _mm_loadu_ps(x_masks_ptr.add(pairs << 3)) };
-                let depth_x = _mm_and_ps(_mm_cmplt_ps(hiz, v_test_z_128), xm);
+                let depth_x = _mm_and_ps(_mm_cmplt_ps(hiz, v_test_z_128), m_tail);
                 if _mm_testz_ps(depth_x, depth_x) == 0 {
-                    let vp = _mm_set1_ps(pairs as f32);
-                    let m0 = _mm_cmplt_ps(_mm_fmadd_ps(vp, _mm256_castps256_ps128(step_x2[0]), _mm256_castps256_ps128(base_e[0])), _mm256_castps256_ps128(thr[0]));
-                    let m1 = _mm_cmplt_ps(_mm_fmadd_ps(vp, _mm256_castps256_ps128(step_x2[1]), _mm256_castps256_ps128(base_e[1])), _mm256_castps256_ps128(thr[1]));
-                    let m2 = _mm_cmplt_ps(_mm_fmadd_ps(vp, _mm256_castps256_ps128(step_x2[2]), _mm256_castps256_ps128(base_e[2])), _mm256_castps256_ps128(thr[2]));
-                    let m3 = _mm_cmplt_ps(_mm_fmadd_ps(vp, _mm256_castps256_ps128(step_x2[3]), _mm256_castps256_ps128(base_e[3])), _mm256_castps256_ps128(thr[3]));
-                    let m4 = _mm_cmplt_ps(_mm_fmadd_ps(vp, _mm256_castps256_ps128(step_x2[4]), _mm256_castps256_ps128(base_e[4])), _mm256_castps256_ps128(thr[4]));
-                    let m5 = _mm_cmplt_ps(_mm_fmadd_ps(vp, _mm256_castps256_ps128(step_x2[5]), _mm256_castps256_ps128(base_e[5])), _mm256_castps256_ps128(thr[5]));
-                    let vis = _mm_and_ps(
-                        depth_x,
-                        _mm_and_ps(_mm_and_ps(m0, m1), _mm_and_ps(_mm_and_ps(m2, m3), _mm_and_ps(m4, m5))),
-                    );
-                    if _mm_testz_ps(vis, vis) == 0 {
+                    let e = lazy_edges.get_or_insert_with(|| unsafe { init_poly_edges_avx2(edges_a, edges_b, x0_f, y0_f) });
+                    if unsafe { eval_poly_tail_avx2(e, depth_x, pairs, y) } {
                         return true;
                     }
                 }
             }
         }
 
-        for k in 0..6 {
-            base_e[k] = _mm256_sub_ps(base_e[k], step_y[k]);
-        }
         row_ptr = unsafe { row_ptr.add(0x400) };
         ty = _mm_add_ps(ty, v_one);
     }
@@ -6240,7 +6409,7 @@ fn occl_test_poly_against_hiz_scalar(
     hiz_buf: *const u8,
     edges_a: *const [f32; 4],
     edges_b: *const [f32; 4],
-    test_z_val: f32,
+    test_z_val: [f32; 4],
     bbox: [f32; 4],
 ) -> bool {
     let x0_f = bbox[0].trunc().clamp(0.0, 64.0);
@@ -6306,7 +6475,7 @@ fn occl_test_poly_against_hiz_scalar(
                 if (x0_f + (x as f32) + QX[lane] - cx).abs() > hx {
                     continue;
                 }
-                if !(hiz[lane] < test_z_val) {
+                if !(hiz[lane] < test_z_val[lane]) {
                     continue;
                 }
                 let mut inside = true;
@@ -6336,7 +6505,7 @@ pub extern "win64" fn recomp_occl_test_poly_against_hiz(
 ) {
     // SAFETY: verified instruction-by-instruction against `+0x48355b0..+0x4835f00`.
     unsafe {
-        let tz = (*test_z)[0];
+        let tz = *test_z;
         let bb = *bbox;
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
         let visible = occl_test_poly_against_hiz_avx2(hiz_buf, edges_a, edges_b, tz, bb);
@@ -7009,11 +7178,12 @@ mod tests {
         ];
 
         for &(bb, tz, expect) in cases {
+            let tz4 = [tz; 4];
             let s = occl_test_poly_against_hiz_scalar(
                 hiz.as_ptr() as *const u8,
                 edges_a.as_ptr(),
                 edges_b.as_ptr(),
-                tz,
+                tz4,
                 bb,
             );
             assert_eq!(s, expect, "scalar failed for bb={bb:?} tz={tz}");
@@ -7024,7 +7194,7 @@ mod tests {
                         hiz.as_ptr() as *const u8,
                         edges_a.as_ptr(),
                         edges_b.as_ptr(),
-                        tz,
+                        tz4,
                         bb,
                     )
                 };
@@ -7040,7 +7210,7 @@ mod tests {
             hiz.as_ptr() as *const u8,
             edges_a.as_ptr(),
             edges_b.as_ptr(),
-            0.5,
+            [0.5; 4],
             bb,
         );
         assert!(s);
@@ -7051,11 +7221,59 @@ mod tests {
                     hiz.as_ptr() as *const u8,
                     edges_a.as_ptr(),
                     edges_b.as_ptr(),
-                    0.5,
+                    [0.5; 4],
                     bb,
                 )
             };
             assert_eq!(v, s);
+        }
+
+        // Non-uniform 4-lane `test_z` and wide/narrow/clamped random boxes.
+        let mut seed = 0xfeed_face_cafe_beefu64;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (*s >> 32) as u32
+        };
+        let next_f = |s: &mut u64, lo: f32, hi: f32| -> f32 {
+            lo + ((next_u32(s) & 0xffff) as f32 / 65535.0) * (hi - lo)
+        };
+        for _ in 0..400 {
+            hiz.fill(0.9);
+            for _ in 0..8 {
+                let idx = (next_u32(&mut seed) as usize) % (64 * 36 * 4);
+                hiz[idx] = next_f(&mut seed, 0.0, 1.0);
+            }
+            let x0 = next_f(&mut seed, -2.0, 62.0);
+            let x1 = x0 + next_f(&mut seed, 0.1, 20.0);
+            let y0 = next_f(&mut seed, -2.0, 34.0);
+            let y1 = y0 + next_f(&mut seed, 0.1, 14.0);
+            let bb = [x0, x1, y0, y1];
+            let tz4 = [
+                next_f(&mut seed, 0.1, 0.9),
+                next_f(&mut seed, 0.1, 0.9),
+                next_f(&mut seed, 0.1, 0.9),
+                next_f(&mut seed, 0.1, 0.9),
+            ];
+            let s = occl_test_poly_against_hiz_scalar(
+                hiz.as_ptr() as *const u8,
+                edges_a.as_ptr(),
+                edges_b.as_ptr(),
+                tz4,
+                bb,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                let v = unsafe {
+                    occl_test_poly_against_hiz_avx2(
+                        hiz.as_ptr() as *const u8,
+                        edges_a.as_ptr(),
+                        edges_b.as_ptr(),
+                        tz4,
+                        bb,
+                    )
+                };
+                assert_eq!(v, s, "fuzz mismatch for bb={bb:?} tz4={tz4:?}");
+            }
         }
     }
 }
