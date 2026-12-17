@@ -58,21 +58,22 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads (384:
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
-/// First-chunk threshold when `LARP_COALESCE_THIN_LISTS` is active: small and
-/// medium lists (<= 2048 words / 16 KiB) stay whole until `close()` for
-/// submit-time coalescing, while heavier draw lists still stream to
-/// `larp-list-*` workers immediately during title recording.
-const COALESCE_CHUNK: usize = 2048;
+/// First-chunk threshold when `LARP_COALESCE_THIN_LISTS` is active: tiny
+/// lists (<= 512 words / 4 KiB) stay whole until `close()` for submit-time
+/// coalescing, while medium and heavy draw lists stream to `larp-list-*`
+/// workers immediately during title recording so `ExecuteCommandLists` does
+/// not stall `title-main` translating a burst of held-back draw lists.
+const COALESCE_CHUNK: usize = 512;
 /// Minimum total coalescable words in a submission before splitting groups
 /// across parallel translator lanes (smaller batches merge into one host list).
-const COALESCE_MIN_PARALLEL_WORDS: usize = 1024;
+const COALESCE_MIN_PARALLEL_WORDS: usize = 512;
 
 /// Computes the per-group word budget for coalescing `total_words` across
 /// `lanes` active translator lanes (`workers + 1` inline submitter), keeping
 /// tiny batches merged onto one host list while spreading heavier batches
 /// evenly across all translator threads instead of serializing onto one worker.
 fn coalesce_group_budget(total_words: usize, lanes: usize, group_max: usize) -> usize {
-    let ceiling = group_max.saturating_mul(768).clamp(4096, 12288);
+    let ceiling = group_max.saturating_mul(512).clamp(2048, 8192);
     let lanes = lanes.max(1);
     if total_words <= COALESCE_MIN_PARALLEL_WORDS {
         ceiling
@@ -3128,13 +3129,13 @@ mod upload_tests {
     #[test]
     fn coalesce_group_budget_merges_tiny_batches_and_balances_parallel_lanes() {
         // Tiny batches (<= COALESCE_MIN_PARALLEL_WORDS) stay in a single host list up to ceiling.
-        assert_eq!(super::coalesce_group_budget(600, 4, 16), 12288);
-        assert_eq!(super::coalesce_group_budget(1024, 4, 10), 7680);
+        assert_eq!(super::coalesce_group_budget(300, 4, 16), 8192);
+        assert_eq!(super::coalesce_group_budget(512, 4, 10), 5120);
         // Medium batches split evenly across active lanes, clamped at COALESCE_MIN_PARALLEL_WORDS.
-        assert_eq!(super::coalesce_group_budget(3000, 4, 16), 1024);
-        assert_eq!(super::coalesce_group_budget(12000, 4, 16), 3000);
+        assert_eq!(super::coalesce_group_budget(1500, 4, 16), 512);
+        assert_eq!(super::coalesce_group_budget(8000, 4, 16), 2000);
         // Huge batches cap at the group ceiling.
-        assert_eq!(super::coalesce_group_budget(100_000, 4, 16), 12288);
-        assert_eq!(super::coalesce_group_budget(100_000, 4, 4), 4096);
+        assert_eq!(super::coalesce_group_budget(100_000, 4, 16), 8192);
+        assert_eq!(super::coalesce_group_budget(100_000, 4, 4), 2048);
     }
 }
