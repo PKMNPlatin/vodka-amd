@@ -545,6 +545,9 @@ pub(crate) struct State {
     memo: Memo,
     /// Resolved direct-constant root SRV addresses for the current host list ([`DirectMemo`]).
     direct: DirectMemo,
+    /// Whole-stage table-list memo bypassing `stage_lists` when bound table
+    /// slots, persistent write counts, and `Seen` epochs are unchanged.
+    stage_memo: StageListMemo,
     /// Monotonic counter bumped on table binds so card-copy direct-constant snapshots invalidate on rebind.
     fills: u64,
     /// What the host list's vertex buffers and its index buffer were recorded
@@ -1472,6 +1475,7 @@ impl State {
         self.mark_used();
         self.memo.clear();
         self.direct.clear();
+        self.stage_memo.clear();
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -1737,20 +1741,40 @@ impl Reads<'_> {
 /// emptied ([`SlotTable::reuse`]): the empty at a list's end skips the
 /// slots no bind of the list touched, whose lists, behind boxes of their
 /// own, are empty already.
-#[derive(Default)]
 struct SlotTable {
     table: u64,
     described: Described,
     used: bool,
+    /// Monotonic generation bumped whenever this slot's bound table, fill, or
+    /// root-parameter binding changes (never 0 once initialized).
+    slot_gen: u64,
     built: Box<Built>,
 }
 
+impl Default for SlotTable {
+    fn default() -> Self {
+        Self {
+            table: 0,
+            described: Described::None,
+            used: false,
+            slot_gen: 1,
+            built: Box::default(),
+        }
+    }
+}
+
 impl SlotTable {
+    #[inline(always)]
+    fn bump_gen(&mut self) {
+        self.slot_gen = self.slot_gen.wrapping_add(1).max(1);
+    }
+
     /// Its list emptied ([`Built::reuse`]); nothing to do where it was not
     /// used since it was last emptied.
     fn reuse(&mut self) {
         if std::mem::take(&mut self.used) {
             self.built.reuse();
+            self.bump_gen();
         }
     }
 
@@ -1758,7 +1782,192 @@ impl SlotTable {
         self.table = 0;
         self.described = Described::None;
         self.used = false;
+        self.bump_gen();
         self.built.reuse();
+    }
+}
+
+/// Maximum view-heap tables in a shader stage eligible for whole-stage
+/// [`StageListMemo`] caching (covers >99% of VS/MS/PS/CS stages inline).
+const STAGE_MEMO_MAX_TABLES: usize = 6;
+
+#[derive(Clone, Copy)]
+struct StageMemoEntry {
+    plan: usize,
+    list_id: u64,
+    live_serial: u64,
+    heap_key: usize,
+    part: u64,
+    counts: Counts,
+    view_gpu: u64,
+    slot_gens: [u64; STAGE_MEMO_MAX_TABLES],
+    persistent_writes: [u64; STAGE_MEMO_MAX_TABLES],
+    persistent_ids: [u32; STAGE_MEMO_MAX_TABLES],
+    made_offsets: [u32; STAGE_MEMO_MAX_TABLES],
+    slots: [u8; STAGE_MEMO_MAX_TABLES],
+    table_count: u8,
+    lasts_mask: u8,
+}
+
+impl Default for StageMemoEntry {
+    fn default() -> Self {
+        Self {
+            plan: 0,
+            list_id: 0,
+            live_serial: 0,
+            heap_key: 0,
+            part: 0,
+            counts: Counts::default(),
+            view_gpu: 0,
+            slot_gens: [0; STAGE_MEMO_MAX_TABLES],
+            persistent_writes: [0; STAGE_MEMO_MAX_TABLES],
+            persistent_ids: [u32::MAX; STAGE_MEMO_MAX_TABLES],
+            made_offsets: [0; STAGE_MEMO_MAX_TABLES],
+            slots: [0; STAGE_MEMO_MAX_TABLES],
+            table_count: 0,
+            lasts_mask: 0,
+        }
+    }
+}
+
+struct StageListMemoBank<const N: usize> {
+    /// Hot tag array (`N * 8` bytes, <= 32 B) so misses reject in one cache
+    /// line without touching the payload entries.
+    plans: [usize; N],
+    next: u8,
+    entries: [StageMemoEntry; N],
+}
+
+impl<const N: usize> Default for StageListMemoBank<N> {
+    fn default() -> Self {
+        Self {
+            plans: [0; N],
+            next: 0,
+            entries: [StageMemoEntry::default(); N],
+        }
+    }
+}
+
+impl<const N: usize> StageListMemoBank<N> {
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.plans = [0; N];
+        self.next = 0;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn get(
+        &mut self,
+        plan: usize,
+        list_id: u64,
+        live_serial: u64,
+        heap_key: usize,
+        part: u64,
+        now: Counts,
+        table_slots: &[SlotTable],
+        made: &mut Vec<(u8, u32)>,
+        writes_of: impl Fn(u32) -> u64,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let mut hit = None;
+        for (i, &p) in self.plans.iter().enumerate() {
+            if p == plan {
+                hit = Some(i);
+                break;
+            }
+        }
+        let idx = hit?;
+        let e = &mut self.entries[idx];
+        if e.list_id != list_id
+            || e.live_serial != live_serial
+            || e.heap_key != heap_key
+            || e.part != part
+            || e.counts.moved != now.moved
+        {
+            return None;
+        }
+        if e.counts != now {
+            if e.lasts_mask & e.counts.dirty_mask(now) != 0 {
+                return None;
+            }
+            e.counts = now;
+        }
+        let n = e.table_count as usize;
+        for j in 0..n {
+            let slot = usize::from(e.slots[j]);
+            let Some(st) = table_slots.get(slot) else {
+                return None;
+            };
+            if st.slot_gen != e.slot_gens[j] {
+                return None;
+            }
+            let pid = e.persistent_ids[j];
+            if pid != u32::MAX && writes_of(pid) != e.persistent_writes[j] {
+                return None;
+            }
+        }
+        for j in 0..n {
+            made.push((e.slots[j], e.made_offsets[j]));
+        }
+        Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: e.view_gpu })
+    }
+
+    #[inline]
+    fn put(&mut self, entry: StageMemoEntry) {
+        if let Some(idx) = self.plans.iter().position(|&p| p == entry.plan) {
+            self.entries[idx] = entry;
+            return;
+        }
+        let idx = usize::from(self.next);
+        self.plans[idx] = entry.plan;
+        self.entries[idx] = entry;
+        self.next = ((idx + 1) % N) as u8;
+    }
+}
+
+/// Whole-stage cache for [`State::table_lists`], keeping 4 graphics stages
+/// (e.g. VS + PS across alternating passes) and 2 compute stages inline.
+#[derive(Default)]
+struct StageListMemo {
+    graphics: StageListMemoBank<4>,
+    compute: StageListMemoBank<2>,
+}
+
+impl StageListMemo {
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.graphics.clear();
+        self.compute.clear();
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn get(
+        &mut self,
+        compute: bool,
+        plan: usize,
+        list_id: u64,
+        live_serial: u64,
+        heap_key: usize,
+        part: u64,
+        now: Counts,
+        table_slots: &[SlotTable],
+        made: &mut Vec<(u8, u32)>,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        if compute {
+            self.compute.get(plan, list_id, live_serial, heap_key, part, now, table_slots, made, crate::tablefill::writes)
+        } else {
+            self.graphics.get(plan, list_id, live_serial, heap_key, part, now, table_slots, made, crate::tablefill::writes)
+        }
+    }
+
+    #[inline]
+    fn put(&mut self, compute: bool, entry: StageMemoEntry) {
+        if compute {
+            self.compute.put(entry);
+        } else {
+            self.graphics.put(entry);
+        }
     }
 }
 
@@ -4315,6 +4524,7 @@ impl State {
         {
             self.quad_unused = false;
         }
+        self.stage_memo.clear();
         self.table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         self.input_vertex = None;
         self.input_index = None;
@@ -4395,6 +4605,7 @@ impl State {
             scratch,
             memo,
             direct,
+            stage_memo,
             fills,
             input_vertex,
             input_index,
@@ -4502,6 +4713,7 @@ impl State {
         scratch.clear();
         memo.clear();
         direct.clear();
+        stage_memo.clear();
         *fills = 0;
         *input_vertex = None;
         *input_index = None;
@@ -4774,22 +4986,32 @@ impl State {
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
-        let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
+        let was_same_root = matches!(
+            (if compute { &self.compute } else { &self.graphics }).get(s),
+            Some(Root::Table(prev)) if *prev == handle
+        );
+        let slots = &mut self.table_slots[usize::from(compute)];
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
         at.used = true;
+        let mut changed = !was_same_root;
         if let Some(layout) = noted {
             // Preserve an existing standing/prior transient list across
             // redundant set_table calls without an intervening draw or after
             // an intervening persistent/unfilled bind at the same root slot.
             at.built.prior |= at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            changed = true;
         } else if at.table != handle || at.described == Described::None {
             at.built.prior |= at.built.made;
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            changed = true;
+        }
+        if changed {
+            at.bump_gen();
         }
         set(self.roots(compute), slot, Root::Table(handle));
         self.fills = self.fills.wrapping_add(1);
@@ -4904,10 +5126,20 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        if let Some(st) = self.table_slots[usize::from(compute)].get_mut(slot as usize)
+            && st.table != 0
+        {
+            st.bump_gen();
+        }
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        if let Some(st) = self.table_slots[usize::from(compute)].get_mut(slot as usize)
+            && st.table != 0
+        {
+            st.bump_gen();
+        }
         let roots = self.roots(compute);
         let s = slot as usize;
         let end = offset as usize + values.len();
@@ -5171,6 +5403,7 @@ impl State {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         self.place_slab.clear();
+        self.stage_memo.clear();
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
@@ -5743,9 +5976,10 @@ impl State {
                 list.used_pipeline(p.name);
             }
         }
-        // Hoist per-draw invariant view-heap and live-serial setup once across
-        // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let list_ctx = if p.has_lists {
+        // Hoist per-draw invariant view-heap, live-serial, and `Seen` epoch
+        // setup once across all stages (VS/MS + PS) instead of repeating it
+        // 2–3× per draw.
+        let mut list_ctx = if p.has_lists {
             match self.heaps[0] {
                 0 => None,
                 h => {
@@ -5762,13 +5996,16 @@ impl State {
                         let live = self.live.begin();
                         self.seen.begin(list, live);
                         looked::begin(list, live);
-                        (heap, host, heap_key, staged_here, list.id(), self.live.serial())
+                        let now = self.counts_now(list);
+                        (heap, host, heap_key, staged_here, list.id(), self.live.serial(), now)
                     })
                 }
             }
         } else {
             None
         };
+        let mut counts_dirty = false;
+        let use_stage_memo = cfg!(not(feature = "diagnostics")) && !crate::cardzones::times();
         for (stage_idx, stage) in p.stages.iter().enumerate() {
             #[cfg(target_arch = "x86_64")]
             unsafe {
@@ -5817,7 +6054,29 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if stage.plan_lists {
-                self.table_lists(list, t, plan, compute, list_ctx, &mut made)
+                if counts_dirty && let Some(ctx) = list_ctx.as_mut() {
+                    ctx.6 = self.counts_now(list);
+                    counts_dirty = false;
+                }
+                if use_stage_memo
+                    && let Some(&(_, _, heap_key, _, list_id, live_serial, now)) = list_ctx.as_ref()
+                    && let Some(handle) = self.stage_memo.get(
+                        compute,
+                        std::ptr::from_ref(plan) as usize,
+                        list_id,
+                        live_serial,
+                        heap_key,
+                        self.part,
+                        now,
+                        &self.table_slots[usize::from(compute)],
+                        &mut made,
+                    )
+                {
+                    Some(handle)
+                } else {
+                    counts_dirty = true;
+                    self.table_lists(list, t, plan, compute, list_ctx, &mut made)
+                }
             } else {
                 if stage.has_table_used {
                     #[cfg(feature = "diagnostics")]
@@ -6131,6 +6390,9 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
+            }
+            if stage.stores || !stage.root_uavs.is_empty() || stage.plan_memory {
+                counts_dirty = true;
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -7972,13 +8234,27 @@ impl State {
     /// cannot run (no view heap, a table nothing described, no scratch
     /// memory, no single slot); `made` is then as it was. `plan`: the
     /// stage's tables, as its host pipeline laid them out.
+    #[inline]
+    fn counts_now(&mut self, list: &HostList) -> Counts {
+        let moved = crate::descriptor::stage::moved();
+        self.seen.refreshes_now(list);
+        self.seen.textures_now(list);
+        self.seen.objects_now();
+        Counts {
+            moved,
+            buffers: self.seen.buffers_emptied,
+            textures: self.seen.textures_emptied,
+            objects: self.seen.objects_emptied,
+        }
+    }
+
     fn table_lists(
         &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64, Counts)>,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -8030,37 +8306,33 @@ impl State {
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64, Counts)>,
         made: &mut Vec<(u8, u32)>,
         scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let TableScratch { words, starts, selected, twins, viewed, kinds, snapshot } = scratch;
-        let Some((heap, host, heap_key, staged_here, list_id, live_serial)) = list_ctx else {
+        let Some((heap, host, heap_key, staged_here, list_id, live_serial, now)) = list_ctx else {
             if self.heaps[0] == 0 {
                 once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
             }
             return None;
         };
-        // The counts the lists stand under, before any record's slot is
-        // loaded: a count that moves after this is found moved at the next
-        // bind.
-        let now = {
-            let moved = crate::descriptor::stage::moved();
-            self.seen.refreshes_now(list);
-            self.seen.textures_now(list);
-            self.seen.objects_now();
-            Counts {
-                moved,
-                buffers: self.seen.buffers_emptied,
-                textures: self.seen.textures_emptied,
-                objects: self.seen.objects_emptied,
-            }
-        };
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        let mut memo_eligible = cfg!(not(feature = "diagnostics"))
+            && !crate::cardzones::times()
+            && !plan.tables.is_empty()
+            && plan.tables.len() <= STAGE_MEMO_MAX_TABLES
+            && t.host.half_views.is_empty();
+        let mut memo_slots = [0u8; STAGE_MEMO_MAX_TABLES];
+        let mut memo_gens = [0u64; STAGE_MEMO_MAX_TABLES];
+        let mut memo_pids = [u32::MAX; STAGE_MEMO_MAX_TABLES];
+        let mut memo_writes = [0u64; STAGE_MEMO_MAX_TABLES];
+        let mut memo_count = 0usize;
+        let mut memo_lasts_mask = 0u8;
         let mut pending_own_cache: smallvec::SmallVec<[(usize, (usize, u64, usize)); 4]> = smallvec::SmallVec::new();
         let comp_idx = usize::from(compute);
         if self.own_cache_list != list_id {
@@ -8072,6 +8344,7 @@ impl State {
             let slot = table_plan.slot;
             let slot_idx = usize::from(slot);
             let Some(&Root::Table(table)) = (if compute { &self.compute } else { &self.graphics }).get(slot_idx) else {
+                memo_eligible = false;
                 continue;
             };
             // A table of another heap (samplers): as without lists, its
@@ -8080,11 +8353,15 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
+                memo_eligible = false;
                 self.mirror_sampler_used(list, &table_plan.used, compute);
                 continue;
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
+            if !table_plan.fast_picks || !table_plan.half_dwords.is_empty() {
+                memo_eligible = false;
+            }
             let (picks, reach): (&[u32], u32) = if table_plan.fast_picks {
                 (&table_plan.halves, table_plan.fast_reach)
             } else {
@@ -8111,13 +8388,16 @@ impl State {
                 slot_bits: (!table_plan.every_slot).then_some(&table_plan.slot_bits[..]),
             };
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
-            // Single lookup into `table_slots[comp_idx]` extracts both `described`
-            // and the transient `&mut Built` for the standing-table fast path.
+            // Single lookup into `table_slots[comp_idx]` extracts `described`,
+            // `slot_gen`, and the transient `&mut Built` for the standing-table fast path.
             let slot_entry = self.table_slots[comp_idx].get_mut(slot_idx);
-            let described = slot_entry
+            let (described, slot_gen) = slot_entry
                 .as_deref()
                 .filter(|s| s.table == table)
-                .map_or(Described::None, |s| s.described);
+                .map_or((Described::None, 0), |s| (s.described, s.slot_gen));
+            if slot_gen == 0 {
+                memo_eligible = false;
+            }
             let (at, writes, persistent, built_opt) = match described {
                 Described::None => {
                     once!(
@@ -8208,6 +8488,17 @@ impl State {
                             offset: built.offset,
                         });
                     }
+                    if memo_eligible {
+                        memo_slots[memo_count] = slot;
+                        memo_gens[memo_count] = slot_gen;
+                        memo_pids[memo_count] = match described {
+                            Described::Persistent(i) => i,
+                            _ => u32::MAX,
+                        };
+                        memo_writes[memo_count] = writes;
+                        memo_lasts_mask |= built.lasts_mask;
+                        memo_count += 1;
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         let len = built.words.len();
@@ -8281,6 +8572,21 @@ impl State {
             } else {
                 None
             };
+            if memo_eligible {
+                if stood.is_some() && built.ready_for(reads) {
+                    memo_slots[memo_count] = slot;
+                    memo_gens[memo_count] = slot_gen;
+                    memo_pids[memo_count] = match described {
+                        Described::Persistent(i) => i,
+                        _ => u32::MAX,
+                    };
+                    memo_writes[memo_count] = built.writes;
+                    memo_lasts_mask |= built.lasts_mask;
+                    memo_count += 1;
+                } else {
+                    memo_eligible = false;
+                }
+            }
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             if let Some((own_chunk, own_offset, own_len)) = cached_own {
@@ -8471,10 +8777,41 @@ impl State {
                 }
             }
         };
+        let handle = host.gpu_handle(view);
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
+            if memo_eligible
+                && memo_count == starts.len()
+                && self.seen.buffers_emptied == now.buffers
+                && self.seen.textures_emptied == now.textures
+                && self.seen.objects_emptied == now.objects
+            {
+                let mut made_offsets = [0u32; STAGE_MEMO_MAX_TABLES];
+                for (j, p) in starts.iter().enumerate() {
+                    made_offsets[j] = (p.offset * 8) as u32;
+                }
+                self.stage_memo.put(
+                    compute,
+                    StageMemoEntry {
+                        plan: std::ptr::from_ref(plan) as usize,
+                        list_id,
+                        live_serial,
+                        heap_key,
+                        part,
+                        counts: now,
+                        view_gpu: handle.ptr,
+                        slot_gens: memo_gens,
+                        persistent_writes: memo_writes,
+                        persistent_ids: memo_pids,
+                        made_offsets,
+                        slots: memo_slots,
+                        table_count: memo_count as u8,
+                        lasts_mask: memo_lasts_mask,
+                    },
+                );
+            }
         }
-        Some(host.gpu_handle(view))
+        Some(handle)
     }
 
     /// Makes `built` the list of the view table at `table`, descriptor
@@ -11837,6 +12174,90 @@ mod tests {
         // Non-snapshot direct constants persist, while card-copy snapshots invalidate via `fills`.
         assert_eq!(s.direct.get(list_key, s.fills, (0x1000, 64, 64)), Some(Some(0xABCD)));
         assert_eq!(s.direct.get(list_key, s.fills, (0x2000, 64, 64)), None);
+    }
+
+    #[test]
+    fn stage_list_memo_invalidates_on_slot_gen_writes_moved_and_dirty_lasts() {
+        let mut s = State::default();
+        s.set_table_noted(false, 0, 0x1000, Some(0xAAA0));
+        s.set_table_noted(false, 2, 0x2000, None);
+        let gen0 = s.table_slots[0][0].slot_gen;
+        let gen2 = s.table_slots[0][2].slot_gen;
+
+        // Redundant set_table with same handle and no new fill preserves slot_gen.
+        s.table_slots[0][2].described = Described::Persistent(5);
+        s.set_table_noted(false, 2, 0x2000, None);
+        assert_eq!(s.table_slots[0][2].slot_gen, gen2);
+
+        let mut bank = StageListMemoBank::<4>::default();
+        let base_counts = Counts { moved: 1, buffers: 2, textures: 3, objects: 4 };
+        let mut entry = StageMemoEntry {
+            plan: 0xDEAD,
+            list_id: 10,
+            live_serial: 20,
+            heap_key: 30,
+            part: 0,
+            counts: base_counts,
+            view_gpu: 0x7777_0000,
+            lasts_mask: 1u8 << (Lasts::Textures as u8),
+            table_count: 2,
+            ..StageMemoEntry::default()
+        };
+        entry.slots[0] = 0;
+        entry.slots[1] = 2;
+        entry.slot_gens[0] = gen0;
+        entry.slot_gens[1] = gen2;
+        entry.persistent_ids[0] = u32::MAX;
+        entry.persistent_ids[1] = 5;
+        entry.persistent_writes[1] = 9;
+        entry.made_offsets[0] = 128;
+        entry.made_offsets[1] = 256;
+        bank.put(entry);
+
+        let mut made = Vec::new();
+        // Exact hit returns cached handle and populates `made`.
+        let got = bank.get(0xDEAD, 10, 20, 30, 0, base_counts, &s.table_slots[0], &mut made, |pid| {
+            if pid == 5 { 9 } else { 0 }
+        });
+        assert_eq!(got.map(|h| h.ptr), Some(0x7777_0000));
+        assert_eq!(made, vec![(0, 128), (2, 256)]);
+
+        // Unrelated `buffers` epoch bump still hits when lasts_mask only contains Textures.
+        made.clear();
+        let buf_bumped = Counts { buffers: 3, ..base_counts };
+        assert!(
+            bank.get(0xDEAD, 10, 20, 30, 0, buf_bumped, &s.table_slots[0], &mut made, |_| 9)
+                .is_some()
+        );
+
+        // Matching `textures` epoch bump invalidates immediately.
+        made.clear();
+        let tex_bumped = Counts { textures: 4, ..buf_bumped };
+        assert!(
+            bank.get(0xDEAD, 10, 20, 30, 0, tex_bumped, &s.table_slots[0], &mut made, |_| 9)
+                .is_none()
+        );
+
+        // `moved` change invalidates immediately.
+        let moved_bumped = Counts { moved: 2, ..buf_bumped };
+        assert!(
+            bank.get(0xDEAD, 10, 20, 30, 0, moved_bumped, &s.table_slots[0], &mut made, |_| 9)
+                .is_none()
+        );
+
+        // Persistent write count bump invalidates immediately.
+        assert!(
+            bank.get(0xDEAD, 10, 20, 30, 0, buf_bumped, &s.table_slots[0], &mut made, |_| 10)
+                .is_none()
+        );
+
+        // Overwriting root slot 0 with set_view bumps slot_gen and invalidates.
+        s.set_view(false, 0, 0x5000, 64);
+        assert_ne!(s.table_slots[0][0].slot_gen, gen0);
+        assert!(
+            bank.get(0xDEAD, 10, 20, 30, 0, buf_bumped, &s.table_slots[0], &mut made, |_| 9)
+                .is_none()
+        );
     }
 
     #[test]
