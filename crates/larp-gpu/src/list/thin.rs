@@ -48,7 +48,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::draw::{IndexView, VertexView};
@@ -58,15 +58,28 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads (384:
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
-/// First-chunk threshold when `LARP_COALESCE_THIN_LISTS` is active: small
-/// lists (<= 768 words) stay whole until `close()` for submit-time coalescing,
-/// while larger draw lists stream to `larp-list-*` workers immediately during
-/// title recording instead of stalling `ExecuteCommandLists`.
-const COALESCE_CHUNK: usize = 768;
-/// Word budget per coalesced host command list so many tiny lists still merge
-/// onto one RADV command buffer while heavier held-back lists split across
-/// parallel translator threads instead of serializing onto one worker.
-const COALESCE_GROUP_WORDS: usize = 2048;
+/// First-chunk threshold when `LARP_COALESCE_THIN_LISTS` is active: small and
+/// medium lists (<= 2048 words / 16 KiB) stay whole until `close()` for
+/// submit-time coalescing, while heavier draw lists still stream to
+/// `larp-list-*` workers immediately during title recording.
+const COALESCE_CHUNK: usize = 2048;
+/// Minimum total coalescable words in a submission before splitting groups
+/// across parallel translator lanes (smaller batches merge into one host list).
+const COALESCE_MIN_PARALLEL_WORDS: usize = 1024;
+
+/// Computes the per-group word budget for coalescing `total_words` across
+/// `lanes` active translator lanes (`workers + 1` inline submitter), keeping
+/// tiny batches merged onto one host list while spreading heavier batches
+/// evenly across all translator threads instead of serializing onto one worker.
+fn coalesce_group_budget(total_words: usize, lanes: usize, group_max: usize) -> usize {
+    let ceiling = group_max.saturating_mul(768).clamp(4096, 12288);
+    let lanes = lanes.max(1);
+    if total_words <= COALESCE_MIN_PARALLEL_WORDS {
+        ceiling
+    } else {
+        total_words.div_ceil(lanes).clamp(COALESCE_MIN_PARALLEL_WORDS, ceiling)
+    }
+}
 
 fn chunk() -> usize {
     if coalesce_group_size() >= 2 { COALESCE_CHUNK } else { CHUNK }
@@ -471,7 +484,7 @@ fn take_word_buf() -> Vec<u64> {
         }
     }
     if n == 0 {
-        return Vec::with_capacity(chunk() + 256);
+        return Vec::with_capacity(chunk().min(1024) + 256);
     }
     let first = pulled[0].take().unwrap();
     if n > 1 {
@@ -1040,8 +1053,16 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+fn active_workers() -> usize {
+    let n = ACTIVE_WORKERS.load(Relaxed);
+    if n != 0 { n } else { threads() }
+}
+
 fn start() {
     let n = threads();
+    ACTIVE_WORKERS.store(n, Relaxed);
     let boost_prio = !matches!(
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
@@ -1239,11 +1260,16 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         out.push(std::ptr::null());
         slots.push(Some(head));
     };
+    enum SubItem {
+        Direct(This),
+        Coalesce(Arc<Recording>, usize),
+        Single(Arc<Recording>),
+    }
+    let mut items: Vec<SubItem> = Vec::with_capacity(lists.len());
+    let mut total_coalesce_words = 0usize;
     for &l in lists {
         if !is_front(l) {
-            flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
-            out.push(l);
-            slots.push(None);
+            items.push(SubItem::Direct(l));
             continue;
         }
         let front = front(l);
@@ -1271,10 +1297,34 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 None
             };
             if let Some(rec_words) = coalesce_words {
+                total_coalesce_words = total_coalesce_words.saturating_add(rec_words);
+                items.push(SubItem::Coalesce(recording, rec_words));
+            } else {
+                if group_max >= 2 && early_priority() && !recording.done() {
+                    priority.get_or_insert_with(Submission::begin);
+                    recording.required.store(true, Release);
+                }
+                items.push(SubItem::Single(recording));
+            }
+        }
+    }
+    let group_words = if group_max >= 2 {
+        coalesce_group_budget(total_coalesce_words, active_workers() + 1, group_max)
+    } else {
+        0
+    };
+    for item in items {
+        match item {
+            SubItem::Direct(l) => {
+                flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
+                out.push(l);
+                slots.push(None);
+            }
+            SubItem::Coalesce(recording, rec_words) => {
                 let fits = active_group.as_ref().is_some_and(|(head, tail, words)| {
                     head.kind == recording.kind
                         && 1 + tail.len() < group_max
-                        && *words + rec_words <= COALESCE_GROUP_WORDS
+                        && *words + rec_words <= group_words
                 });
                 if fits {
                     if let Some((_, tail, words)) = active_group.as_mut() {
@@ -1285,7 +1335,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                     flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
                     active_group = Some((recording, Vec::with_capacity(group_max - 1), rec_words));
                 }
-            } else {
+            }
+            SubItem::Single(recording) => {
                 flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
                 if !recording.done() {
                     if group_max >= 2 {
@@ -3072,5 +3123,18 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn coalesce_group_budget_merges_tiny_batches_and_balances_parallel_lanes() {
+        // Tiny batches (<= COALESCE_MIN_PARALLEL_WORDS) stay in a single host list up to ceiling.
+        assert_eq!(super::coalesce_group_budget(600, 4, 16), 12288);
+        assert_eq!(super::coalesce_group_budget(1024, 4, 10), 7680);
+        // Medium batches split evenly across active lanes, clamped at COALESCE_MIN_PARALLEL_WORDS.
+        assert_eq!(super::coalesce_group_budget(3000, 4, 16), 1024);
+        assert_eq!(super::coalesce_group_budget(12000, 4, 16), 3000);
+        // Huge batches cap at the group ceiling.
+        assert_eq!(super::coalesce_group_budget(100_000, 4, 16), 12288);
+        assert_eq!(super::coalesce_group_budget(100_000, 4, 4), 4096);
     }
 }

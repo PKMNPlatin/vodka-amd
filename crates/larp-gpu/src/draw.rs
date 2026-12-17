@@ -4263,20 +4263,25 @@ impl State {
         self.recycled_clean = true;
     }
 
-    /// Resets D3D12 command-list state between two coalesced title lists
-    /// (`LARP_COALESCE_THIN_LISTS`) sharing one open host `ID3D12GraphicsCommandList`.
-    /// Preserves submission-lifetime resources (`dynamic` slots, `held`, `live`,
-    /// `upload_blocks`, `list_views`, `input_copies`, `scratch`, `memo`, `part`)
-    /// while clearing all per-list pipeline/root/RT/viewport/scissor/heap state
-    /// so the next title list sees a fresh D3D12 command list.
+    /// Resets title-visible D3D12 command-list state between two coalesced
+    /// title lists (`LARP_COALESCE_THIN_LISTS`) sharing one open host
+    /// `ID3D12GraphicsCommandList`. Preserves submission-lifetime resources
+    /// (`dynamic` slots, `held`, `live`, `upload_blocks`, `list_views`,
+    /// `input_copies`, `scratch`, `memo`, `part`) AND host-list-side cached
+    /// state (`host_heaps`, `host_roots`, `sent`, `host_pipeline`,
+    /// `host_topology`, `heap_tables`, and non-snapshot `direct` constant
+    /// entries — `fills` bumps to invalidate card-copy snapshots) so back-to-back
+    /// coalesced lists skip redundant `SetDescriptorHeaps`, `Set*RootSignature`,
+    /// `SetPipelineState`, `IASetPrimitiveTopology`, and root-arg churn.
     pub(crate) fn reset_for_coalesce(&mut self, pipeline: This) {
         use crate::host::Reuse;
         self.mark_used();
         self.pipeline = pipeline as usize;
         self.resolved_pipeline = (0, 0);
         self.heaps = [0; 2];
+        // Invalidates card-copy snapshots in `self.direct` while preserving
+        // host-list non-snapshot direct constant addresses across coalesced lists.
         self.fills = self.fills.wrapping_add(1);
-        self.direct.clear();
         self.graphics.reuse();
         self.compute.reuse();
         self.vertex = [VertexView::default(); 32];
@@ -4288,9 +4293,11 @@ impl State {
         self.targets_noted = None;
         self.topology = 0;
         self.topology_set = false;
-        self.host_topology = None;
+        // If the previous coalesced list bound host targets (or left foreign
+        // targets dirty), keep `dirty_targets` so a following list that draws
+        // without calling `OMSetRenderTargets` clears them on `flush_replay`.
+        self.dirty_targets |= self.targets_set && !self.pending_replay;
         self.pending_replay = true;
-        self.dirty_targets = false;
         self.target_handles.reuse();
         self.depth_handle = 0;
         self.targets_set = false;
@@ -4308,10 +4315,6 @@ impl State {
         {
             self.quad_unused = false;
         }
-        self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
-        self.heap_tables = [(0, [0; 2], 0); 2];
         self.table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         self.input_vertex = None;
         self.input_index = None;
@@ -4577,7 +4580,6 @@ impl State {
         self.topology = topology;
         self.topology_set = true;
         if self.pending_replay {
-            self.host_topology = None;
             return;
         }
         self.apply_topology(list);
@@ -5659,8 +5661,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
-        // set after them.
-        if self.host_heaps != self.heaps {
+        // set after them. Skip when the current title list set no heaps (so a
+        // coalesced list that only uses root views/constants keeps the host
+        // list's bound heaps instead of emitting an empty SetDescriptorHeaps).
+        if self.heaps != [0; 2] && self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut count = 0;
             for heap in self
@@ -11795,6 +11799,44 @@ mod tests {
         assert!(!s.dirty_targets);
         assert!(!s.topology_set);
         assert_eq!(s.topology, 0);
+    }
+
+    #[test]
+    fn reset_for_coalesce_preserves_host_state_and_invalidates_snapshots() {
+        let mut s = State::default();
+        s.heaps = [0x33, 0x44];
+        s.host_heaps = [0x33, 0x44];
+        s.host_roots = [0x11, 0x22];
+        s.host_pipeline = 0x1234;
+        s.host_topology = Some(4);
+        s.heap_tables = [(7, [0x33, 0x44], 0x9000), (7, [0x33, 0x44], 0xA000)];
+        s.targets_set = true;
+        s.pending_replay = false;
+        s.dirty_targets = false;
+        let list_key = (7, 1);
+        let fills0 = s.fills;
+        let _ = s.direct.get(list_key, fills0, (0x1000, 64, 64));
+        s.direct.put((0x1000, 64, 64), Some(0xABCD), None);
+        s.direct.put((0x2000, 64, 64), Some(0xBEEF), Some(fills0));
+
+        s.reset_for_coalesce(std::ptr::null());
+
+        // Title-visible state resets cleanly for the next coalesced list.
+        assert_eq!(s.heaps, [0; 2]);
+        assert!(!s.targets_set);
+        assert!(!s.topology_set);
+        assert!(s.pending_replay);
+        // Host targets bound by the previous list stay marked dirty until overwritten or cleared.
+        assert!(s.dirty_targets);
+        // Host-list-side cached state survives across the coalesced boundary.
+        assert_eq!(s.host_heaps, [0x33, 0x44]);
+        assert_eq!(s.host_roots, [0x11, 0x22]);
+        assert_eq!(s.host_pipeline, 0x1234);
+        assert_eq!(s.host_topology, Some(4));
+        assert_eq!(s.heap_tables[0], (7, [0x33, 0x44], 0x9000));
+        // Non-snapshot direct constants persist, while card-copy snapshots invalidate via `fills`.
+        assert_eq!(s.direct.get(list_key, s.fills, (0x1000, 64, 64)), Some(Some(0xABCD)));
+        assert_eq!(s.direct.get(list_key, s.fills, (0x2000, 64, 64)), None);
     }
 
     #[test]
