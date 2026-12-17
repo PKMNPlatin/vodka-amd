@@ -584,6 +584,60 @@ pub(crate) enum RootSrv {
 
 const _: () = assert!(std::mem::size_of::<RootSrv>() == 12);
 
+/// Pre-coalesced user-data population op built once at pipeline creation so
+/// `State::bind` copies contiguous runs of `RootType::Constants` dwords with a
+/// single `roots` lookup and `copy_nonoverlapping` instead of matching one dword
+/// at a time.
+#[derive(Clone, Copy)]
+pub(crate) enum UserDataOp {
+    ConstantRun { dst: u16, slot: u8, src: u16, count: u16 },
+    Table { dst: u16, slot: u8, dword: u16 },
+    ViewBias { dst: u16, slot: u8 },
+    HostWord { dst: u16, kind: u32, slot: u8, dword: u16 },
+    Other { dst: u16, root: larp_shader::RootType, slot: u8, dword: u32 },
+}
+
+fn compile_user_data_ops(ops: &[larp_shader::emit::UserData]) -> Box<[UserDataOp]> {
+    use larp_shader::RootType;
+    let mut out: Vec<UserDataOp> = Vec::with_capacity(ops.len());
+    for u in ops {
+        let dst = u16::try_from(u.index).expect("user_data index fits u16");
+        match u.root {
+            RootType::Constants if u.dword < u32::from(u16::MAX) => {
+                let src = u.dword as u16;
+                if let Some(UserDataOp::ConstantRun {
+                    dst: prev_dst,
+                    slot: prev_slot,
+                    src: prev_src,
+                    count,
+                }) = out.last_mut()
+                    && *prev_slot == u.slot
+                    && u32::from(*prev_dst) + u32::from(*count) == u.index
+                    && u32::from(*prev_src) + u32::from(*count) == u.dword
+                    && *count < u16::MAX
+                {
+                    *count += 1;
+                } else {
+                    out.push(UserDataOp::ConstantRun { dst, slot: u.slot, src, count: 1 });
+                }
+            }
+            RootType::Table if u.dword <= u32::from(u16::MAX) => {
+                out.push(UserDataOp::Table { dst, slot: u.slot, dword: u.dword as u16 });
+            }
+            RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
+                out.push(UserDataOp::ViewBias { dst, slot: u.slot });
+            }
+            RootType::Other(kind) if u.dword <= u32::from(u16::MAX) => {
+                out.push(UserDataOp::HostWord { dst, kind, slot: u.slot, dword: u.dword as u16 });
+            }
+            root => {
+                out.push(UserDataOp::Other { dst, root, slot: u.slot, dword: u.dword });
+            }
+        }
+    }
+    out.into_boxed_slice()
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -593,18 +647,16 @@ pub(crate) struct Stage {
     /// every index `0..dwords`, so `State::bind` can skip zero-filling the
     /// stack buffer before populating it.
     pub(crate) user_data_dense: bool,
-    /// Copy of `t.host.user_data` kept directly on `Stage` so `State::bind`
-    /// avoids chasing `Stage -> Translated -> Vec` on every draw.
-    pub(crate) user_data_ops: Box<[larp_shader::emit::UserData]>,
+    /// Pre-coalesced `t.host.user_data` operations kept directly on `Stage`.
+    pub(crate) user_data_ops: Box<[UserDataOp]>,
     /// Root parameters of its root views: (title root parameter, ours).
-    /// Up to 2 CBV/UAV entries stored inline (same 24 B footprint as `Vec`).
-    pub(crate) root_cbvs: smallvec::SmallVec<[(u8, u32); 2]>,
+    pub(crate) root_cbvs: Box<[(u8, u32)]>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Pre-classified root SRV operations mirroring `root_srvs` for `State::bind`
-    /// (up to 4 ops stored inline in `Stage`, avoiding a heap pointer chase).
-    pub(crate) root_srv_ops: smallvec::SmallVec<[RootSrv; 4]>,
+    /// (`Box<[RootSrv]>` avoids `SmallVec::spilled()` branch checks per draw).
+    pub(crate) root_srv_ops: Box<[RootSrv]>,
     /// Root UAVs: one-view tables.
-    pub(crate) root_uavs: smallvec::SmallVec<[(u8, u32); 2]>,
+    pub(crate) root_uavs: Box<[(u8, u32)]>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -1098,15 +1150,17 @@ impl HostPipeline {
                 } else {
                     false
                 };
+                let mut stage_cbvs: Vec<(u8, u32)> = Vec::new();
+                let mut stage_uavs: Vec<(u8, u32)> = Vec::new();
                 let mut stage = Stage {
                     shader: shader.clone(),
                     user_data: hoisted_user_data[k],
                     user_data_dense,
-                    user_data_ops: t.user_data.as_slice().into(),
-                    root_cbvs: smallvec::SmallVec::new(),
+                    user_data_ops: compile_user_data_ops(&t.user_data),
+                    root_cbvs: Box::new([]),
                     root_srvs: Vec::new(),
-                    root_srv_ops: smallvec::SmallVec::new(),
-                    root_uavs: smallvec::SmallVec::new(),
+                    root_srv_ops: Box::new([]),
+                    root_uavs: Box::new([]),
                     walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                     heap_structures: !stage_fallback && !lists && crate::shader_replace::heap_structures(&shader.hash),
@@ -1130,9 +1184,9 @@ impl HostPipeline {
                     (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, 2u8),
                 ] {
                     let mut push_out = |entry: (u8, u32)| match out_kind {
-                        0 => stage.root_cbvs.push(entry),
+                        0 => stage_cbvs.push(entry),
                         1 => stage.root_srvs.push(entry),
-                        _ => stage.root_uavs.push(entry),
+                        _ => stage_uavs.push(entry),
                     };
                     for &slot in slots {
                         let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -1232,6 +1286,8 @@ impl HostPipeline {
                         });
                     }
                 }
+                stage.root_cbvs = stage_cbvs.into_boxed_slice();
+                stage.root_uavs = stage_uavs.into_boxed_slice();
                 stage.root_srv_ops = stage
                     .root_srvs
                     .iter()
@@ -1263,7 +1319,8 @@ impl HostPipeline {
                             RootSrv::Title { slot, param, biased: stage.plan.biased(slot) }
                         }
                     })
-                    .collect();
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
                 places.extend(super::samplers::places(&host.device, &t.static_samplers));
                 for (n, s) in t.static_samplers.iter().enumerate() {
                     samplers.push(D3D12_STATIC_SAMPLER_DESC {

@@ -568,12 +568,10 @@ pub(crate) struct State {
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
     fed_held: (u64, usize),
-    /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
+    /// `HostList::id` for which `kept_ptrs` and `kept_unk` apply (`larpcity/larp#4234`).
     kept_list: u64,
-    /// Raw COM pointers already kept on `kept_list`.
+    /// Raw COM pointers already kept on `kept_list` (also deduplicates `used_pipeline` notes).
     kept_ptrs: crate::host::FastSet<usize>,
-    /// PSO raw pointers whose name has already been recorded on `kept_list`.
-    noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
     /// True only right after [`State::clear_for_recycle`], so the
@@ -2686,11 +2684,10 @@ fn table_constants(
 /// The most answers a [`DirectMemo`] holds in its overflow victim map: at one
 /// more it is emptied.
 const DIRECT_MEMO_MOST: usize = 1 << 12;
-/// 2-way set-associative cache in front of [`DirectMemo::at`]: 64 sets ×
-/// 2 ways × 32 B = 4 KiB (one 64-byte cache line per set), sized so
-/// `Seen::cache` (8 KiB) + `DirectMemo::fast` (4 KiB) fit comfortably inside
-/// Zen 3's 32 KiB L1D alongside command list and descriptor state.
-const DIRECT_FAST_SETS: usize = 64;
+/// 2-way set-associative cache in front of [`DirectMemo::at`]: 256 sets ×
+/// 2 ways × 32 B = 16 KiB (one 64-byte cache line per set), eliminating overflow
+/// spills into `HashMap` across dense draw lists after `Seen::cache` was removed.
+const DIRECT_FAST_SETS: usize = 256;
 /// Sentinel GPU virtual address encoding `None` inside 8 bytes (D3D12 GPU
 /// virtual addresses are never `u64::MAX`).
 const DIRECT_NONE_GPU: u64 = u64::MAX;
@@ -2806,11 +2803,12 @@ impl DirectMemo {
             return None;
         }
         let idx = direct_fast_idx(key);
-        let set = &mut self.fast[idx].0;
-        if set[0].epoch == self.epoch && set[0].key == key {
+        let set = &self.fast[idx].0;
+        let epoch = self.epoch;
+        if set[0].epoch == epoch && set[0].key == key {
             return set[0].valid_for(fills).then_some(set[0].decode_gpu());
         }
-        if set[1].epoch == self.epoch && set[1].key == key {
+        if set[1].epoch == epoch && set[1].key == key {
             return set[1].valid_for(fills).then_some(set[1].decode_gpu());
         }
         if !self.spilled {
@@ -2818,20 +2816,6 @@ impl DirectMemo {
         }
         let &(gpu, made) = self.at.get(&key)?;
         if made == 0 || made == fills + 1 {
-            if let Some(encoded_made) = encode_direct_made(made) {
-                let promoted = DirectSlot {
-                    key,
-                    gpu: gpu.unwrap_or(DIRECT_NONE_GPU),
-                    made: encoded_made,
-                    epoch: self.epoch,
-                };
-                let evicted = set[1];
-                set[1] = set[0];
-                set[0] = promoted;
-                if evicted.epoch == self.epoch && evicted.key != key {
-                    self.at.insert(evicted.key, (evicted.decode_gpu(), evicted.made_u64()));
-                }
-            }
             Some(gpu)
         } else {
             None
@@ -4261,7 +4245,6 @@ impl State {
             fed_held,
             kept_list,
             kept_ptrs,
-            noted_pipelines,
             kept_unk,
             recycled_clean,
         } = self;
@@ -4354,7 +4337,6 @@ impl State {
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
-        noted_pipelines.clear();
         kept_unk.reuse();
         *recycled_clean = false;
     }
@@ -4368,15 +4350,18 @@ impl State {
     }
 
     #[inline]
-    fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) {
-        if self.kept_ptrs.insert(id)
-            && let Some(unk) = unk
-        {
-            if self.kept_list == list.id() {
-                self.kept_unk.push(KeptUnk(id, unk.clone()));
-            } else {
-                list.keep(unk);
+    fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) -> bool {
+        if self.kept_ptrs.insert(id) {
+            if let Some(unk) = unk {
+                if self.kept_list == list.id() {
+                    self.kept_unk.push(KeptUnk(id, unk.clone()));
+                } else {
+                    list.keep(unk);
+                }
             }
+            true
+        } else {
+            false
         }
     }
 
@@ -5531,11 +5516,10 @@ impl State {
             if self.kept_list != list_id {
                 self.kept_list = list_id;
                 self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
                 self.kept_unk.clear();
             }
             // Root signatures shared by consecutive PSOs are already held.
-            self.keep_unk(list, root, p.root_unk.as_ref());
+            let _ = self.keep_unk(list, root, p.root_unk.as_ref());
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -5544,7 +5528,6 @@ impl State {
             if self.kept_list != list_id {
                 self.kept_list = list_id;
                 self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
                 self.kept_unk.clear();
             }
             // SAFETY: an open list and a live pipeline.
@@ -5572,11 +5555,11 @@ impl State {
                 set_pipeline();
             }
             self.host_pipeline = p.pso.as_raw() as usize;
-            if self.noted_pipelines.insert(self.host_pipeline) {
+            // The title may release the pipeline before it submits the list;
+            // `kept_ptrs` also deduplicates `used_pipeline` notes for this list.
+            if self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref()) {
                 list.used_pipeline(p.name);
             }
-            // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
@@ -5708,25 +5691,57 @@ impl State {
                     }
                 }
                 let roots = if compute { &self.compute } else { &self.graphics };
-                for u in &stage.user_data_ops {
-                    let val = match u.root {
-                        RootType::Constants => match roots.get(usize::from(u.slot)) {
-                            Some(Root::Constants(c)) => c.get(u.dword as usize).copied().unwrap_or(0),
-                            _ => self.user_value(compute, u.slot, RootType::Constants, u.dword),
-                        },
-                        RootType::Table => {
-                            if u.slot < 16 && (made_mask & (1u16 << u.slot)) != 0 {
-                                made_offsets[usize::from(u.slot)]
-                            } else if u.slot >= 16
-                                && let Some(&(_, offset)) = made.iter().find(|m| m.0 == u.slot)
+                for &op in &stage.user_data_ops {
+                    match op {
+                        crate::pipeline::host::UserDataOp::ConstantRun { dst, slot, src, count } => {
+                            let dst = usize::from(dst);
+                            let src = usize::from(src);
+                            let count = usize::from(count);
+                            match roots.get(usize::from(slot)) {
+                                Some(Root::Constants(c)) => {
+                                    if src + count <= c.len() {
+                                        // SAFETY: `MaybeUninit<u32>` has identical layout to `u32`,
+                                        // `src + count <= c.len()`, and `dst + count <= values.len()`.
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                c.as_ptr().add(src).cast(),
+                                                values.as_mut_ptr().add(dst),
+                                                count,
+                                            );
+                                        }
+                                    } else {
+                                        for k in 0..count {
+                                            values[dst + k].write(c.get(src + k).copied().unwrap_or(0));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    for k in 0..count {
+                                        let val = self.user_value(
+                                            compute,
+                                            slot,
+                                            RootType::Constants,
+                                            (src + k) as u32,
+                                        );
+                                        values[dst + k].write(val);
+                                    }
+                                }
+                            }
+                        }
+                        crate::pipeline::host::UserDataOp::Table { dst, slot, dword } => {
+                            let val = if slot < 16 && (made_mask & (1u16 << slot)) != 0 {
+                                made_offsets[usize::from(slot)]
+                            } else if slot >= 16
+                                && let Some(&(_, offset)) = made.iter().find(|m| m.0 == slot)
                             {
                                 offset
                             } else {
-                                self.user_value(compute, u.slot, RootType::Table, u.dword)
-                            }
+                                self.user_value(compute, slot, RootType::Table, u32::from(dword))
+                            };
+                            values[usize::from(dst)].write(val);
                         }
-                        RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
-                            let Ok(bias) = view_bias(roots, &self.upload_blocks, u.slot, |a| {
+                        crate::pipeline::host::UserDataOp::ViewBias { dst, slot } => {
+                            let Ok(bias) = view_bias(roots, &self.upload_blocks, slot, |a| {
                                 Ok(self.memo.find_ref(a, 1, Asker::ViewBias)?.map(|s| (s.offset(a) & 15) as u32))
                             }) else {
                                 if let Some(v) = heap_values {
@@ -5735,14 +5750,17 @@ impl State {
                                 self.scratch.made = made;
                                 return false;
                             };
-                            bias
+                            values[usize::from(dst)].write(bias);
                         }
-                        RootType::Other(kind) => {
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                        crate::pipeline::host::UserDataOp::HostWord { dst, kind, slot, dword } => {
+                            let val = self.host_word(compute, kind, slot, u32::from(dword), memory.as_ref());
+                            values[usize::from(dst)].write(val);
                         }
-                        root => self.user_value(compute, u.slot, root, u.dword),
-                    };
-                    values[u.index as usize].write(val);
+                        crate::pipeline::host::UserDataOp::Other { dst, root, slot, dword } => {
+                            let val = self.user_value(compute, slot, root, dword);
+                            values[usize::from(dst)].write(val);
+                        }
+                    }
                 }
                 // SAFETY: every element in `0..dwords` is initialized — either by `v.resize`/`write_bytes`
                 // or by the loop above when `stage.user_data_dense` holds; an open list covers `param`.
@@ -6848,7 +6866,7 @@ impl State {
         };
         // (name, title address, view bytes if known, host)
         let mut base: Vec<(String, u64, Option<u64>, Host)> = Vec::new();
-        for (views, what) in [(stage.root_cbvs.as_slice(), "cbv"), (stage.root_srvs.as_slice(), "srv"), (stage.root_uavs.as_slice(), "uav")] {
+        for (views, what) in [(&stage.root_cbvs[..], "cbv"), (stage.root_srvs.as_slice(), "srv"), (&stage.root_uavs[..], "uav")] {
             for &(slot, _) in views {
                 if slot >= larp_shader::emit::sites::SLOT_RTAS {
                     continue;
@@ -7174,7 +7192,7 @@ impl State {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }
-            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
+            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(stage.root_uavs.iter()) {
                 if let Some(Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
                         .map(|s| (s.gpu(*address), s.left(*address)));
@@ -7317,7 +7335,7 @@ impl State {
                     self.strides_heap().unwrap_or_else(|| "none".into())
                 );
             }
-            for (views, what) in [(stage.root_cbvs.as_slice(), "cbv"), (stage.root_srvs.as_slice(), "srv"), (stage.root_uavs.as_slice(), "uav (written)")] {
+            for (views, what) in [(&stage.root_cbvs[..], "cbv"), (stage.root_srvs.as_slice(), "srv"), (&stage.root_uavs[..], "uav (written)")] {
                 for &(slot, _) in views {
                     if slot >= larp_shader::emit::sites::SLOT_RTAS {
                         continue;
@@ -7427,7 +7445,7 @@ impl State {
             {
                 add("strides-pc");
             }
-            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
+            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(stage.root_uavs.iter()) {
                 if let Some(Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot))
                     && let Some(s) = crate::shadow::find(*address, 1)
                 {
