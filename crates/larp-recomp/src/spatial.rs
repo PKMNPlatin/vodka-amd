@@ -7906,11 +7906,6 @@ pub(crate) const OCCL_PROJECT_BOX_SILHOUETTE_PROLOGUE: &[u8] = &[
 
 const OCCL_SIL_TABLE_RVA: usize = 0x668_0960;
 const OCCL_FACE_VERTS_RVA: usize = 0x668_0c40;
-const OCCL_CLIP_LEFT_RVA: usize = 0x4e9_4ab0;
-const OCCL_CLIP_RIGHT_RVA: usize = 0x4e9_4ba0;
-const OCCL_CLIP_TOP_RVA: usize = 0x4e9_4cc0;
-const OCCL_CLIP_BOTTOM_RVA: usize = 0x4e9_4db0;
-const OCCL_CLIP_NEAR_RVA: usize = 0x4e9_4ed0;
 
 /// Image RVA of `PHYS_ComputeBoundCompositeAabb` (`0x145383290 - 0x140000000`).
 pub const PHYS_COMPUTE_BOUND_COMPOSITE_AABB_RVA: usize = 0x538_3290;
@@ -7925,19 +7920,83 @@ const PHYS_BOUND_FALLBACK_AABB_RVA: usize = 0x56d_1890;
 #[derive(Clone, Copy)]
 struct AlignedVec4([f32; 4]);
 
-type OcclClip3Fn = unsafe extern "win64" fn(*mut *mut AlignedVec4, *mut *mut AlignedVec4, *mut i32);
-type OcclClip4Fn = unsafe extern "win64" fn(
-    *mut *mut AlignedVec4,
-    *mut *mut AlignedVec4,
-    *mut i32,
-    *const AlignedVec4,
-);
+/// Inline Sutherland-Hodgman frustum-plane clipper replacing all 5 pure-leaf
+/// game clippers (`+0x4e94ab0` left, `+0x4e94ba0` right, `+0x4e94cc0` top,
+/// `+0x4e94db0` bottom, `+0x4e94ed0` near — `0.29%` CPU combined):
+/// - `PLANE == 0`: Left   (`d = v.x`)
+/// - `PLANE == 1`: Right  (`d = 64.0 * v.w - v.x`, `param = 64.0`)
+/// - `PLANE == 2`: Top    (`d = v.y`)
+/// - `PLANE == 3`: Bottom (`d = 36.0 * v.w - v.y`, `param = 36.0`)
+/// - `PLANE == 4`: Near   (`d = v.z - near_z`, `param = near_z`)
+///
+/// Matches the game binary's exact `vrcpps` + 1-step FMA Newton-Raphson
+/// intersection formula, sign-bit inside predicate, and 12-vertex cap without
+/// Win64 call overhead, XMM6 stack spills, or per-vertex pointer reloads.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn occl_clip_poly_plane_avx2<const PLANE: u8>(
+    src: *const AlignedVec4,
+    dst: *mut AlignedVec4,
+    count: i32,
+    param: core::arch::x86_64::__m128,
+) -> i32 {
+    use core::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn signed_dist<const P: u8>(v: __m128, param: __m128) -> __m128 {
+        match P {
+            0 => _mm_shuffle_ps::<0x00>(v, v),
+            1 => _mm_fmsub_ps(param, _mm_shuffle_ps::<0xff>(v, v), _mm_shuffle_ps::<0x00>(v, v)),
+            2 => _mm_shuffle_ps::<0x55>(v, v),
+            3 => _mm_fmsub_ps(param, _mm_shuffle_ps::<0xff>(v, v), _mm_shuffle_ps::<0x55>(v, v)),
+            _ => _mm_sub_ps(_mm_shuffle_ps::<0xaa>(v, v), param),
+        }
+    }
+
+    if count <= 0 {
+        return 0;
+    }
+    let n = count as usize;
+    let one = _mm_set1_ps(1.0f32);
+    unsafe {
+        let mut prev_v = _mm_load_ps((*src.add(n - 1)).0.as_ptr());
+        let mut prev_d = signed_dist::<PLANE>(prev_v, param);
+        let mut prev_in = _mm_movemask_ps(prev_d) == 0;
+        let mut out = 0usize;
+
+        for i in 0..n {
+            let cur_v = _mm_load_ps((*src.add(i)).0.as_ptr());
+            let cur_d = signed_dist::<PLANE>(cur_v, param);
+            let cur_in = _mm_movemask_ps(cur_d) == 0;
+
+            if out < 12 && prev_in != cur_in {
+                let num = _mm_fnmadd_ps(cur_v, prev_d, _mm_mul_ps(prev_v, cur_d));
+                let den = _mm_sub_ps(cur_d, prev_d);
+                let r0 = _mm_rcp_ps(den);
+                let err = _mm_fmsub_ps(r0, den, one);
+                let inv = _mm_fnmadd_ps(err, r0, r0);
+                _mm_store_ps((*dst.add(out)).0.as_mut_ptr(), _mm_mul_ps(num, inv));
+                out += 1;
+            }
+            if cur_in && out < 12 {
+                _mm_store_ps((*dst.add(out)).0.as_mut_ptr(), cur_v);
+                out += 1;
+            }
+            prev_v = cur_v;
+            prev_d = cur_d;
+            prev_in = cur_in;
+        }
+        out as i32
+    }
+}
 
 /// Inner helper for `OCCL_ProjectBoxSilhouette` (`+0x4e94350`, 1,884 B):
 /// eliminates the original's per-vertex aliasing reloads/stores of `out_min`,
-/// `out_max`, `out_count`, and `out_verts[i]`, removes the redundant
-/// `transformed[vi]` store-to-load stall, and replaces the 2-step Newton-Raphson
-/// reciprocal loop with direct scalar `1.0 / w`.
+/// `out_max`, `out_count`, and `out_verts[i]`, inlines all 5 Sutherland-Hodgman
+/// frustum clippers (`+0x4e94ab0`..`+0x4e94ed0`), removes dead stack zeroing,
+/// and batches 4-wide `vdivps` reciprocals for perspective projection.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -7954,11 +8013,6 @@ unsafe fn occl_project_box_silhouette_avx2(
     out_count: *mut i32,
     sil_table: *const u8,
     face_verts: *const u8,
-    clip_left: OcclClip3Fn,
-    clip_right: OcclClip4Fn,
-    clip_top: OcclClip3Fn,
-    clip_bottom: OcclClip4Fn,
-    clip_near: OcclClip4Fn,
 ) -> u8 {
     use core::arch::x86_64::*;
 
@@ -7978,10 +8032,13 @@ unsafe fn occl_project_box_silhouette_avx2(
         let bounds_mul = _mm_setr_ps(0.0, 64.0, 0.0, 36.0);
         let near_ss = _mm_set_ss(near_z);
 
-        let mut transformed = [AlignedVec4([0.0; 4]); 8];
+        let mut transformed = std::mem::MaybeUninit::<[AlignedVec4; 8]>::uninit();
         let mut codes = [0u32; 8];
-        let mut poly_a = [AlignedVec4([0.0; 4]); 12];
-        let mut poly_b = [AlignedVec4([0.0; 4]); 12];
+        let mut poly_a = std::mem::MaybeUninit::<[AlignedVec4; 12]>::uninit();
+        let mut poly_b = std::mem::MaybeUninit::<[AlignedVec4; 12]>::uninit();
+        let transformed_ptr = transformed.as_mut_ptr().cast::<AlignedVec4>();
+        let poly_a_ptr = poly_a.as_mut_ptr().cast::<AlignedVec4>();
+        let poly_b_ptr = poly_b.as_mut_ptr().cast::<AlignedVec4>();
 
         #[inline]
         #[target_feature(enable = "avx2,fma")]
@@ -8021,7 +8078,7 @@ unsafe fn occl_project_box_silhouette_avx2(
             bounds_mul,
             near_ss,
         );
-        _mm_store_ps(transformed[v_center].0.as_mut_ptr(), p_center);
+        _mm_store_ps((*transformed_ptr.add(v_center)).0.as_mut_ptr(), p_center);
         codes[v_center] = code_center;
 
         let z_center_scaled = _mm_mul_ps(d_scale, _mm_shuffle_ps(p_center, p_center, 0xaa));
@@ -8031,7 +8088,7 @@ unsafe fn occl_project_box_silhouette_avx2(
         let (start_i, mut and_mask, mut or_mask) = if n_front_faces == 3 {
             (0usize, u32::MAX, 0u32)
         } else {
-            _mm_store_ps(poly_a[0].0.as_mut_ptr(), p_center);
+            _mm_store_ps((*poly_a_ptr).0.as_mut_ptr(), p_center);
             (1usize, code_center, code_center)
         };
 
@@ -8047,8 +8104,8 @@ unsafe fn occl_project_box_silhouette_avx2(
                 bounds_mul,
                 near_ss,
             );
-            _mm_store_ps(transformed[vi].0.as_mut_ptr(), p);
-            _mm_store_ps(poly_a[i].0.as_mut_ptr(), p);
+            _mm_store_ps((*transformed_ptr.add(vi)).0.as_mut_ptr(), p);
+            _mm_store_ps((*poly_a_ptr.add(i)).0.as_mut_ptr(), p);
             codes[vi] = code;
             and_mask &= code;
             or_mask |= code;
@@ -8067,15 +8124,17 @@ unsafe fn occl_project_box_silhouette_avx2(
             return u8::from((and_mask & 0x0f) == 0);
         }
 
-        let mut src_ptr: *mut AlignedVec4 = poly_a.as_mut_ptr();
-        let mut dst_ptr: *mut AlignedVec4 = poly_b.as_mut_ptr();
+        let mut src_ptr: *mut AlignedVec4 = poly_a_ptr;
+        let mut dst_ptr: *mut AlignedVec4 = poly_b_ptr;
         let mut count: i32 = n_verts as i32;
-        let near_vec = AlignedVec4([0.0, 0.0, near_z, 0.0]);
-        let limits = AlignedVec4([64.0, 36.0, 0.0, 0.0]);
+        let near_4 = _mm_set1_ps(near_z);
+        let lim_x4 = _mm_set1_ps(64.0f32);
+        let lim_y4 = _mm_set1_ps(36.0f32);
 
         if or_mask != 0 {
             if (or_mask & 0x10) != 0 {
-                clip_near(&mut dst_ptr, &mut src_ptr, &mut count, &near_vec);
+                count = occl_clip_poly_plane_avx2::<4>(src_ptr, dst_ptr, count, near_4);
+                std::mem::swap(&mut src_ptr, &mut dst_ptr);
                 if count < 3 {
                     out_count.write(0);
                     _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
@@ -8083,7 +8142,8 @@ unsafe fn occl_project_box_silhouette_avx2(
                 }
             }
             if (or_mask & 0x01) != 0 {
-                clip_left(&mut dst_ptr, &mut src_ptr, &mut count);
+                count = occl_clip_poly_plane_avx2::<0>(src_ptr, dst_ptr, count, near_4);
+                std::mem::swap(&mut src_ptr, &mut dst_ptr);
                 if count < 3 {
                     out_count.write(0);
                     _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
@@ -8091,7 +8151,8 @@ unsafe fn occl_project_box_silhouette_avx2(
                 }
             }
             if (or_mask & 0x02) != 0 {
-                clip_right(&mut dst_ptr, &mut src_ptr, &mut count, &limits);
+                count = occl_clip_poly_plane_avx2::<1>(src_ptr, dst_ptr, count, lim_x4);
+                std::mem::swap(&mut src_ptr, &mut dst_ptr);
                 if count < 3 {
                     out_count.write(0);
                     _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
@@ -8099,7 +8160,8 @@ unsafe fn occl_project_box_silhouette_avx2(
                 }
             }
             if (or_mask & 0x04) != 0 {
-                clip_top(&mut dst_ptr, &mut src_ptr, &mut count);
+                count = occl_clip_poly_plane_avx2::<2>(src_ptr, dst_ptr, count, near_4);
+                std::mem::swap(&mut src_ptr, &mut dst_ptr);
                 if count < 3 {
                     out_count.write(0);
                     _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
@@ -8107,7 +8169,8 @@ unsafe fn occl_project_box_silhouette_avx2(
                 }
             }
             if (or_mask & 0x08) != 0 {
-                clip_bottom(&mut dst_ptr, &mut src_ptr, &mut count, &limits);
+                count = occl_clip_poly_plane_avx2::<3>(src_ptr, dst_ptr, count, lim_y4);
+                std::mem::swap(&mut src_ptr, &mut dst_ptr);
                 if count < 3 {
                     out_count.write(0);
                     _mm_store_ps(out_min_z.cast(), _mm_setzero_ps());
@@ -8117,28 +8180,68 @@ unsafe fn occl_project_box_silhouette_avx2(
         }
 
         out_count.write(count);
-        let one_ss = _mm_set_ss(1.0f32);
+        let one_ps = _mm_set1_ps(1.0f32);
         let n_out = count.max(0) as usize;
 
         let mut min_v = _mm_setzero_ps();
         if n_out > 0 {
-            let v0 = _mm_load_ps((*src_ptr).0.as_ptr());
-            let w0 = _mm_shuffle_ps(v0, v0, 0xff);
-            let inv_w0 = _mm_shuffle_ps(_mm_div_ss(one_ss, w0), _mm_div_ss(one_ss, w0), 0x00);
-            let proj0 = _mm_blend_ps::<0x4>(_mm_mul_ps(inv_w0, v0), _mm_mul_ps(v0, d_scale));
-            _mm_store_ps(out_verts.cast(), proj0);
-            min_v = proj0;
-            let mut max_v = proj0;
-
-            for i in 1..n_out {
+            let mut max_v = _mm_setzero_ps();
+            let mut i = 0usize;
+            while i + 4 <= n_out {
+                let v0 = _mm_load_ps((*src_ptr.add(i)).0.as_ptr());
+                let v1 = _mm_load_ps((*src_ptr.add(i + 1)).0.as_ptr());
+                let v2 = _mm_load_ps((*src_ptr.add(i + 2)).0.as_ptr());
+                let v3 = _mm_load_ps((*src_ptr.add(i + 3)).0.as_ptr());
+                let w01 = _mm_unpackhi_ps(v0, v1);
+                let w23 = _mm_unpackhi_ps(v2, v3);
+                let w0123 = _mm_movehl_ps(w23, w01);
+                let inv_w = _mm_div_ps(one_ps, w0123);
+                let p0 = _mm_blend_ps::<0x4>(
+                    _mm_mul_ps(_mm_shuffle_ps::<0x00>(inv_w, inv_w), v0),
+                    _mm_mul_ps(v0, d_scale),
+                );
+                let p1 = _mm_blend_ps::<0x4>(
+                    _mm_mul_ps(_mm_shuffle_ps::<0x55>(inv_w, inv_w), v1),
+                    _mm_mul_ps(v1, d_scale),
+                );
+                let p2 = _mm_blend_ps::<0x4>(
+                    _mm_mul_ps(_mm_shuffle_ps::<0xaa>(inv_w, inv_w), v2),
+                    _mm_mul_ps(v2, d_scale),
+                );
+                let p3 = _mm_blend_ps::<0x4>(
+                    _mm_mul_ps(_mm_shuffle_ps::<0xff>(inv_w, inv_w), v3),
+                    _mm_mul_ps(v3, d_scale),
+                );
+                _mm_store_ps(out_verts.add(i).cast(), p0);
+                _mm_store_ps(out_verts.add(i + 1).cast(), p1);
+                _mm_store_ps(out_verts.add(i + 2).cast(), p2);
+                _mm_store_ps(out_verts.add(i + 3).cast(), p3);
+                let bmin = _mm_min_ps(_mm_min_ps(p0, p1), _mm_min_ps(p2, p3));
+                let bmax = _mm_max_ps(_mm_max_ps(p0, p1), _mm_max_ps(p2, p3));
+                if i == 0 {
+                    min_v = bmin;
+                    max_v = bmax;
+                } else {
+                    min_v = _mm_min_ps(min_v, bmin);
+                    max_v = _mm_max_ps(max_v, bmax);
+                }
+                i += 4;
+            }
+            while i < n_out {
                 let vi = _mm_load_ps((*src_ptr.add(i)).0.as_ptr());
                 let wi = _mm_shuffle_ps(vi, vi, 0xff);
-                let inv_wi_s = _mm_div_ss(one_ss, wi);
+                let inv_wi_s = _mm_div_ss(one_ps, wi);
                 let inv_wi = _mm_shuffle_ps(inv_wi_s, inv_wi_s, 0x00);
                 let proji = _mm_blend_ps::<0x4>(_mm_mul_ps(inv_wi, vi), _mm_mul_ps(vi, d_scale));
                 _mm_store_ps(out_verts.add(i).cast(), proji);
-                min_v = _mm_min_ps(min_v, proji);
-                max_v = _mm_max_ps(max_v, proji);
+                if i == 0 {
+                    min_v = proji;
+                    max_v = proji;
+                } else {
+                    min_v = _mm_min_ps(min_v, proji);
+                    max_v = _mm_max_ps(max_v, proji);
+                }
+                i += 1;
             }
             _mm_store_ps(out_min.cast(), min_v);
             _mm_store_ps(out_max.cast(), max_v);
@@ -8174,41 +8277,46 @@ unsafe fn occl_project_box_silhouette_avx2(
             if (k0 & k1 & k2 & k3) != 0 {
                 continue;
             }
-            poly_a[0] = transformed[c0];
-            poly_a[1] = transformed[c1];
-            poly_a[2] = transformed[c2];
-            poly_a[3] = transformed[c3];
+            _mm_store_ps((*poly_a_ptr).0.as_mut_ptr(), _mm_load_ps((*transformed_ptr.add(c0)).0.as_ptr()));
+            _mm_store_ps((*poly_a_ptr.add(1)).0.as_mut_ptr(), _mm_load_ps((*transformed_ptr.add(c1)).0.as_ptr()));
+            _mm_store_ps((*poly_a_ptr.add(2)).0.as_mut_ptr(), _mm_load_ps((*transformed_ptr.add(c2)).0.as_ptr()));
+            _mm_store_ps((*poly_a_ptr.add(3)).0.as_mut_ptr(), _mm_load_ps((*transformed_ptr.add(c3)).0.as_ptr()));
             let f_or = k0 | k1 | k2 | k3;
-            let mut f_src: *mut AlignedVec4 = poly_a.as_mut_ptr();
-            let mut f_dst: *mut AlignedVec4 = poly_b.as_mut_ptr();
+            let mut f_src: *mut AlignedVec4 = poly_a_ptr;
+            let mut f_dst: *mut AlignedVec4 = poly_b_ptr;
             let mut f_cnt: i32 = 4;
 
             if (f_or & 0x10) != 0 {
-                clip_near(&mut f_dst, &mut f_src, &mut f_cnt, &near_vec);
+                f_cnt = occl_clip_poly_plane_avx2::<4>(f_src, f_dst, f_cnt, near_4);
+                std::mem::swap(&mut f_src, &mut f_dst);
                 if f_cnt < 3 {
                     continue;
                 }
             }
             if (f_or & 0x01) != 0 {
-                clip_left(&mut f_dst, &mut f_src, &mut f_cnt);
+                f_cnt = occl_clip_poly_plane_avx2::<0>(f_src, f_dst, f_cnt, near_4);
+                std::mem::swap(&mut f_src, &mut f_dst);
                 if f_cnt < 3 {
                     continue;
                 }
             }
             if (f_or & 0x02) != 0 {
-                clip_right(&mut f_dst, &mut f_src, &mut f_cnt, &limits);
+                f_cnt = occl_clip_poly_plane_avx2::<1>(f_src, f_dst, f_cnt, lim_x4);
+                std::mem::swap(&mut f_src, &mut f_dst);
                 if f_cnt < 3 {
                     continue;
                 }
             }
             if (f_or & 0x08) != 0 {
-                clip_bottom(&mut f_dst, &mut f_src, &mut f_cnt, &limits);
+                f_cnt = occl_clip_poly_plane_avx2::<3>(f_src, f_dst, f_cnt, lim_y4);
+                std::mem::swap(&mut f_src, &mut f_dst);
                 if f_cnt < 3 {
                     continue;
                 }
             }
             if (f_or & 0x04) != 0 {
-                clip_top(&mut f_dst, &mut f_src, &mut f_cnt);
+                f_cnt = occl_clip_poly_plane_avx2::<2>(f_src, f_dst, f_cnt, near_4);
+                std::mem::swap(&mut f_src, &mut f_dst);
                 if f_cnt < 3 {
                     continue;
                 }
@@ -8263,11 +8371,6 @@ pub(crate) unsafe fn occl_project_box_silhouette_direct(
             out_count,
             (base + OCCL_SIL_TABLE_RVA) as *const u8,
             (base + OCCL_FACE_VERTS_RVA) as *const u8,
-            std::mem::transmute::<usize, OcclClip3Fn>(base + OCCL_CLIP_LEFT_RVA),
-            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_RIGHT_RVA),
-            std::mem::transmute::<usize, OcclClip3Fn>(base + OCCL_CLIP_TOP_RVA),
-            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_BOTTOM_RVA),
-            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_NEAR_RVA),
         )
     }
 }
@@ -8302,11 +8405,6 @@ pub extern "win64" fn recomp_occl_project_box_silhouette(
             out_count,
             (base + OCCL_SIL_TABLE_RVA) as *const u8,
             (base + OCCL_FACE_VERTS_RVA) as *const u8,
-            std::mem::transmute::<usize, OcclClip3Fn>(base + OCCL_CLIP_LEFT_RVA),
-            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_RIGHT_RVA),
-            std::mem::transmute::<usize, OcclClip3Fn>(base + OCCL_CLIP_TOP_RVA),
-            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_BOTTOM_RVA),
-            std::mem::transmute::<usize, OcclClip4Fn>(base + OCCL_CLIP_NEAR_RVA),
         )
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -11062,21 +11160,6 @@ mod tests {
         if !std::is_x86_feature_detected!("avx2") || !std::is_x86_feature_detected!("fma") {
             return;
         }
-        unsafe extern "win64" fn panic_clip3(
-            _: *mut *mut AlignedVec4,
-            _: *mut *mut AlignedVec4,
-            _: *mut i32,
-        ) {
-            panic!("unexpected clip3");
-        }
-        unsafe extern "win64" fn panic_clip4(
-            _: *mut *mut AlignedVec4,
-            _: *mut *mut AlignedVec4,
-            _: *mut i32,
-            _: *const AlignedVec4,
-        ) {
-            panic!("unexpected clip4");
-        }
 
         // Identity-like projection matrix placing a box well inside 64x36 with w=2.0.
         let mat = [
@@ -11125,11 +11208,6 @@ mod tests {
                 &mut out_count,
                 sil_table.as_ptr(),
                 face_verts.as_ptr(),
-                panic_clip3,
-                panic_clip4,
-                panic_clip3,
-                panic_clip4,
-                panic_clip4,
             )
         };
         assert_eq!(ret, 1);
@@ -11156,11 +11234,6 @@ mod tests {
                 &mut out_count,
                 sil_table.as_ptr(),
                 face_verts.as_ptr(),
-                panic_clip3,
-                panic_clip4,
-                panic_clip3,
-                panic_clip4,
-                panic_clip4,
             )
         };
         assert_eq!(ret_near, 1);
@@ -11188,15 +11261,136 @@ mod tests {
                 &mut out_count,
                 sil_table.as_ptr(),
                 face_verts.as_ptr(),
-                panic_clip3,
-                panic_clip4,
-                panic_clip3,
-                panic_clip4,
-                panic_clip4,
             )
         };
         assert_eq!(ret_left, 0);
         assert_eq!(out_count, 0);
+
+        // Straddling box across ALL 5 frustum planes (left, right, top, bottom, near)
+        let mat_clip = [
+            AlignedVec4([50.0, 0.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 40.0, 0.0, 0.0]),
+            AlignedVec4([0.0, 0.0, 4.0, 0.0]),
+            AlignedVec4([-20.0, -10.0, 0.5, 2.0]),
+        ];
+        let ret_clip = unsafe {
+            occl_project_box_silhouette_avx2(
+                mat_clip[0].0.as_ptr().cast(),
+                box_verts[0].0.as_ptr().cast(),
+                (4u16 << 8) | 0u16,
+                depth_scale.0.as_ptr().cast(),
+                0.25,
+                out_min.0.as_mut_ptr().cast(),
+                out_max.0.as_mut_ptr().cast(),
+                out_min_z.0.as_mut_ptr().cast(),
+                out_verts[0].0.as_mut_ptr().cast(),
+                &mut out_count,
+                sil_table.as_ptr(),
+                face_verts.as_ptr(),
+            )
+        };
+        assert_eq!(ret_clip, 1);
+        assert_eq!(out_count, 4);
+        assert!(out_min.0[0].abs() < 1e-4, "left clipped to 0, got {}", out_min.0[0]);
+        assert!(out_min.0[1].abs() < 1e-4, "top clipped to 0, got {}", out_min.0[1]);
+        assert!((out_max.0[0] - 64.0).abs() < 1e-3, "right clipped to 64, got {}", out_max.0[0]);
+        assert!((out_max.0[1] - 36.0).abs() < 1e-3, "bottom clipped to 36, got {}", out_max.0[1]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn occl_clip_poly_planes_match_scalar_reference() {
+        use core::arch::x86_64::_mm_set1_ps;
+        if !std::is_x86_feature_detected!("avx2") || !std::is_x86_feature_detected!("fma") {
+            return;
+        }
+        fn scalar_clip(src: &[[f32; 4]], plane: u8, param: f32) -> Vec<[f32; 4]> {
+            let dist = |v: [f32; 4]| -> f32 {
+                match plane {
+                    0 => v[0],
+                    1 => param.mul_add(v[3], -v[0]),
+                    2 => v[1],
+                    3 => param.mul_add(v[3], -v[1]),
+                    _ => v[2] - param,
+                }
+            };
+            let n = src.len();
+            if n == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let mut prev_v = src[n - 1];
+            let mut prev_d = dist(prev_v);
+            let mut prev_in = !prev_d.is_sign_negative();
+            for &cur_v in src {
+                let cur_d = dist(cur_v);
+                let cur_in = !cur_d.is_sign_negative();
+                if out.len() < 12 && prev_in != cur_in {
+                    let den = cur_d - prev_d;
+                    let mut p = [0.0f32; 4];
+                    for k in 0..4 {
+                        p[k] = (prev_v[k] * cur_d - cur_v[k] * prev_d) / den;
+                    }
+                    out.push(p);
+                }
+                if cur_in && out.len() < 12 {
+                    out.push(cur_v);
+                }
+                prev_v = cur_v;
+                prev_d = cur_d;
+                prev_in = cur_in;
+            }
+            out
+        }
+
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_f = |lo: f32, hi: f32| -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+            lo + (hi - lo) * u
+        };
+
+        for trial in 0..1000 {
+            let n = 3 + (trial % 7);
+            let mut src = [AlignedVec4([0.0; 4]); 12];
+            let mut dst = [AlignedVec4([0.0; 4]); 12];
+            for i in 0..n {
+                src[i] = AlignedVec4([
+                    next_f(-50.0, 180.0),
+                    next_f(-40.0, 120.0),
+                    next_f(-2.0, 20.0),
+                    next_f(0.5, 4.0),
+                ]);
+            }
+            let src_slice: Vec<[f32; 4]> = src[..n].iter().map(|v| v.0).collect();
+            for (plane, param) in [(0u8, 0.0f32), (1, 64.0), (2, 0.0), (3, 36.0), (4, 1.25)] {
+                let expected = scalar_clip(&src_slice, plane, param);
+                let got_cnt = unsafe {
+                    let vp = _mm_set1_ps(param);
+                    match plane {
+                        0 => occl_clip_poly_plane_avx2::<0>(src.as_ptr(), dst.as_mut_ptr(), n as i32, vp),
+                        1 => occl_clip_poly_plane_avx2::<1>(src.as_ptr(), dst.as_mut_ptr(), n as i32, vp),
+                        2 => occl_clip_poly_plane_avx2::<2>(src.as_ptr(), dst.as_mut_ptr(), n as i32, vp),
+                        3 => occl_clip_poly_plane_avx2::<3>(src.as_ptr(), dst.as_mut_ptr(), n as i32, vp),
+                        _ => occl_clip_poly_plane_avx2::<4>(src.as_ptr(), dst.as_mut_ptr(), n as i32, vp),
+                    }
+                } as usize;
+                assert_eq!(got_cnt, expected.len(), "trial {trial} plane {plane} count mismatch");
+                for i in 0..got_cnt {
+                    for k in 0..4 {
+                        let tol = 1e-4 * expected[i][k].abs().max(1.0);
+                        assert!(
+                            (dst[i].0[k] - expected[i][k]).abs() <= tol,
+                            "trial {trial} plane {plane} vert {i}[{k}]: got {} expected {}",
+                            dst[i].0[k],
+                            expected[i][k]
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
