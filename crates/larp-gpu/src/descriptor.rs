@@ -433,7 +433,7 @@ pub(super) fn is_table_entry_key(key: u64) -> bool {
 /// Retains only `(slot_index, key)` candidates whose `VIEWS` table entry has
 /// already ended (the underlying `Resource` was destroyed via [`forget`]).
 pub(super) fn filter_ended_table_entries(candidates: &mut Vec<(u32, u64)>) {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     candidates.retain(|&(_, key)| {
         let entry = key as u32 as usize;
         let generation = (key >> 32) as u32;
@@ -732,7 +732,7 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -1052,7 +1052,7 @@ fn shape_cache_insert(set: usize, h: u64, n: u32) {
 fn shape_register(shape: Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let n = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
+    let n = VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     shape_cache_insert(set, h, n);
     Some(n)
@@ -1350,7 +1350,7 @@ fn words_for_placed_slow(
         }
     }
     VIEWS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .entry(View::Placed(unordered, key_res, norm_desc))
 }
@@ -1388,7 +1388,13 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    {
+        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&i) = views.index.get(&view) {
+            return [i, views.list[i as usize].1];
+        }
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1402,7 +1408,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1971,7 +1977,7 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
 /// can outlive its view and already name an unrelated resource. Only the
 /// primary resource owns the copy shown by the descriptor.
 pub(crate) fn pool_view_keys(resource: usize) -> Vec<u64> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
+    VIEWS.read().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
 }
 
 impl Views {
@@ -1995,7 +2001,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -2039,13 +2045,35 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
         _ => None,
+    }
+}
+
+/// Whether the record words `i` and `generation` name a live view, without
+/// cloning a 128-byte [`View`] or decoding a placed [`Shape`].
+fn view_is_live(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => {
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+            views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+        }
+        CONSTANT => true,
+        PLACED | MIP => {
+            let payload = payload(i, generation);
+            if setnames::is_name(generation, payload) {
+                setnames::is_live(payload & ((1 << PLACED_ADDRESS_BITS) - 1))
+            } else {
+                ((payload >> PLACED_ADDRESS_BITS) as usize)
+                    < SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire)
+            }
+        }
+        _ => false,
     }
 }
 

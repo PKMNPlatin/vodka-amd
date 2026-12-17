@@ -2415,6 +2415,20 @@ impl HostHeap {
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        let prev_made = made.get();
+        // When mirroring a slot whose key is unchanged and the caller does not
+        // need the decoded `View` (`mirror_by`/`mirror_known`), check liveness
+        // without cloning a 128-byte `View` or reconstructing a placed `Shape`.
+        if !again && !want_view && tag == VIEW_TAG && key != 0 && prev_made == key {
+            let live = known.is_some_and(|(known_key, _)| known_key == key)
+                || super::view_is_live(i, generation);
+            if live {
+                if !for_draw {
+                    crate::texevents::record_as_made(handle);
+                }
+                return Mirrored::Resolved(None);
+            }
+        }
         let decoded_view;
         let view_ref: Option<&View> = if tag == VIEW_TAG {
             if let Some((known_key, known_view)) = known
@@ -2437,7 +2451,6 @@ impl HostHeap {
         // before the free (`crate::texevents::freed_held`; made null then
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
-        let prev_made = made.get();
         let current = if view_ref.is_some() { key } else { 0 };
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view_ref, for_draw) {
             return finish_view(view_ref);

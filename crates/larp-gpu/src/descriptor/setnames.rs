@@ -102,6 +102,30 @@ impl Slot {
         // Acquiring any new word also observes that writer's claim.
         (self.state.load(Relaxed) & (EPOCH_MASK | WRITING) == epoch).then_some(words)
     }
+
+    fn is_live(&self, epoch: u64, frame: u64) -> bool {
+        if epoch == 0 {
+            return false;
+        }
+        let mut state = self.state.load(Acquire);
+        loop {
+            if state & (EPOCH_MASK | WRITING) != epoch {
+                return false;
+            }
+            if state >> FRAME_SHIFT >= frame {
+                return true;
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                frame << FRAME_SHIFT | epoch,
+                AcqRel,
+                Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(current) => state = current,
+            }
+        }
+    }
 }
 
 static PAGES: [OnceLock<Box<[Slot]>>; RING / PAGE] = [const { OnceLock::new() }; RING / PAGE];
@@ -164,6 +188,17 @@ pub(super) fn view(name: u64) -> Option<View> {
     let epoch = name >> RING_BITS;
     let slot = PAGES[idx / PAGE].get()?.get(idx % PAGE)?;
     Some(decode(&slot.read(epoch, now())?))
+}
+
+/// Whether ring name `name` (40 bits) is still live, extending its idle
+/// lifetime without copying or decoding the 31-word view payload.
+pub(super) fn is_live(name: u64) -> bool {
+    let idx = (name & (RING as u64 - 1)) as usize;
+    let epoch = name >> RING_BITS;
+    let Some(slot) = PAGES[idx / PAGE].get().and_then(|p| p.get(idx % PAGE)) else {
+        return false;
+    };
+    slot.is_live(epoch, now())
 }
 
 /// Of each shape hash's place, the top 32 bits of the hash, the number of
