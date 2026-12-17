@@ -5074,6 +5074,361 @@ extern "win64" fn recomp_occl_collect_visible_occluders(
 }
 
 // ============================================================================
+// OCCL_CollectVisibleOBBs (+0x12a62b0, 2,046 B + inlined 0x55d32e0 helper)
+// ============================================================================
+//
+// Oriented-bounding-box occluder collector (`0.064%` self + `0.011%` in
+// `0x1455d32e0` = `0.075%` total CPU on culling threads).
+//
+// Why the original is slow:
+// - Calls out-of-line `0x1455d32e0` (with `vzeroupper`, 5 XMM callee-save
+//   stores/restores, and 8×16 B stack corner writes) on EVERY single OBB.
+// - Reloads all 8 corners from stack to find world AABB, then reloads all 8
+//   YMM matrix vectors from stack, executes an 18-insn SSE corner transpose +
+//   18-insn `vunpcklps`/`vunpckhps` min/max shuffle, and reloads 4 YMM vectors
+//   at the bottom of every rejected OBB iteration (`3.0%` on `0x140(%rsp)`).
+//
+// Optimizations:
+// - Computes the exact world AABB directly in registers (`min/max(lo*axis,
+//   hi*axis)` summed over X/Y/Z — zero 8-corner expansion on behind-camera
+//   rejects, zero `call`, zero `vzeroupper`, zero stack spills).
+// - Projects all 8 OBB corners directly in 8-wide AVX2 SoA (`wx, wy, wz ->
+//   cx, cy, cz, cw`) with a single 8-wide `vrcpps` + 1 NR pass and compact
+//   horizontal min/max reduction, prefetching 2 OBBs ahead.
+
+pub const OCCL_COLLECT_VISIBLE_OBBS_RVA: usize = 0x12a_62b0;
+pub(crate) const OCCL_COLLECT_VISIBLE_OBBS_PROLOGUE: &[u8] = &[
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+    0x48, 0x81, 0xec, 0x38, 0x03, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80,
+];
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn occl_hmin_max_256(v: core::arch::x86_64::__m256) -> (f32, f32) {
+    use core::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps::<1>(v);
+    let mn4 = _mm_min_ps(lo, hi);
+    let mx4 = _mm_max_ps(lo, hi);
+    let mn2 = _mm_min_ps(mn4, _mm_movehl_ps(mn4, mn4));
+    let mx2 = _mm_max_ps(mx4, _mm_movehl_ps(mx4, mx4));
+    let mn1 = _mm_min_ss(mn2, _mm_shuffle_ps::<0x55>(mn2, mn2));
+    let mx1 = _mm_max_ss(mx2, _mm_shuffle_ps::<0x55>(mx2, mx2));
+    (_mm_cvtss_f32(mn1), _mm_cvtss_f32(mx1))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn occl_collect_visible_obbs_avx2(
+    ctx: *const u8,
+    buckets: *const u8,
+    out_obbs: *mut u8,
+    out_flags: *mut u8,
+    bucket_count: usize,
+    min_area_ptr: *const f32,
+    out_keys: *mut u32,
+) -> u32 {
+    use core::arch::x86_64::*;
+
+    if bucket_count == 0 {
+        return 0;
+    }
+
+    unsafe {
+        let m0 = _mm_loadu_ps(ctx as *const f32);
+        let m1 = _mm_loadu_ps(ctx.add(0x10) as *const f32);
+        let m2 = _mm_loadu_ps(ctx.add(0x20) as *const f32);
+        let m3 = _mm_loadu_ps(ctx.add(0x30) as *const f32);
+        let cam_pos = _mm_loadu_ps(ctx.add(0x40) as *const f32);
+        let cam_fwd = _mm_loadu_ps(ctx.add(0x50) as *const f32);
+        let screen_dims = _mm_loadu_ps(ctx.add(0x60) as *const f32);
+        let near_r = (ctx.add(0x80) as *const f32).read_unaligned();
+        let near_r_sq = near_r * near_r;
+
+        let m0_xy = occl_col_xy_avx2(m0);
+        let m1_xy = occl_col_xy_avx2(m1);
+        let m2_xy = occl_col_xy_avx2(m2);
+        let m3_xy = occl_col_xy_avx2(m3);
+
+        let scr_w = _mm_shuffle_ps::<0x00>(screen_dims, screen_dims);
+        let scr_h = _mm_shuffle_ps::<0x55>(screen_dims, screen_dims);
+        let z_scale = _mm_shuffle_ps::<0xff>(screen_dims, screen_dims);
+        let scr_area_f = _mm_cvtss_f32(scr_w) * _mm_cvtss_f32(scr_h);
+        let scr_area_key_hi = ((scr_area_f as i32) as u32) << 16;
+        let z_scale_f = _mm_cvtss_f32(z_scale);
+        let z_scale_8 = _mm256_set1_ps(z_scale_f);
+        let z_near_thresh = 5.0f32 * z_scale_f;
+
+        let prep = OcclCollectPrepared {
+            m0_zw: occl_col_zw_avx2(m0),
+            m1_zw: occl_col_zw_avx2(m1),
+            m2_zw: occl_col_zw_avx2(m2),
+            m3_zw: occl_col_zw_avx2(m3),
+            cam_pos,
+            screen_dims,
+            scr_w,
+            scr_h,
+            scr_area: _mm_set1_ps(scr_area_f),
+            z_scale,
+            z_near_thresh: _mm_set1_ps(z_near_thresh),
+            min_area: _mm_setzero_ps(),
+        };
+
+        // Scalar matrix elements for 8-wide SoA corner projection (kept in a
+        // single 64 B stack cache line for fast `vbroadcastss` memory operands).
+        let mut mat = [[0.0f32; 4]; 4];
+        _mm_storeu_ps(mat[0].as_mut_ptr(), m0);
+        _mm_storeu_ps(mat[1].as_mut_ptr(), m1);
+        _mm_storeu_ps(mat[2].as_mut_ptr(), m2);
+        _mm_storeu_ps(mat[3].as_mut_ptr(), m3);
+
+        let zero = _mm_setzero_ps();
+        let one_8 = _mm256_set1_ps(1.0f32);
+        let clamp_lo = _mm_setr_ps(0.0, 0.0, -100.0, 0.0);
+        let min_area = min_area_ptr.read_unaligned();
+        let mut count = 0u32;
+
+        for bi in 0..bucket_count {
+            let bucket = buckets.add(bi << 6);
+            let bmin = _mm_loadu_ps(bucket.add(0x10) as *const f32);
+            let bmax = _mm_loadu_ps(bucket.add(0x20) as *const f32);
+
+            let y_pair = _mm_shuffle_ps::<0x55>(bmin, bmax);
+            let x_pair = _mm_shuffle_ps::<0x00>(bmin, bmax);
+            let x_alt = _mm_shuffle_ps::<0xd8>(x_pair, x_pair);
+            let y_pat = _mm256_set_m128(y_pair, y_pair);
+            let x_pat = _mm256_set_m128(x_alt, x_alt);
+            let z0_8 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(bmin, bmin));
+            let z1_8 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(bmax, bmax));
+
+            let xy_z0 = _mm256_fmadd_ps(
+                m0_xy,
+                x_pat,
+                _mm256_fmadd_ps(m1_xy, y_pat, _mm256_fmadd_ps(m2_xy, z0_8, m3_xy)),
+            );
+            let xy_z1 = _mm256_fmadd_ps(
+                m0_xy,
+                x_pat,
+                _mm256_fmadd_ps(m1_xy, y_pat, _mm256_fmadd_ps(m2_xy, z1_8, m3_xy)),
+            );
+
+            if _mm_movemask_ps(_mm_and_ps(
+                _mm_cmple_ps(_mm256_castps256_ps128(xy_z0), zero),
+                _mm_cmple_ps(_mm256_castps256_ps128(xy_z1), zero),
+            )) == 0xF
+            {
+                continue;
+            }
+            if _mm_movemask_ps(_mm_and_ps(
+                _mm_cmple_ps(_mm256_extractf128_ps::<1>(xy_z0), zero),
+                _mm_cmple_ps(_mm256_extractf128_ps::<1>(xy_z1), zero),
+            )) == 0xF
+            {
+                continue;
+            }
+            if occl_test_zw_planes_avx2(&prep, x_pat, y_pat, z0_8, z1_8, xy_z0, xy_z1).is_none() {
+                continue;
+            }
+
+            let obb_count = (bucket.add(0x30) as *const i32).read_unaligned();
+            if obb_count <= 0 {
+                continue;
+            }
+            let obbs = (bucket as *const *const u8).read_unaligned();
+            let n = obb_count as usize;
+            for i in 0..n {
+                if i + 2 < n {
+                    _mm_prefetch(obbs.add((i + 2) * 0x50) as *const i8, _MM_HINT_T0);
+                }
+                let obb = obbs.add(i * 0x50);
+                let lo = _mm_loadu_ps(obb as *const f32);
+                let hi = _mm_loadu_ps(obb.add(0x10) as *const f32);
+                let ax = _mm_loadu_ps(obb.add(0x20) as *const f32);
+                let ay = _mm_loadu_ps(obb.add(0x30) as *const f32);
+                let az = _mm_loadu_ps(obb.add(0x40) as *const f32);
+
+                // Exact world AABB of all 8 OBB corners in registers (no call, no stack).
+                let x_lo_v = _mm_mul_ps(_mm_shuffle_ps::<0x00>(lo, lo), ax);
+                let x_hi_v = _mm_mul_ps(_mm_shuffle_ps::<0x00>(hi, hi), ax);
+                let y_lo_v = _mm_mul_ps(_mm_shuffle_ps::<0x55>(lo, lo), ay);
+                let y_hi_v = _mm_mul_ps(_mm_shuffle_ps::<0x55>(hi, hi), ay);
+                let z_lo_v = _mm_mul_ps(_mm_shuffle_ps::<0xaa>(lo, lo), az);
+                let z_hi_v = _mm_mul_ps(_mm_shuffle_ps::<0xaa>(hi, hi), az);
+
+                let aabb_min = _mm_add_ps(
+                    _mm_add_ps(_mm_min_ps(x_lo_v, x_hi_v), _mm_min_ps(y_lo_v, y_hi_v)),
+                    _mm_min_ps(z_lo_v, z_hi_v),
+                );
+                let aabb_max = _mm_add_ps(
+                    _mm_add_ps(_mm_max_ps(x_lo_v, x_hi_v), _mm_max_ps(y_lo_v, y_hi_v)),
+                    _mm_max_ps(z_lo_v, z_hi_v),
+                );
+
+                // Signed distance along `cam_fwd` for AABB min & max corners.
+                let pm_min = _mm_blend_ps::<0x8>(_mm_mul_ps(_mm_sub_ps(aabb_min, cam_pos), cam_fwd), zero);
+                let pm_max = _mm_blend_ps::<0x8>(_mm_mul_ps(_mm_sub_ps(aabb_max, cam_pos), cam_fwd), zero);
+                let h_min = _mm_hadd_ps(pm_min, pm_max);
+                let h_both = _mm_hadd_ps(h_min, h_min);
+                let d_min = _mm_cvtss_f32(h_both);
+                let d_max = _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(h_both, h_both));
+
+                if !(d_min > 0.0 || d_max > 0.0) {
+                    continue;
+                }
+
+                let (flag, key_hi): (u8, u32) = if !(d_min > 5.0 && d_max > 5.0) {
+                    // Near-camera sphere-vs-AABB distance test (`L948`).
+                    let clamped = _mm_min_ps(_mm_max_ps(cam_pos, aabb_min), aabb_max);
+                    let diff = _mm_sub_ps(cam_pos, clamped);
+                    let d2 = _mm_blend_ps::<0x8>(_mm_mul_ps(diff, diff), zero);
+                    let dh = _mm_hadd_ps(d2, d2);
+                    let dist_sq = _mm_cvtss_f32(_mm_hadd_ps(dh, dh));
+                    if !(near_r_sq >= dist_sq) {
+                        continue;
+                    }
+                    (1u8, scr_area_key_hi)
+                } else {
+                    // Normal projected screen-area path (`L732`): build all 8 world
+                    // corners directly in 8-wide AVX2 SoA and project in one pass.
+                    let x_pair = _mm_shuffle_ps::<0x00>(lo, hi);
+                    let x_alt = _mm_shuffle_ps::<0xd8>(x_pair, x_pair); // [lx, hx, lx, hx]
+                    let y_pair = _mm_shuffle_ps::<0x55>(lo, hi);        // [ly, ly, hy, hy]
+                    let vx = _mm256_set_m128(x_alt, x_alt);
+                    let vy = _mm256_set_m128(y_pair, y_pair);
+                    let vz = _mm256_set_m128(
+                        _mm_shuffle_ps::<0xaa>(hi, hi),
+                        _mm_shuffle_ps::<0xaa>(lo, lo),
+                    );
+
+                    let ax_x = _mm256_broadcastss_ps(ax);
+                    let ax_y = _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(ax, ax));
+                    let ax_z = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(ax, ax));
+                    let ay_x = _mm256_broadcastss_ps(ay);
+                    let ay_y = _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(ay, ay));
+                    let ay_z = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(ay, ay));
+                    let az_x = _mm256_broadcastss_ps(az);
+                    let az_y = _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(az, az));
+                    let az_z = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(az, az));
+
+                    let wx = _mm256_fmadd_ps(vx, ax_x, _mm256_fmadd_ps(vy, ay_x, _mm256_mul_ps(vz, az_x)));
+                    let wy = _mm256_fmadd_ps(vx, ax_y, _mm256_fmadd_ps(vy, ay_y, _mm256_mul_ps(vz, az_y)));
+                    let wz = _mm256_fmadd_ps(vx, ax_z, _mm256_fmadd_ps(vy, ay_z, _mm256_mul_ps(vz, az_z)));
+
+                    let cx = _mm256_fmadd_ps(
+                        wx,
+                        _mm256_set1_ps(mat[0][0]),
+                        _mm256_fmadd_ps(
+                            wy,
+                            _mm256_set1_ps(mat[1][0]),
+                            _mm256_fmadd_ps(wz, _mm256_set1_ps(mat[2][0]), _mm256_set1_ps(mat[3][0])),
+                        ),
+                    );
+                    let cy = _mm256_fmadd_ps(
+                        wx,
+                        _mm256_set1_ps(mat[0][1]),
+                        _mm256_fmadd_ps(
+                            wy,
+                            _mm256_set1_ps(mat[1][1]),
+                            _mm256_fmadd_ps(wz, _mm256_set1_ps(mat[2][1]), _mm256_set1_ps(mat[3][1])),
+                        ),
+                    );
+                    let cz = _mm256_fmadd_ps(
+                        wx,
+                        _mm256_set1_ps(mat[0][2]),
+                        _mm256_fmadd_ps(
+                            wy,
+                            _mm256_set1_ps(mat[1][2]),
+                            _mm256_fmadd_ps(wz, _mm256_set1_ps(mat[2][2]), _mm256_set1_ps(mat[3][2])),
+                        ),
+                    );
+                    let cw = _mm256_fmadd_ps(
+                        wx,
+                        _mm256_set1_ps(mat[0][3]),
+                        _mm256_fmadd_ps(
+                            wy,
+                            _mm256_set1_ps(mat[1][3]),
+                            _mm256_fmadd_ps(wz, _mm256_set1_ps(mat[2][3]), _mm256_set1_ps(mat[3][3])),
+                        ),
+                    );
+
+                    // 8-wide `vrcpps` + 1 Newton-Raphson step (matches original `1412a6841`).
+                    let r = _mm256_rcp_ps(cw);
+                    let inv_w = _mm256_fnmadd_ps(_mm256_fmsub_ps(cw, r, one_8), r, r);
+
+                    let sx = _mm256_mul_ps(cx, inv_w);
+                    let sy = _mm256_mul_ps(cy, inv_w);
+                    let sz = _mm256_mul_ps(cz, z_scale_8);
+
+                    let (min_x, max_x) = occl_hmin_max_256(sx);
+                    let (min_y, max_y) = occl_hmin_max_256(sy);
+                    let (min_z, max_z) = occl_hmin_max_256(sz);
+
+                    let smin = _mm_setr_ps(min_x, min_y, min_z, 0.0);
+                    let smax = _mm_setr_ps(max_x, max_y, max_z, 0.0);
+                    let cmin = _mm_min_ps(_mm_max_ps(smin, clamp_lo), screen_dims);
+                    let cmax = _mm_min_ps(_mm_max_ps(smax, clamp_lo), screen_dims);
+                    let ext = _mm_sub_ps(cmax, cmin);
+                    let area = _mm_cvtss_f32(ext) * _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(ext, ext));
+                    if !(area >= min_area) {
+                        continue;
+                    }
+                    let cmin_z = _mm_cvtss_f32(_mm_shuffle_ps::<0xaa>(cmin, cmin));
+                    (u8::from(cmin_z < z_near_thresh), 0u32)
+                };
+
+                let idx = count as usize;
+                out_flags.add(idx).write(flag);
+                let dst = out_obbs.add(idx * 0x50);
+                _mm_storeu_ps(dst as *mut f32, lo);
+                _mm_storeu_ps(dst.add(0x10) as *mut f32, hi);
+                _mm_storeu_ps(dst.add(0x20) as *mut f32, ax);
+                _mm_storeu_ps(dst.add(0x30) as *mut f32, ay);
+                _mm_storeu_ps(dst.add(0x40) as *mut f32, az);
+                out_keys.add(idx).write(key_hi | count);
+                count += 1;
+                if count == 512 {
+                    return 512;
+                }
+            }
+        }
+        count
+    }
+}
+
+/// Replacement for `OCCL_CollectVisibleOBBs` (`+0x12a62b0`, 2,046 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+extern "win64" fn recomp_occl_collect_visible_obbs(
+    ctx: *const u8,
+    buckets: *const u8,
+    out_obbs: *mut u8,
+    out_flags: *mut u8,
+    bucket_count: usize,
+    min_area_ptr: *const f32,
+    out_keys: *mut u32,
+) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        occl_collect_visible_obbs_avx2(
+            ctx,
+            buckets,
+            out_obbs,
+            out_flags,
+            bucket_count,
+            min_area_ptr,
+            out_keys,
+        )
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (ctx, buckets, out_obbs, out_flags, bucket_count, min_area_ptr, out_keys);
+        0
+    }
+}
+
+// ============================================================================
 // AUDIO_LoudnessMeterProcess (+0x4e5eb50, 2,702 B)
 // ============================================================================
 //
@@ -9860,6 +10215,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_occl_collect_visible_occluders as *const () as usize,
         },
         FunctionTarget {
+            name: "OCCL_CollectVisibleOBBs",
+            offset: OCCL_COLLECT_VISIBLE_OBBS_RVA,
+            prologue: OCCL_COLLECT_VISIBLE_OBBS_PROLOGUE,
+            replacement: recomp_occl_collect_visible_obbs as *const () as usize,
+        },
+        FunctionTarget {
             name: "AUDIO_LoudnessMeterProcess",
             offset: AUDIO_LOUDNESS_METER_PROCESS_RVA,
             prologue: AUDIO_LOUDNESS_METER_PROCESS_PROLOGUE,
@@ -13375,6 +13736,285 @@ mod tests {
             audio_loudness_meter_process_avx2(buf_avx.as_mut_ptr(), ch_ptrs.as_ptr(), 1, 0, weights.as_ptr(), Some(test_flush));
             assert_eq!(*(buf_avx.as_ptr().add(0xa3a4) as *const f32), -100.0);
             assert_eq!(FLUSH_CALLED.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn occl_collect_visible_obbs_matches_scalar_reference() {
+        #[repr(C, align(16))]
+        struct TestObbCtx {
+            m: [[f32; 4]; 4],
+            cam_pos: [f32; 4],
+            cam_fwd: [f32; 4],
+            screen_dims: [f32; 4],
+            _pad: [f32; 4],
+            near_radius: f32,
+            _pad2: [f32; 3],
+        }
+
+        #[repr(C, align(16))]
+        #[derive(Clone, Copy)]
+        struct TestObb {
+            lo: [f32; 4],
+            hi: [f32; 4],
+            ax: [f32; 4],
+            ay: [f32; 4],
+            az: [f32; 4],
+        }
+
+        #[repr(C, align(16))]
+        struct TestObbBucket {
+            obbs: *const TestObb,
+            _pad0: u64,
+            bmin: [f32; 4],
+            bmax: [f32; 4],
+            count: i32,
+            _pad1: [u32; 3],
+        }
+
+        assert_eq!(std::mem::size_of::<TestObb>(), 0x50);
+        assert_eq!(std::mem::size_of::<TestObbBucket>(), 0x40);
+
+        fn ref_obb_corners(o: &TestObb) -> [[f32; 4]; 8] {
+            let xs = [o.lo[0], o.hi[0]];
+            let ys = [o.lo[1], o.hi[1]];
+            let zs = [o.lo[2], o.hi[2]];
+            let mut out = [[0.0f32; 4]; 8];
+            let mut idx = 0;
+            for &z in &zs {
+                for &y in &ys {
+                    for &x in &xs {
+                        for k in 0..4 {
+                            out[idx][k] = x * o.ax[k] + y * o.ay[k] + z * o.az[k];
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            out
+        }
+
+        fn ref_collect(
+            ctx: &TestObbCtx,
+            buckets: &[TestObbBucket],
+            min_area: f32,
+        ) -> (Vec<[u8; 80]>, Vec<u8>, Vec<u32>) {
+            let sw = ctx.screen_dims[0];
+            let sh = ctx.screen_dims[1];
+            let z_scale = ctx.screen_dims[3];
+            let scr_area = sw * sh;
+            let z_near_thresh = 5.0 * z_scale;
+            let near_r_sq = ctx.near_radius * ctx.near_radius;
+            let clamp_lo = [0.0f32, 0.0, -100.0, 0.0];
+
+            let mut out_obbs = Vec::new();
+            let mut out_flags = Vec::new();
+            let mut out_keys = Vec::new();
+
+            'outer: for bucket in buckets {
+                // Bucket frustum test (same 5 planes).
+                let xs = [bucket.bmin[0], bucket.bmax[0], bucket.bmin[0], bucket.bmax[0]];
+                let ys = [bucket.bmin[1], bucket.bmin[1], bucket.bmax[1], bucket.bmax[1]];
+                let zs = [bucket.bmin[2], bucket.bmax[2]];
+                let mut bc = [[0.0f32; 4]; 8];
+                for zi in 0..2 {
+                    for ci in 0..4 {
+                        for k in 0..4 {
+                            bc[zi * 4 + ci][k] = ctx.m[0][k] * xs[ci]
+                                + ctx.m[1][k] * ys[ci]
+                                + ctx.m[2][k] * zs[zi]
+                                + ctx.m[3][k];
+                        }
+                    }
+                }
+                if bc.iter().all(|c| c[0] <= 0.0)
+                    || bc.iter().all(|c| c[1] <= 0.0)
+                    || bc.iter().all(|c| c[2] <= 0.0)
+                    || bc.iter().all(|c| sh * c[3] < c[1])
+                    || bc.iter().all(|c| sw * c[3] < c[0])
+                    || bucket.count <= 0
+                {
+                    continue;
+                }
+                let slice = unsafe { std::slice::from_raw_parts(bucket.obbs, bucket.count as usize) };
+                for o in slice {
+                    let corners = ref_obb_corners(o);
+                    let mut aabb_min = [f32::INFINITY; 4];
+                    let mut aabb_max = [f32::NEG_INFINITY; 4];
+                    for c in &corners {
+                        for k in 0..4 {
+                            aabb_min[k] = aabb_min[k].min(c[k]);
+                            aabb_max[k] = aabb_max[k].max(c[k]);
+                        }
+                    }
+                    let d_min: f32 = (0..3).map(|k| (aabb_min[k] - ctx.cam_pos[k]) * ctx.cam_fwd[k]).sum();
+                    let d_max: f32 = (0..3).map(|k| (aabb_max[k] - ctx.cam_pos[k]) * ctx.cam_fwd[k]).sum();
+                    if !(d_min > 0.0 || d_max > 0.0) {
+                        continue;
+                    }
+                    let (flag, key_hi) = if !(d_min > 5.0 && d_max > 5.0) {
+                        let dist_sq: f32 = (0..3)
+                            .map(|k| {
+                                let cl = ctx.cam_pos[k].max(aabb_min[k]).min(aabb_max[k]);
+                                let d = ctx.cam_pos[k] - cl;
+                                d * d
+                            })
+                            .sum();
+                        if !(near_r_sq >= dist_sq) {
+                            continue;
+                        }
+                        (1u8, ((scr_area as i32) as u32) << 16)
+                    } else {
+                        let mut mn = [f32::INFINITY; 3];
+                        let mut mx = [f32::NEG_INFINITY; 3];
+                        for c in &corners {
+                            let mut p = [0.0f32; 4];
+                            for k in 0..4 {
+                                p[k] = ctx.m[0][k] * c[0]
+                                    + ctx.m[1][k] * c[1]
+                                    + ctx.m[2][k] * c[2]
+                                    + ctx.m[3][k];
+                            }
+                            let sx = p[0] / p[3];
+                            let sy = p[1] / p[3];
+                            let sz = p[2] * z_scale;
+                            mn[0] = mn[0].min(sx);
+                            mn[1] = mn[1].min(sy);
+                            mn[2] = mn[2].min(sz);
+                            mx[0] = mx[0].max(sx);
+                            mx[1] = mx[1].max(sy);
+                            mx[2] = mx[2].max(sz);
+                        }
+                        let mut cmin = [0.0f32; 3];
+                        let mut cmax = [0.0f32; 3];
+                        for k in 0..3 {
+                            cmin[k] = mn[k].max(clamp_lo[k]).min(ctx.screen_dims[k]);
+                            cmax[k] = mx[k].max(clamp_lo[k]).min(ctx.screen_dims[k]);
+                        }
+                        let area = (cmax[0] - cmin[0]) * (cmax[1] - cmin[1]);
+                        if !(area >= min_area) {
+                            continue;
+                        }
+                        (u8::from(cmin[2] < z_near_thresh), 0u32)
+                    };
+                    let idx = out_obbs.len() as u32;
+                    let raw: [u8; 80] = unsafe { std::mem::transmute_copy(o) };
+                    out_obbs.push(raw);
+                    out_flags.push(flag);
+                    out_keys.push(key_hi | idx);
+                    if out_obbs.len() == 512 {
+                        break 'outer;
+                    }
+                }
+            }
+            (out_obbs, out_flags, out_keys)
+        }
+
+        let ctx = TestObbCtx {
+            m: [
+                [32.0, 0.0, 0.0, 0.0],
+                [0.0, 18.0, 0.0, 0.0],
+                [32.0, 18.0, 1.0, 1.0],
+                [0.0, 0.0, -0.5, 0.0],
+            ],
+            cam_pos: [0.0, 0.0, 0.0, 1.0],
+            cam_fwd: [0.0, 0.0, 1.0, 0.0],
+            screen_dims: [64.0, 36.0, 1000.0, 1.0],
+            _pad: [0.0; 4],
+            near_radius: 12.0,
+            _pad2: [0.0; 3],
+        };
+
+        let mut seed = 0x12a6_2b00_cafe_babe_u64;
+        let mut next_f = |lo: f32, hi: f32| -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            lo + (hi - lo) * u
+        };
+
+        // 2 visible buckets (450 + 450 = 900 OBBs, triggering 512 cap, behind-cam,
+        // near-sphere accept/reject, rotated axes, and normal screen-area culling) + 1 culled bucket.
+        let mut b0 = Vec::with_capacity(450);
+        let mut b1 = Vec::with_capacity(450);
+        let mut b2 = Vec::with_capacity(16);
+        for i in 0..900usize {
+            let ang = next_f(0.0, 6.28318);
+            let (s, c) = (ang.sin(), ang.cos());
+            let cx = next_f(-25.0, 25.0);
+            let cy = next_f(-15.0, 15.0);
+            let cz = next_f(-8.0, 45.0);
+            let hx = next_f(0.8, 4.5);
+            let hy = next_f(0.8, 4.5);
+            let hz = next_f(0.8, 4.5);
+            // Express OBB around (cx, cy, cz) using rotated orthonormal basis (ax, ay, az).
+            let ax = [c, s, 0.0, 0.0];
+            let ay = [-s, c, 0.0, 0.0];
+            let az = [0.0, 0.0, 1.0, 0.0];
+            let lx = cx * ax[0] + cy * ax[1];
+            let ly = cx * ay[0] + cy * ay[1];
+            let lz = cz;
+            let o = TestObb {
+                lo: [lx - hx, ly - hy, lz - hz, 0.0],
+                hi: [lx + hx, ly + hy, lz + hz, 0.0],
+                ax,
+                ay,
+                az,
+            };
+            if i < 450 { b0.push(o); } else { b1.push(o); }
+        }
+        // Explicit near-sphere accepted and near-sphere rejected OBBs.
+        b0[0] = TestObb {
+            lo: [-1.0, -1.0, 1.0, 0.0],
+            hi: [1.0, 1.0, 3.0, 0.0],
+            ax: [1.0, 0.0, 0.0, 0.0],
+            ay: [0.0, 1.0, 0.0, 0.0],
+            az: [0.0, 0.0, 1.0, 0.0],
+        };
+        b0[1] = TestObb {
+            lo: [40.0, 40.0, 1.0, 0.0],
+            hi: [42.0, 42.0, 3.0, 0.0],
+            ax: [1.0, 0.0, 0.0, 0.0],
+            ay: [0.0, 1.0, 0.0, 0.0],
+            az: [0.0, 0.0, 1.0, 0.0],
+        };
+        for _ in 0..16 {
+            b2.push(b0[0]);
+        }
+
+        let buckets = [
+            TestObbBucket { obbs: b0.as_ptr(), _pad0: 0, bmin: [-40.0, -30.0, -15.0, 0.0], bmax: [40.0, 30.0, 60.0, 0.0], count: b0.len() as i32, _pad1: [0; 3] },
+            TestObbBucket { obbs: b2.as_ptr(), _pad0: 0, bmin: [100.0, 100.0, -50.0, 0.0], bmax: [120.0, 120.0, -30.0, 0.0], count: b2.len() as i32, _pad1: [0; 3] },
+            TestObbBucket { obbs: b1.as_ptr(), _pad0: 0, bmin: [-40.0, -30.0, -15.0, 0.0], bmax: [40.0, 30.0, 60.0, 0.0], count: b1.len() as i32, _pad1: [0; 3] },
+        ];
+
+        let min_area = 2.0f32;
+        let (ref_obbs, ref_flags, ref_keys) = ref_collect(&ctx, &buckets, min_area);
+        assert_eq!(ref_obbs.len(), 512, "expected 512 early-exit cap to trigger");
+        assert!(ref_keys.iter().any(|&k| (k >> 16) > 0), "expected near-sphere path to trigger");
+        assert!(ref_keys.iter().any(|&k| (k >> 16) == 0), "expected projected-area path to trigger");
+
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let mut avx_obbs = vec![[0u8; 80]; 512];
+            let mut avx_flags = vec![0u8; 512];
+            let mut avx_keys = vec![0u32; 512];
+            let got = unsafe {
+                occl_collect_visible_obbs_avx2(
+                    (&ctx as *const TestObbCtx).cast(),
+                    buckets.as_ptr().cast(),
+                    avx_obbs.as_mut_ptr().cast(),
+                    avx_flags.as_mut_ptr(),
+                    buckets.len(),
+                    &min_area,
+                    avx_keys.as_mut_ptr(),
+                )
+            } as usize;
+            assert_eq!(got, ref_obbs.len());
+            assert_eq!(&avx_flags[..got], &ref_flags[..]);
+            assert_eq!(&avx_keys[..got], &ref_keys[..]);
+            assert_eq!(&avx_obbs[..got], &ref_obbs[..]);
         }
     }
 }

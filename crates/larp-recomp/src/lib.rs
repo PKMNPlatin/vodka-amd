@@ -1132,6 +1132,7 @@ mod tests {
             ("OCCL_RasterizeBinnedTriangles", spatial::OCCL_RASTERIZE_BINNED_TRIS_RVA, spatial::OCCL_RASTERIZE_BINNED_TRIS_PROLOGUE),
             ("OCCL_RasterizeSmallBinnedTriangles", spatial::OCCL_RASTERIZE_SMALL_BINNED_TRIS_RVA, spatial::OCCL_RASTERIZE_SMALL_BINNED_TRIS_PROLOGUE),
             ("OCCL_CollectVisibleOccluders", spatial::OCCL_COLLECT_VISIBLE_OCCLUDERS_RVA, spatial::OCCL_COLLECT_VISIBLE_OCCLUDERS_PROLOGUE),
+            ("OCCL_CollectVisibleOBBs", spatial::OCCL_COLLECT_VISIBLE_OBBS_RVA, spatial::OCCL_COLLECT_VISIBLE_OBBS_PROLOGUE),
             ("AUDIO_LoudnessMeterProcess", spatial::AUDIO_LOUDNESS_METER_PROCESS_RVA, spatial::AUDIO_LOUDNESS_METER_PROCESS_PROLOGUE),
             ("JOB_WorkStealEntityVFuncLoop", spatial::JOB_WORK_STEAL_ENTITY_VFUNC_RVA, spatial::JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE),
             ("ANIM_DecompressQuantizedChannels", spatial::ANIM_DECOMPRESS_QUANTIZED_CHANNELS_RVA, spatial::ANIM_DECOMPRESS_QUANTIZED_CHANNELS_PROLOGUE),
