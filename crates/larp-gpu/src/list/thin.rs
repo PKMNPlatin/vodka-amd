@@ -2032,6 +2032,7 @@ fn translate_with_mode(
     // (`RESET`, `CLOSE`, `EXECUTE_INDIRECT`, copies, clears, waits).
     let back_ptr = list.cast_mut().cast::<List>();
     let mut state_guard: Option<super::FastMutexGuard<'_, crate::draw::State>> = None;
+    let mut last_bound_pipeline: usize = 0;
 
     macro_rules! state_mut {
         () => {{
@@ -2101,7 +2102,11 @@ fn translate_with_mode(
             }
             op if op == Plain::SET_PIPELINE as u64 => {
                 let pipeline = w.first().copied().unwrap_or(0) as This;
-                crate::pipeline::bound(pipeline);
+                let p_addr = pipeline as usize;
+                if p_addr != last_bound_pipeline {
+                    last_bound_pipeline = p_addr;
+                    crate::pipeline::bound(pipeline);
+                }
                 if unsafe { (*back_ptr).host.is_some() } {
                     state_mut!().set_pipeline(pipeline);
                 }

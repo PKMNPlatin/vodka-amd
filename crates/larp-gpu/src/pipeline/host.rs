@@ -929,6 +929,22 @@ pub(crate) struct HostPipeline {
     /// Precomputed check for the full-resolution water resolve compute shader
     /// so `State::water_arguments` avoids per-dispatch `eq_ignore_ascii_case`.
     pub(crate) is_water_resolve: bool,
+    /// Precomputed temporal RT stagger period (`0` = never skipped) so hot
+    /// compute dispatches avoid chasing `stages -> Shader -> hash` and `OnceLock`.
+    pub(crate) dispatch_skip_period: u64,
+    /// Precomputed post-dispatch barrier (`Wait::after_dispatch`), if any.
+    pub(crate) after_dispatch_wait: Option<crate::barriers::Wait>,
+    /// Precomputed `indirect::bounded` classification for compute pipelines.
+    pub(crate) indirect_bounded: Option<crate::indirect::Bound>,
+    /// Precomputed `indirect::guarded` match for compute pipelines.
+    pub(crate) indirect_guarded: bool,
+    /// Precomputed RR observation bitmask: bit 0 = view (`71883e40620a567a`),
+    /// bit 1 = hit distance (`63381c3250b287fa`).
+    pub(crate) rr_observe: u8,
+    /// Precomputed `!(replaced || stores || stores_images)` for the first stage.
+    pub(crate) gpu_command_only: bool,
+    /// Precomputed `stages.iter().any(|s| s.stores)` for indirect epoch bumps.
+    pub(crate) any_stage_stores: bool,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1388,6 +1404,32 @@ impl HostPipeline {
             let is_water_resolve = bound
                 .first()
                 .is_some_and(|s| s.shader.hash.eq_ignore_ascii_case(crate::draw::water::RESOLVE));
+            let dispatch_skip_period = bound
+                .first()
+                .map_or(0, |s| crate::rt::dispatch_skip_period(&s.shader.hash));
+            let after_dispatch_wait = bound
+                .first()
+                .and_then(|s| crate::barriers::Wait::after_dispatch(&s.shader.hash));
+            let indirect_bounded = bound
+                .first()
+                .and_then(|s| crate::indirect::bounded(&s.shader.hash));
+            let indirect_guarded = bound
+                .first()
+                .is_some_and(|s| crate::indirect::guarded(&s.shader.hash));
+            let mut rr_observe = 0u8;
+            for s in &bound {
+                if s.shader.hash == "71883e40620a567a" {
+                    rr_observe |= 1;
+                }
+                if s.shader.hash == "63381c3250b287fa" {
+                    rr_observe |= 2;
+                }
+            }
+            let gpu_command_only = bound.first().is_some_and(|s| {
+                let sh = s.translated();
+                !(sh.replaced || sh.stores || sh.stores_images)
+            });
+            let any_stage_stores = bound.iter().any(|s| s.stores);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
@@ -1410,6 +1452,13 @@ impl HostPipeline {
                 group_base,
                 has_lists,
                 is_water_resolve,
+                dispatch_skip_period,
+                after_dispatch_wait,
+                indirect_bounded,
+                indirect_guarded,
+                rr_observe,
+                gpu_command_only,
+                any_stage_stores,
             });
         }
         let Some(g) = g else {
@@ -1473,6 +1522,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             let has_lists = bound.iter().any(|s| s.plan.lists);
+            let any_stage_stores = bound.iter().any(|s| s.stores);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -1495,6 +1545,13 @@ impl HostPipeline {
                 group_base: None,
                 has_lists,
                 is_water_resolve: false,
+                dispatch_skip_period: 0,
+                after_dispatch_wait: None,
+                indirect_bounded: None,
+                indirect_guarded: false,
+                rr_observe: 0,
+                gpu_command_only: false,
+                any_stage_stores,
             });
         }
 
@@ -1637,6 +1694,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         let has_lists = bound.iter().any(|s| s.plan.lists);
+        let any_stage_stores = bound.iter().any(|s| s.stores);
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
@@ -1664,6 +1722,13 @@ impl HostPipeline {
             group_base: None,
             has_lists,
             is_water_resolve: false,
+            dispatch_skip_period: 0,
+            after_dispatch_wait: None,
+            indirect_bounded: None,
+            indirect_guarded: false,
+            rr_observe: 0,
+            gpu_command_only: false,
+            any_stage_stores,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

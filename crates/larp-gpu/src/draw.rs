@@ -375,6 +375,10 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// Cached `(title_pipeline, host_pipeline_ptr)` for consecutive draws/indirects
+    /// under the same bound pipeline without chasing `Pipeline -> Arc<Pending> -> fast_ready`.
+    /// Cleared whenever `pipeline` changes or `State` resets.
+    resolved_pipeline: (usize, usize),
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -4101,6 +4105,7 @@ impl State {
             self.clear();
         }
         self.pipeline = pipeline as usize;
+        self.resolved_pipeline = (0, 0);
     }
 
     /// Marks this state used, so the next [`Self::reset`] runs a full
@@ -4127,6 +4132,7 @@ impl State {
         use crate::host::Reuse;
         self.mark_used();
         self.pipeline = pipeline as usize;
+        self.resolved_pipeline = (0, 0);
         self.heaps = [0; 2];
         self.fills = self.fills.wrapping_add(1);
         self.direct.clear();
@@ -4180,6 +4186,7 @@ impl State {
         use crate::host::Reuse;
         let State {
             pipeline,
+            resolved_pipeline,
             heaps,
             graphics,
             compute,
@@ -4262,6 +4269,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *pipeline = 0;
+        *resolved_pipeline = (0, 0);
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
@@ -4438,7 +4446,11 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.pipeline = pipeline as usize;
+        let p = pipeline as usize;
+        if self.pipeline != p {
+            self.pipeline = p;
+            self.resolved_pipeline = (0, 0);
+        }
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -5206,16 +5218,37 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// Resolves `self.pipeline` once per bound PSO, caching the pinned
+    /// `&HostPipeline` across consecutive draws/dispatches with the same PSO.
+    #[inline(always)]
+    fn resolve_bound_pipeline<'p>(&mut self) -> crate::pipeline::Resolved<'p> {
+        let p = self.pipeline;
+        if p != 0 && self.resolved_pipeline.0 == p && self.resolved_pipeline.1 != 0 {
+            // SAFETY: `self.pipeline` is retained by the open command list for its
+            // lifetime and `HostPipeline` is pinned inside `Pending::made`; cleared
+            // whenever `self.pipeline` changes or `State` resets.
+            return crate::pipeline::Resolved::Ready(unsafe {
+                &*(self.resolved_pipeline.1 as *const HostPipeline)
+            });
+        }
+        let resolved = crate::pipeline::resolve(p as This);
+        if let crate::pipeline::Resolved::Ready(hp) = resolved {
+            self.resolved_pipeline = (p, std::ptr::from_ref(hp) as usize);
+        }
+        resolved
+    }
+
     /// Requests the bound pipeline once, before deciding which inputs a
     /// direct draw or mesh dispatch needs. Its lifetime is the title pipeline's.
-    fn direct_pipeline<'p>(pipeline: This, mesh: bool) -> Option<&'p HostPipeline> {
-        if crate::pipeline::is_skipped(pipeline) {
-            return None;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(pipeline) else {
-            #[cfg(feature = "diagnostics")]
-            my_counter_shard().failed(PrepPath::Direct, PrepFailure::Pipeline);
-            return None;
+    fn direct_pipeline<'p>(&mut self, mesh: bool) -> Option<&'p HostPipeline> {
+        let p = match self.resolve_bound_pipeline() {
+            crate::pipeline::Resolved::Ready(p) => p,
+            crate::pipeline::Resolved::Skipped => return None,
+            crate::pipeline::Resolved::Builder | crate::pipeline::Resolved::Pending => {
+                #[cfg(feature = "diagnostics")]
+                my_counter_shard().failed(PrepPath::Direct, PrepFailure::Pipeline);
+                return None;
+            }
         };
         if p.compute || p.mesh != mesh {
             #[cfg(feature = "diagnostics")]
@@ -5228,7 +5261,7 @@ impl State {
 
     /// Brings the host list up to date for a non-indexed draw or mesh dispatch.
     fn prepare_for(&mut self, list: &HostList, mesh: bool) -> bool {
-        let Some(p) = Self::direct_pipeline(self.pipeline as This, mesh) else {
+        let Some(p) = self.direct_pipeline(mesh) else {
             return false;
         };
         self.prepare_with(
@@ -6562,43 +6595,46 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return;
-        }
-        // The console's structure builder never runs (`crate::bvh`): reached only with its
-        // calls not hooked.
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_why_of(
-                self.pipeline as This,
-                "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
-            );
-            return;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            once!(
-                pipeline = format_args!("{:#x}", self.pipeline),
-                "dispatch: dropped, no host pipeline"
-            );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            {
-                my_counter_shard().failed(PrepPath::Direct, PrepFailure::Pipeline);
+        let p = match self.resolve_bound_pipeline() {
+            crate::pipeline::Resolved::Ready(p) => p,
+            crate::pipeline::Resolved::Skipped => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
                 crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots([x, y, z]);
+                return;
             }
-            return;
+            // The console's structure builder never runs (`crate::bvh`): reached only with its
+            // calls not hooked.
+            crate::pipeline::Resolved::Builder => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_why_of(
+                    self.pipeline as This,
+                    "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
+                );
+                return;
+            }
+            crate::pipeline::Resolved::Pending => {
+                once!(
+                    pipeline = format_args!("{:#x}", self.pipeline),
+                    "dispatch: dropped, no host pipeline"
+                );
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    my_counter_shard().failed(PrepPath::Direct, PrepFailure::Pipeline);
+                    crate::pipeline::note_drop(self.pipeline as This);
+                    self.list_dropped_roots([x, y, z]);
+                }
+                return;
+            }
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if p.stages.first().is_some_and(|s| crate::rt::should_skip_dispatch(&s.shader.hash)) {
+        if p.dispatch_skip_period >= 2 && crate::frame::current() % p.dispatch_skip_period != 0 {
             return;
         }
         if !self.bind(list, p, true) {
@@ -6607,7 +6643,9 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        if p.rr_observe != 0 {
+            self.observe_rr_dispatch(p);
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -6621,12 +6659,8 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        list.note_gpu_commands(|| {
-            p.stages.first().is_some_and(|stage| {
-                let shader = stage.translated();
-                !(shader.replaced || shader.stores || shader.stores_images)
-            })
-        });
+        let gpu_command_only = p.gpu_command_only;
+        list.note_gpu_commands(|| gpu_command_only);
         list.bump_indirect_epoch();
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
@@ -7553,17 +7587,18 @@ impl State {
         }
     }
 
+    #[cold]
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
         if !crate::rr::ready() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+        if p.rr_observe & 1 != 0 {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if p.rr_observe & 2 != 0
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
@@ -9640,7 +9675,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let draw = resolve_indexed(self.topology, || {
-            Self::direct_pipeline(self.pipeline as This, false).map(|p| (p, p.rects))
+            self.direct_pipeline(false).map(|p| (p, p.rects))
         });
         let prepared = match draw {
             IndexedDraw::Unavailable => None,
@@ -9725,19 +9760,31 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
     ) -> bool {
-        // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        }
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
-        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        // Skip before the argument clamp can mutate the indirect buffer.
+        let p = match self.resolve_bound_pipeline() {
+            crate::pipeline::Resolved::Ready(p) => p,
+            crate::pipeline::Resolved::Skipped => {
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_drop(self.pipeline as This);
+                return false;
+            }
+            crate::pipeline::Resolved::Builder => return false,
+            crate::pipeline::Resolved::Pending => {
+                if kind != DISPATCH && self.masked_out() {
+                    return true;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
+                    crate::pipeline::note_drop(self.pipeline as This);
+                }
+                return false;
+            }
+        };
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
             return true;
@@ -9750,14 +9797,6 @@ impl State {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
             why(what);
-        };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            #[cfg(feature = "diagnostics")]
-            {
-                my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
-                crate::pipeline::note_drop(self.pipeline as This);
-            }
-            return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -9842,8 +9881,8 @@ impl State {
         } else {
             None
         };
-        let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
-        let exempt = hash.and_then(crate::indirect::bounded)
+        let exempt = based
+            .and(p.indirect_bounded)
             .filter(|_| !water.is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -9903,12 +9942,13 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args_ref.buffer, offset), hash.unwrap_or_default())
+                let hash = p.stages.first().map_or("", |stage| stage.shader.hash.as_str());
+                crate::indirect::bound_split(list, (&args_ref.buffer, offset), hash)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
+                && p.indirect_guarded
                 && crate::indirect::guard_enabled()
-                && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()))
             {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
@@ -9990,7 +10030,8 @@ impl State {
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
         if exec_kind == DISPATCH
-            && p.stages.first().is_some_and(|s| crate::rt::should_skip_dispatch(&s.shader.hash))
+            && p.dispatch_skip_period >= 2
+            && crate::frame::current() % p.dispatch_skip_period != 0
         {
             return true;
         }
@@ -10014,11 +10055,11 @@ impl State {
             why("prepare failed");
             return false;
         }
-        if exec_kind == DISPATCH {
+        if exec_kind == DISPATCH && p.rr_observe != 0 {
             self.observe_rr_dispatch(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.stores) {
+        if matches!(kind, DISPATCH | MESH) || p.any_stage_stores {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
@@ -10101,9 +10142,9 @@ impl State {
 
 /// After a dispatch of `p`: the wait of the layer's own its program has, if
 /// any (`crate::barriers::Wait::after_dispatch`: the window cull's).
+#[inline(always)]
 fn order_after(list: &HostList, p: &HostPipeline) {
-    let Some(stage) = p.stages.first() else { return };
-    if let Some(wait) = crate::barriers::Wait::after_dispatch(&stage.shader.hash) {
+    if let Some(wait) = p.after_dispatch_wait {
         crate::barriers::wait(list, wait);
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!("window cull: dispatched; its writes ordered before later work"));

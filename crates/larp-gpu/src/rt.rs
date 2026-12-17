@@ -382,18 +382,28 @@ fn is_raytrace_vbuffer(hash: &str) -> bool {
     )
 }
 
-/// Whether the current compute dispatch should be skipped on this frame by an
-/// opt-in temporal RT stagger (`LARP_RT_PROBES_EVERY` / `LARP_RT_VBUF_EVERY`).
-pub(crate) fn should_skip_dispatch(hash: &str) -> bool {
+/// Precomputed temporal stagger period (`>= 2`) for compute shader `hash`
+/// under `LARP_RT_PROBES_EVERY` / `LARP_RT_VBUF_EVERY`, or `0` when never
+/// skipped. Cached once on `HostPipeline` so hot dispatch paths skip per-call
+/// string hashing and `OnceLock` checks.
+pub(crate) fn dispatch_skip_period(hash: &str) -> u64 {
     let pe = probes_every();
-    if pe >= 2 && is_screen_probes_trace(hash) && crate::frame::current() % pe != 0 {
-        return true;
+    if pe >= 2 && is_screen_probes_trace(hash) {
+        return pe;
     }
     let ve = vbuf_every();
-    if ve >= 2 && is_raytrace_vbuffer(hash) && crate::frame::current() % ve != 0 {
-        return true;
+    if ve >= 2 && is_raytrace_vbuffer(hash) {
+        return ve;
     }
-    false
+    0
+}
+
+/// Whether the current compute dispatch should be skipped on this frame by an
+/// opt-in temporal RT stagger (`LARP_RT_PROBES_EVERY` / `LARP_RT_VBUF_EVERY`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn should_skip_dispatch(hash: &str) -> bool {
+    let period = dispatch_skip_period(hash);
+    period >= 2 && crate::frame::current() % period != 0
 }
 
 /// `LARP_RT_CANDIDATE_CAP=N` (N >= 1, e.g. 6): opt-in RDNA 2 RT wave-divergence

@@ -842,6 +842,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
+#[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
@@ -906,6 +908,9 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Precomputed `LARP_SKIP_PIPELINES` match so draws/dispatches check 1 byte
+    /// instead of probing `OnceLock` + `Vec<String>` on every call.
+    skipped: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -934,6 +939,32 @@ pub(crate) fn bound(this: This) {
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
+    }
+}
+
+/// Single-dereference pipeline resolution for hot draw/dispatch/indirect paths.
+pub(crate) enum Resolved<'a> {
+    Ready(&'a host::HostPipeline),
+    Skipped,
+    Builder,
+    Pending,
+}
+
+#[inline(always)]
+pub(crate) fn resolve<'a>(this: This) -> Resolved<'a> {
+    if this.is_null() {
+        return Resolved::Pending;
+    }
+    let p = pipeline(this);
+    if p.skipped {
+        return Resolved::Skipped;
+    }
+    if p.builder {
+        return Resolved::Builder;
+    }
+    match make::ready(&p.host) {
+        Some(hp) => Resolved::Ready(hp),
+        None => Resolved::Pending,
     }
 }
 
@@ -1022,8 +1053,10 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+#[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    !this.is_null() && pipeline(this).skipped
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1109,6 +1142,7 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline: created");
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
+    let skipped = skipped_shader(&shaders).is_some();
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {
@@ -1127,6 +1161,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        skipped,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
