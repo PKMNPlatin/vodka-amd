@@ -1022,6 +1022,7 @@ impl TableSnapshot {
             let entries = &built.entries;
             let len = entries.len();
             self.entries.reserve(len);
+            let dst = self.entries.as_mut_ptr();
             for p in 0..len.min(6) {
                 prefetch(entries[p] & crate::tablefill::INDEX);
             }
@@ -1030,8 +1031,12 @@ impl TableSnapshot {
                     prefetch(entries[i + 6] & crate::tablefill::INDEX);
                 }
                 let k = entries[i] & crate::tablefill::INDEX;
-                self.entries.push(read(k));
+                let rec = read(k);
+                // SAFETY: `self.entries` reserved `len` slots, `i < len`, and `[u64; 4]` is `Copy`.
+                unsafe { dst.add(i).write(rec) };
             }
+            // SAFETY: every slot `0..len` was initialized above.
+            unsafe { self.entries.set_len(len) };
         } else {
             // A standing list only visits named or selected slots. Keep the
             // walk sparse even when one slot of a large table is owed, while
@@ -2497,6 +2502,46 @@ impl Seen {
             return None;
         }
         Some(self.ready_from_flags(list, f, kind, texture))
+    }
+
+    /// Combined `named` + `ready` check without knowing `texture` up front,
+    /// relying on the disjointness of `SEEN_TEXTURE` (only set by texture views
+    /// and views of nothing) vs buffer bits (`SEEN_OWNED_*`, `SEEN_OBJECT_READ`,
+    /// `SEEN_READ`, `SEEN_WRITE`). Used on standing/carried `State::stand`
+    /// entries to skip descriptor record loads and `stage::quick_with_slot`
+    /// whenever the staged slot is already live and ready in this host list.
+    #[inline(always)]
+    fn named_ready_any(&mut self, list: &HostList, n: usize, kind: ResourceType) -> Option<Lasts> {
+        let f = self.slot_flags(n);
+        if f & SEEN_NAMED == 0 {
+            return None;
+        }
+        if kind == ResourceType::Uav {
+            if f & SEEN_OWNED_WRITE != 0 {
+                return Some(Lasts::List);
+            }
+            if f & SEEN_WRITE != 0 && !self.refreshes_now(list) {
+                return Some(Lasts::Buffers);
+            }
+            None
+        } else {
+            if f & SEEN_OWNED_READ != 0 {
+                return Some(Lasts::List);
+            }
+            if f & SEEN_OBJECT_READ != 0 {
+                return Some(Lasts::Opening);
+            }
+            if kind == ResourceType::Srv && f & SEEN_TEXTURE != 0 {
+                if !self.textures_now(list) {
+                    return Some(Lasts::Textures);
+                }
+                return None;
+            }
+            if f & SEEN_READ != 0 && !self.refreshes_now(list) {
+                return Some(Lasts::Buffers);
+            }
+            None
+        }
     }
 
     /// Whether slot `n`'s view was made readable for a use of `kind` in
@@ -9061,6 +9106,7 @@ impl State {
             } else if n_entries >= 2 {
                 snapshot.entries.clear();
                 snapshot.entries.reserve(n_entries);
+                let dst = snapshot.entries.as_mut_ptr();
                 let entries = &built.entries;
                 if from_before {
                     same_bits.resize(n_entries.div_ceil(64), 0);
@@ -9094,8 +9140,11 @@ impl State {
                     } else {
                         crate::descriptor::stage::prefetch_slot(&rec);
                     }
-                    snapshot.entries.push(rec);
+                    // SAFETY: `snapshot.entries` reserved `n_entries`, `i < n_entries`, and `[u64; 4]` is `Copy`.
+                    unsafe { dst.add(i).write(rec) };
                 }
+                // SAFETY: every slot `0..n_entries` was written above.
+                unsafe { snapshot.entries.set_len(n_entries) };
                 transient_captured = true;
                 let entries = snapshot.entries.as_slice();
                 for p in 0..n_entries.min(3) {
@@ -9312,6 +9361,22 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
+            // Standing/carried staged slots (`Own::None`) with unchanged
+            // `stage::moved` and `live_serial` still point to the exact same
+            // staged view; check `Seen` directly before touching title RAM or
+            // `stage::quick_with_slot`.
+            if cfg!(not(feature = "diagnostics"))
+                && Own::of(e) == Own::None
+                && let Some(n) = crate::descriptor::stage::numbered(built.words[k as usize])
+                && let Some(lasts) = state.seen.named_ready_any(list, n, entry_kind(e))
+            {
+                count_view(Sight::Repeat);
+                built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                built.lasts_mask |= 1u8 << (lasts as u8);
+                built.owed -= 1;
+                built.owing[k as usize / 64] &= !(1 << (k % 64));
+                return Some(());
+            }
             let decoded = crate::descriptor::record_from_words(bind_record(captured, table, in_heap, i, k));
             if Own::of(e) == Own::Deferred {
                 // This entry still needs its descriptor. Reuse the other
@@ -9328,8 +9393,16 @@ impl State {
         };
         let has_found = !built.found.is_empty();
         let prefetch_owed = |seen: &Seen, built: &Built, next_k: u32| {
+            let next_i = usize::from(built.at[next_k as usize]).wrapping_sub(1);
+            if cfg!(not(feature = "diagnostics"))
+                && let Some(&next_e) = built.entries.get(next_i)
+                && Own::of(next_e) == Own::None
+                && let Some(n) = crate::descriptor::stage::numbered(built.words[next_k as usize])
+            {
+                seen.prefetch(n);
+                return;
+            }
             if let Some(entries) = captured {
-                let next_i = usize::from(built.at[next_k as usize]).wrapping_sub(1);
                 if let Some(words) = entries.get(next_i) {
                     crate::descriptor::stage::prefetch_slot(words);
                     if let Some(n) = crate::descriptor::stage::prefetch_kept(words) {

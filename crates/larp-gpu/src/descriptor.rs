@@ -1944,10 +1944,10 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// stores it reads the record before or after, never a mix.
 #[repr(align(64))]
 struct Stripe(std::sync::atomic::AtomicU64);
-// 512 × 64 B = 32 KiB (fits in L1D / 6% of Zen 3 L2 instead of thrashing the
-// entire 512 KiB L2 with 4096 × 128 B stripes), while mixing 27 slot bits so
-// unrelated descriptors and equal offsets across heaps rarely collide.
-const STRIPES: usize = 512;
+// 128 × 64 B = 8 KiB (25% of Zen 3's 32 KiB L1D, 4× smaller than 512 stripes
+// so descriptor scans leave L1D headroom for `State`/`Seen`/`Built`), while
+// keeping 128 cache-line-isolated writer stripes and mixing 28 slot bits.
+const STRIPES: usize = 128;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 // Low 16 bits count writers. Bit 16 asks the last writer to wake all
 // parked readers. Higher bits advance on each completed write.
@@ -1959,7 +1959,7 @@ const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 #[inline(always)]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     let slot = (handle >> 5) as usize;
-    &STRIPE[(slot ^ (slot >> 9) ^ (slot >> 18)) & (STRIPES - 1)].0
+    &STRIPE[(slot ^ (slot >> 7) ^ (slot >> 14) ^ (slot >> 21)) & (STRIPES - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
