@@ -13015,6 +13015,7 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
+    #[allow(dead_code)]
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
         {
@@ -13022,6 +13023,32 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+    }
+
+    /// Batched version of [`Self::stated`] for a whole barrier group
+    /// (`crate::barriers::title_groups`), acquiring `self.named` and
+    /// `self.entries` once per group instead of once per texture entry.
+    pub(crate) fn stated_batch(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        items: &[(usize, [u32; 6], u32, bool)],
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for &(at, _, _, written) in items {
+                let copy = &copies[at];
+                named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            }
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.reserve(items.len());
+        for &(at, sub, layout, _) in items {
+            entries.push((copies[at].clone(), sub, layout));
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in

@@ -1316,58 +1316,60 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
-            self.refused += 1;
-            return;
-        };
-        // A texture of the layer's own (an object at a loaded handle,
-        // `crate::resource::HostTexture::rest`): its uses move it.
-        if copy.rest().is_some() {
-            return;
-        }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let skip_copy_sync = no_copy_sync() && !copy.readback();
-        let [before, after] =
-            [0, 1].map(|i| side_with(r.layout[i], r.access[i], r.sync[i], depth_unordered, skip_copy_sync));
-        let host_resource = copy.texture.as_raw();
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy);
-                self.copies.len() - 1
+        let found = crate::resource::with_barrier_side(resource, |copy, twin, depth_unordered| {
+            // A texture of the layer's own (an object at a loaded handle,
+            // `crate::resource::HostTexture::rest`): its uses move it.
+            if copy.rest().is_some() {
+                return;
             }
-        };
-        let [from, to] = r.layout;
-        // Lazily materialize a depth texture's UAV colour twin only when an
-        // enhanced barrier actually enters or leaves UNORDERED_ACCESS.
-        let twin = if twin.is_some() {
-            twin
-        } else if depth_unordered && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS) {
-            crate::resource::ensure_twin(resource)
-        } else {
-            None
-        };
-        if let Some(twin) = twin {
-            let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
-            if emit_global {
-                // The shaders' unordered access is the twin's, a texture the
-                // entry does not name: its sync and access also as a global
-                // barrier when entering, leaving, or staying in a twin layout.
-                self.take(Global { sync: r.sync, access: r.access });
+            let skip_copy_sync = no_copy_sync() && !copy.readback();
+            let [before, after] =
+                [0, 1].map(|i| side_with(r.layout[i], r.access[i], r.sync[i], depth_unordered, skip_copy_sync));
+            let host_resource = copy.texture.as_raw();
+            let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
+                Some(at) => at,
+                None => {
+                    self.copies.push(copy.clone());
+                    self.copies.len() - 1
+                }
+            };
+            let [from, to] = r.layout;
+            // Lazily materialize a depth texture's UAV colour twin only when an
+            // enhanced barrier actually enters or leaves UNORDERED_ACCESS.
+            let lazy_twin;
+            let twin_ref = match twin {
+                Some(t) => Some(t),
+                None if depth_unordered && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS) => {
+                    lazy_twin = crate::resource::ensure_twin(resource);
+                    lazy_twin.as_ref()
+                }
+                None => None,
+            };
+            if let Some(twin) = twin_ref {
+                let (emit_global, copy_into) = twin_barrier_actions(from, to, r.flags);
+                if emit_global {
+                    // The shaders' unordered access is the twin's, a texture the
+                    // entry does not name: its sync and access also as a global
+                    // barrier when entering, leaving, or staying in a twin layout.
+                    self.take(Global { sync: r.sync, access: r.access });
+                }
+                if let Some(into_twin) = copy_into {
+                    self.twins.push((into_twin, at, twin.clone(), r.sub));
+                }
             }
-            if let Some(into_twin) = copy {
-                self.twins.push((into_twin, at, twin, r.sub));
-            }
-        }
-        self.textures.push(Texture {
-            sync: [before.2, after.2],
-            access: [before.1, after.1],
-            layout: [before.0, after.0],
-            resource: host_resource,
-            sub: r.sub,
-            flags: r.flags,
+            self.textures.push(Texture {
+                sync: [before.2, after.2],
+                access: [before.1, after.1],
+                layout: [before.0, after.0],
+                resource: host_resource,
+                sub: r.sub,
+                flags: r.flags,
+            });
+            self.says.push((at, written_layout(r.layout[1])));
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        if found.is_none() {
+            self.refused += 1;
+        }
     }
 
     fn keep(&mut self, g: Global) {
@@ -1940,9 +1942,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         let mut invalidates_twin = false;
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
-            invalidates_twin |= texture.discards_contents();
+        if !read.textures.is_empty() {
+            let mut batch: smallvec::SmallVec<[(usize, [u32; 6], u32, bool); 16]> =
+                smallvec::SmallVec::with_capacity(read.textures.len());
+            for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
+                batch.push((at, texture.sub, texture.layout[1], says));
+                invalidates_twin |= texture.discards_contents();
+            }
+            list.stated_batch(&read.copies, &batch);
         }
         if invalidates_twin {
             list.invalidate_twin_contents();

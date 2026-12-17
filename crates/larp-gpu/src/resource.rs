@@ -2231,6 +2231,29 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+/// Borrows a title texture's host copy, optional twin, and `depth_and_unordered`
+/// flag in one lookup without cloning `Arc<HostTexture>` or `Arc<Twin>` on the
+/// hot already-made path (`crate::barriers`).
+#[inline]
+pub(crate) fn with_barrier_side<R>(
+    this: This,
+    f: impl FnOnce(&std::sync::Arc<HostTexture>, Option<&std::sync::Arc<Twin>>, bool) -> R,
+) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let depth_unordered = r.desc.flags & 6 == 6;
+    if let Some((host, _)) = r.host.made.get() {
+        return Some(f(host, r.host.twin.get(), depth_unordered));
+    }
+    let (host, twin) = hosted(this, true)?;
+    Some(f(&host, twin.as_ref(), depth_unordered))
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {
