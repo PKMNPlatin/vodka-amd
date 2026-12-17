@@ -44,7 +44,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Default maximum queued calls before the title thread waits for room.
 /// Kept bounded (16 calls ≈ 8 submissions + signals, ~20-25% of one GTA VI
@@ -103,8 +103,29 @@ fn merge_on() -> bool {
 
 /// Maximum number of additional submissions / total lists merged into one host
 /// `ExecuteCommandLists` batch from calls already waiting in `LINE`.
-const MAX_MERGE_SUBS: usize = 6;
-const MAX_MERGE_LISTS: usize = 48;
+const MAX_MERGE_SUBS: usize = 8;
+const MAX_MERGE_LISTS: usize = 64;
+
+/// Opt-in `LARP_SUBMIT_BATCH_US` (microseconds, 0..=2000, default 0): when
+/// GPU-bound (`line.waiters == 0`), wait briefly on `GIVEN` for consecutive
+/// same-queue submissions to arrive so they coalesce into fewer host
+/// `ExecuteCommandLists` / `vkQueueSubmit` calls (cutting GPU ring gaps).
+fn batch_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        let us = std::env::var("LARP_SUBMIT_BATCH_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |n| n.min(2000));
+        if us > 0 {
+            tracing::info!(
+                batch_us = us,
+                "submit ahead: micro-batching same-queue submissions (LARP_SUBMIT_BATCH_US)"
+            );
+        }
+        us
+    })
+}
 
 /// A call queued for `larp-submit-ahead`.
 enum Work {
@@ -272,6 +293,10 @@ fn wait_all(why: Drain) {
         return;
     }
     line.waiters += 1;
+    // Wake the worker immediately if it is waiting in a micro-batch window.
+    if line.worker_sleeping {
+        GIVEN.notify_one();
+    }
     while line.done < target {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
@@ -300,6 +325,7 @@ fn worker() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let do_merge = merge_on();
+    let batch_window = Duration::from_micros(batch_us());
     let mut deferred_signals: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
     loop {
         deferred_signals.clear();
@@ -318,7 +344,27 @@ fn worker() {
                 && ahead.can_merge()
             {
                 let target_q = ahead.queue();
+                let batch_deadline = (!batch_window.is_zero()).then(|| Instant::now() + batch_window);
                 while (merged_subs as usize) < MAX_MERGE_SUBS && ahead.lists() < MAX_MERGE_LISTS {
+                    if let Some(deadline) = batch_deadline
+                        && line.waiters == 0
+                        && (line.queue.is_empty()
+                            || (line.queue.len() == 1
+                                && matches!(line.queue.front(), Some((Work::Signal { queue, .. }, _)) if *queue == target_q)))
+                    {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        line.worker_sleeping = true;
+                        let (guard, timeout) = GIVEN.wait_timeout(line, rem).unwrap_or_else(|e| e.into_inner());
+                        line = guard;
+                        line.worker_sleeping = false;
+                        if timeout.timed_out() || line.waiters > 0 {
+                            if line.queue.is_empty() {
+                                break;
+                            }
+                        }
+                    }
                     match line.queue.front() {
                         Some((Work::Lists(next), _))
                             if next.queue() == target_q
