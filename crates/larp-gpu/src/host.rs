@@ -582,10 +582,29 @@ pub(crate) fn now_ms() -> u64 {
 /// recording threads' samples), for an idle time of seconds.
 static COARSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Pre-packed `(frame << 32) | ((COARSE_MS / 100) & 0xffff_ffff)` updated on
+/// every [`tick`] (including every frame origin advance in `frame.rs`), so
+/// [`moment`] compiles to a single relaxed atomic load without a cross-module
+/// `FRAME` load or 64-bit `/ 100` division.
+static COARSE_MOMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Moves [`COARSE_MS`] to the clock (never back, whichever thread moves it
-/// last).
+/// last) and refreshes [`COARSE_MOMENT`].
 pub(crate) fn tick() {
-    COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
+    let cur = now_ms();
+    let ms = COARSE_MS.fetch_max(cur, Ordering::Relaxed).max(cur);
+    let packed = (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff);
+    COARSE_MOMENT.fetch_max(packed, Ordering::Relaxed);
+}
+
+#[cold]
+#[inline(never)]
+fn moment_cold() -> u64 {
+    let ms = match COARSE_MS.load(Ordering::Relaxed) {
+        0 => now_ms(),
+        ms => ms,
+    };
+    (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
 }
 
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
@@ -593,12 +612,13 @@ pub(crate) fn tick() {
 /// second since the start, by [`COARSE_MS`] (the clock itself until that is
 /// first moved). Host copies of title memory and host textures note when
 /// they were last used with it.
+#[inline(always)]
 pub(crate) fn moment() -> u64 {
-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
-        0 => now_ms(),
-        ms => ms,
-    };
-    (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
+    let m = COARSE_MOMENT.load(Ordering::Relaxed);
+    if m != 0 {
+        return m;
+    }
+    moment_cold()
 }
 
 /// A number no earlier call gave, never 0: what a container of the bind
@@ -613,6 +633,7 @@ pub(crate) fn fresh_id() -> u64 {
 /// Notes in `used` that it was used at this [`moment`]: stored only where
 /// that changes, so that threads binding the same object within a tenth of
 /// a second read its line and leave it shared.
+#[inline(always)]
 pub(crate) fn note_used(used: &std::sync::atomic::AtomicU64) {
     let now = moment();
     if used.load(Ordering::Relaxed) != now {
@@ -3331,6 +3352,7 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+#[inline(always)]
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -13375,6 +13397,7 @@ impl HostList {
     /// is, so the report reads the two alike; with nothing else noted, a
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
+    #[inline(always)]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
         if dred_on() {
             self.marker(what(), None);
@@ -13836,7 +13859,7 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        self.scratch_at(len, false, 256).map(|(_, gpu, data)| (gpu, data))
+        self.scratch_at(len, false, 256).map(|(_, gpu, _, data)| (gpu, data))
     }
 
     /// As [`Self::scratch`], for a view of the bytes: the buffer they are
@@ -13852,9 +13875,22 @@ impl HostList {
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, true, 256)?;
+        let (place, gpu, _, data) = self.scratch_at(len, true, 256)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
+    }
+
+    /// [`Self::scratch_view`], also returning the remaining bytes from `offset`
+    /// to the end of the backing scratch buffer so callers can plan direct CBV
+    /// reads without `AddRef` / `GetDesc` / `GetGPUVirtualAddress` / `Release`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scratch_view_sized(
+        &self,
+        len: u64,
+    ) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, u64, *mut u8)> {
+        let (place, gpu, remaining, data) = self.scratch_at(len, true, 256)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, gpu, remaining, data))
     }
 
     /// Compact 16-byte aligned scratch allocation for raw `u32` table lists
@@ -13863,15 +13899,21 @@ impl HostList {
     /// keeping a command list's tables in one chunk and avoiding cross-chunk copies.
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(words as u64 * 4, true, 16)?;
+        let (place, gpu, _, data) = self.scratch_at(words as u64 * 4, true, 16)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
 
     /// [`Self::scratch`]; with `place`, also the buffer, lent as
-    /// [`Self::scratch_view`] says, and the offset in it.
+    /// [`Self::scratch_view`] says, the offset in it, and the remaining bytes
+    /// to the end of the buffer.
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool, align: u64) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    fn scratch_at(
+        &self,
+        len: u64,
+        place: bool,
+        align: u64,
+    ) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, u64, *mut u8)> {
         // SAFETY: a buffer the list holds until its reset or release, which
         // a recording call that borrows the list does not see happen
         // ([`Self::scratch_view`]).
@@ -13883,13 +13925,14 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(align);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = scratch_buffer(host, len.next_multiple_of(256))?;
+            let alloc_len = len.next_multiple_of(256);
+            let (buffer, data) = scratch_buffer(host, alloc_len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let place = place.then(|| (lent(&buffer), 0));
             self.deferred().hold_upload(buffer, len);
-            return Some((place, gpu, data));
+            return Some((place, gpu, alloc_len, data));
         }
         // Align `s.used` up to `align` when a 256-byte allocation follows a 16-byte one.
         let mut at = s.used.next_multiple_of(align);
@@ -13911,9 +13954,10 @@ impl HostList {
             at = 0;
         }
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
+        let remaining = s.chunks[s.current].1 - at;
         s.used = at + len;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
-        Some((place, gpu + at, (data + at as usize) as *mut u8))
+        Some((place, gpu + at, remaining, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

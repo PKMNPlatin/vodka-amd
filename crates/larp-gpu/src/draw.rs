@@ -578,6 +578,11 @@ pub(crate) struct State {
     /// [`State::reset`] of an untouched spare state skips a second
     /// [`State::clear`].
     recycled_clean: bool,
+    /// Batched per-list draw/dispatch counters flushed to the calling thread's
+    /// `DrawCounterShard` every 64 draws or on list close/clear/drop, avoiding
+    /// per-draw Windows TLS lookups and atomic stores.
+    drawn_pending: u32,
+    dispatched_pending: u32,
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -1415,6 +1420,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_counters();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -1422,12 +1428,47 @@ impl Drop for State {
 }
 
 impl State {
+    #[inline(always)]
+    fn note_drawn(&mut self) {
+        self.drawn_pending += 1;
+        if self.drawn_pending >= 64 {
+            self.flush_counters();
+        }
+    }
+
+    #[inline(always)]
+    fn note_dispatched(&mut self) {
+        self.dispatched_pending += 1;
+        if self.dispatched_pending >= 64 {
+            self.flush_counters();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_counters(&mut self) {
+        let d = std::mem::take(&mut self.drawn_pending);
+        let c = std::mem::take(&mut self.dispatched_pending);
+        if d != 0 || c != 0 {
+            let slot = my_counter_shard();
+            if d != 0 {
+                slot.drawn
+                    .store(slot.drawn.load(Ordering::Relaxed).wrapping_add(u64::from(d)), Ordering::Relaxed);
+            }
+            if c != 0 {
+                slot.dispatched
+                    .store(slot.dispatched.load(Ordering::Relaxed).wrapping_add(u64::from(c)), Ordering::Relaxed);
+            }
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.flush_counters();
         self.mark_used();
         self.memo.clear();
         self.direct.clear();
@@ -2477,12 +2518,12 @@ fn inc_card_constants(idx: usize) {
     }
 }
 
-fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
+fn piece_constants<'l>(list: &'l HostList, address: u64, size: u32) -> Option<Constants<'l>> {
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
         inc_card_constants(10);
         return None;
     };
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+    let Some((buffer, offset, gpu, remaining, to)) = list.scratch_view_sized(u64::from(size)) else {
         inc_card_constants(11);
         return None;
     };
@@ -2492,15 +2533,26 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::Copied(buffer.to_owned(), offset))
+    Some(Constants::Scratch { buffer, offset, gpu, remaining, snapshot: true })
 }
 
 /// Where a draw reads the constants of a table's constant view
 /// ([`table_constants`]).
-enum Constants {
+enum Constants<'l> {
     /// In the heap view (`HostHeap::heap_view`), at this offset in units of
     /// 16 bytes: the card reads the fed heap's bytes where they are.
     InHeap(u32),
+    /// Lent slice of the list's scratch buffer (zero COM AddRef/Release,
+    /// `GetDesc`, or `GetGPUVirtualAddress` round-trips). `snapshot` is true
+    /// when bytes were already copied from a piece (`piece_constants`), false
+    /// when deferred-filled from title memory.
+    Scratch {
+        buffer: windows::core::InterfaceRef<'l, ID3D12Resource>,
+        offset: u64,
+        gpu: u64,
+        remaining: u64,
+        snapshot: bool,
+    },
     /// At this byte of a buffer of the host's, on 256 bytes with room for
     /// the view (`bool`: true if already in card memory, false if CPU-filled scratch).
     At(ID3D12Resource, u64, bool),
@@ -2538,14 +2590,14 @@ fn hold_fed_once(
     }
 }
 
-fn table_constants(
-    list: &HostList,
+fn table_constants<'l>(
+    list: &'l HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
     fed_held: &mut (u64, usize),
     address: u64,
     size: u32,
-) -> Lookup<Constants> {
+) -> Lookup<Constants<'l>> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     // Fed in the card's memory (`crate::heapfeed`): read where it is, at its
@@ -2668,13 +2720,13 @@ fn table_constants(
     if owned_status != crate::regions::OwnedStatus::None {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+    let Some((buffer, offset, gpu, remaining, to)) = list.scratch_view_sized(u64::from(size)) else {
         return Ok(None);
     };
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Ok(Some(Constants::At(buffer.to_owned(), offset, false)))
+    Ok(Some(Constants::Scratch { buffer, offset, gpu, remaining, snapshot: false }))
 }
 
 /// The most answers a [`DirectMemo`] holds in its overflow victim map: at one
@@ -2940,18 +2992,6 @@ fn my_counter_shard() -> &'static DrawCounterShard {
     });
     // SAFETY: `alloc_counter_shard` leaks a `'static` `DrawCounterShard`.
     unsafe { &*ptr }
-}
-
-#[inline(always)]
-fn inc_drawn() {
-    let slot = my_counter_shard();
-    slot.drawn.store(slot.drawn.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
-}
-
-#[inline(always)]
-fn inc_dispatched() {
-    let slot = my_counter_shard();
-    slot.dispatched.store(slot.dispatched.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
 }
 
 /// Draws run on the host so far.
@@ -4364,7 +4404,22 @@ impl State {
             kept_ptrs,
             kept_unk,
             recycled_clean,
+            drawn_pending,
+            dispatched_pending,
         } = self;
+        if *drawn_pending != 0 || *dispatched_pending != 0 {
+            let d = std::mem::take(drawn_pending);
+            let c = std::mem::take(dispatched_pending);
+            let slot = my_counter_shard();
+            if d != 0 {
+                slot.drawn
+                    .store(slot.drawn.load(Ordering::Relaxed).wrapping_add(u64::from(d)), Ordering::Relaxed);
+            }
+            if c != 0 {
+                slot.dispatched
+                    .store(slot.dispatched.load(Ordering::Relaxed).wrapping_add(u64::from(c)), Ordering::Relaxed);
+            }
+        }
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -4461,6 +4516,7 @@ impl State {
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
     /// before `list` is checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
+        self.flush_counters();
         if self.kept_list == list.id() && !self.kept_unk.is_empty() {
             list.keep_batch(&mut self.kept_unk);
         }
@@ -4789,37 +4845,42 @@ impl State {
         &mut self,
         list: &HostList,
         read_end: u32,
-        at: Constants,
+        at: Constants<'_>,
         address: u64,
         size: u32,
     ) -> Lookup<(u64, bool)> {
         use larp_shader::emit::{DirectPlan, DirectSource, direct_plan};
-        let (width, gpu, offset, source, snapshot) = match at {
+        let (remaining, gpu_at, source, snapshot) = match at {
             Constants::InHeap(units) => {
                 let Some((width, gpu)) = crate::heapfeed::card_buffer_gpu() else {
                     return Ok(None);
                 };
-                (width, gpu, u64::from(units) * 16, DirectSource::Heap, false)
+                let offset = u64::from(units) * 16;
+                (width.saturating_sub(offset), gpu + offset, DirectSource::Heap, false)
+            }
+            Constants::Scratch { gpu, remaining, snapshot, .. } => {
+                let source = if snapshot { DirectSource::Card } else { DirectSource::Cpu };
+                (remaining, gpu, source, snapshot)
             }
             Constants::At(buffer, offset, true) => {
                 // SAFETY: a live buffer.
                 let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
-                (width, gpu, offset, DirectSource::Card, false)
+                (width.saturating_sub(offset), gpu + offset, DirectSource::Card, false)
             }
             Constants::At(buffer, offset, false) => {
                 // SAFETY: a live buffer.
                 let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
-                (width, gpu, offset, DirectSource::Cpu, false)
+                (width.saturating_sub(offset), gpu + offset, DirectSource::Cpu, false)
             }
             Constants::Copied(buffer, offset) => {
                 // SAFETY: a live buffer.
                 let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
-                (width, gpu, offset, DirectSource::Card, true)
+                (width.saturating_sub(offset), gpu + offset, DirectSource::Card, true)
             }
         };
         let end = u64::from(read_end);
-        match direct_plan(source, width.saturating_sub(offset), size, read_end) {
-            DirectPlan::InPlace => Ok(Some((gpu + offset, snapshot))),
+        match direct_plan(source, remaining, size, read_end) {
+            DirectPlan::InPlace => Ok(Some((gpu_at, snapshot))),
             DirectPlan::Padded { copy, on_card: false } => {
                 once!("table constant view: its root SRV is read past what a list read in place, it is filled with zeros after");
                 let Some((gpu, to)) = list.scratch(end) else {
@@ -6836,7 +6897,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        inc_dispatched();
+        self.note_dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7657,7 +7718,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            inc_drawn();
+            self.note_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -9359,6 +9420,15 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
+                Ok(Some(Constants::Scratch { buffer, offset, .. })) => {
+                    let index = self.single(heap_key, host)?;
+                    // (With the room a constant buffer view of them had:
+                    // each source holds them on 256 bytes.)
+                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    count(constant_kind);
+                    count(constant_made_kind);
+                    constants(index)
+                }
                 Ok(Some(Constants::At(buffer, offset, _) | Constants::Copied(buffer, offset))) => {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
@@ -9711,7 +9781,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            inc_drawn();
+            self.note_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -9908,7 +9978,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            inc_drawn();
+            self.note_drawn();
         }
         let ran = prepared.is_some();
         self.queried(list, ran);
@@ -10306,9 +10376,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            inc_dispatched();
+            self.note_dispatched();
         } else {
-            inc_drawn();
+            self.note_drawn();
         }
         true
     }
