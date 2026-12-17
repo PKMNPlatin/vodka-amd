@@ -1100,10 +1100,10 @@ pub extern "win64" fn recomp_collect_crowd_vis_buckets(ctx: *mut u8, start: u32,
         let mut ent_arr = *(ctx.add(0x4d0) as *const *const *mut u8);
         #[cfg(target_arch = "x86_64")]
         {
-            // Keep outstanding prefetches <= 12 cache lines (6 entities × 2 lines)
-            // so we stay comfortably inside Zen 3's 22-entry L1D fill buffer
-            // instead of overflowing it and dropping prefetches.
-            const PREFETCH_AHEAD: usize = 6;
+            // Keep outstanding prefetches <= 16 cache lines (8 entities × 2 lines)
+            // so we stay inside Zen 3's 22-entry L1D fill buffer while giving
+            // L3/DRAM misses on +0x31 and +0xb4 extra latency hiding.
+            const PREFETCH_AHEAD: usize = 8;
             let prime = count.min(PREFETCH_AHEAD);
             for p in 0..prime {
                 let pe = (*ent_arr.add((start as usize) + p)).cast::<i8>();
@@ -1114,10 +1114,10 @@ pub extern "win64" fn recomp_collect_crowd_vis_buckets(ctx: *mut u8, start: u32,
         for step in 0..count {
             let idx = (start as usize) + step;
             #[cfg(target_arch = "x86_64")]
-            if step + 6 < count {
+            if step + 8 < count {
                 // Only prefetch the two filter-critical lines (+0x00/+0x31, +0x80/+0xb4)
-                // 6 entities ahead; +0xc8 is only read for entities passing all filters.
-                let next_ent = (*ent_arr.add(idx + 6)).cast::<i8>();
+                // 8 entities ahead; +0xc8 is only read for entities passing all filters.
+                let next_ent = (*ent_arr.add(idx + 8)).cast::<i8>();
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent);
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(next_ent.add(0x80));
             }
@@ -8846,16 +8846,26 @@ unsafe fn comp_find_extension_by_type_id_inner(container: *const u8, type_id: u3
         }
         let arr = *(container.add(0x08) as *const *const *mut u8);
 
+        // Fast-check index 0 before priming prefetches so 1-element lists and
+        // immediate hits skip the prime loop (36% of samples in Pass-3 perf).
+        let obj0 = *arr;
+        if *(obj0.add(0x10) as *const u32) == type_id {
+            return obj0;
+        }
+        if count == 1 {
+            return std::ptr::null_mut();
+        }
+
         #[cfg(target_arch = "x86_64")]
         {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            let prime = count.min(8);
-            for p in 0..prime {
+            let prime = count.min(5);
+            for p in 1..prime {
                 _mm_prefetch((*arr.add(p)).cast::<i8>(), _MM_HINT_T0);
             }
-            for i in 0..count {
-                if i + 8 < count {
-                    _mm_prefetch((*arr.add(i + 8)).cast::<i8>(), _MM_HINT_T0);
+            for i in 1..count {
+                if i + 4 < count {
+                    _mm_prefetch((*arr.add(i + 4)).cast::<i8>(), _MM_HINT_T0);
                 }
                 let obj = *arr.add(i);
                 if *(obj.add(0x10) as *const u32) == type_id {
@@ -8865,7 +8875,7 @@ unsafe fn comp_find_extension_by_type_id_inner(container: *const u8, type_id: u3
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            for i in 0..count {
+            for i in 1..count {
                 let obj = *arr.add(i);
                 if *(obj.add(0x10) as *const u32) == type_id {
                     return obj;
