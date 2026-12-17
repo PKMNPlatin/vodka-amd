@@ -13462,10 +13462,20 @@ impl HostList {
 
     /// Notes a pipeline the list binds (plain `&'static str` push with no
     /// cross-thread `Arc` refcount bouncing; callers deduplicate per list via
-    /// `State::noted_pipelines`).
+    /// `State::kept_ptrs`).
     pub(crate) fn used_pipeline(&self, name: &'static str) {
         self.mark_dirty(DIRTY_PIPELINES);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+    }
+
+    /// Flushes a batch of deduplicated pipeline names buffered on `draw::State`
+    /// under one lock acquisition at list close/cut.
+    pub(crate) fn used_pipelines_batch(&self, names: &mut Vec<&'static str>) {
+        if names.is_empty() {
+            return;
+        }
+        self.mark_dirty(DIRTY_PIPELINES);
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).extend(names.drain(..));
     }
 
     /// Notes a static layer pipeline label on the list.

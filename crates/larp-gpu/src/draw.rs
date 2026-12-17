@@ -577,6 +577,8 @@ pub(crate) struct State {
     kept_ptrs: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
+    /// Buffered deduplicated pipeline names flushed via `HostList::used_pipelines_batch`.
+    pending_pipelines: Vec<&'static str>,
     /// True only right after [`State::clear_for_recycle`], so the
     /// [`State::reset`] of an untouched spare state skips a second
     /// [`State::clear`].
@@ -3053,10 +3055,11 @@ fn table_constants<'l>(
 /// The most answers a [`DirectMemo`] holds in its overflow victim map: at one
 /// more it is emptied.
 const DIRECT_MEMO_MOST: usize = 1 << 12;
-/// 2-way set-associative cache in front of [`DirectMemo::at`]: 128 sets ×
-/// 2 ways × 32 B = 8 KiB (one 64-byte cache line per set), staying comfortably
-/// inside Zen 3's 32 KiB L1D alongside `Built`/`Seen`/`HostList`.
-const DIRECT_FAST_SETS: usize = 128;
+/// 2-way set-associative cache in front of [`DirectMemo::at`]: 256 sets ×
+/// 2 ways × 32 B = 16 KiB (one 64-byte cache line per set), doubling capacity
+/// to cut overflow spills into `DirectMemo::at` while keeping each lookup
+/// inside a single cache line.
+const DIRECT_FAST_SETS: usize = 256;
 /// Sentinel GPU virtual address encoding `None` inside 8 bytes (D3D12 GPU
 /// virtual addresses are never `u64::MAX`).
 const DIRECT_NONE_GPU: u64 = u64::MAX;
@@ -3185,6 +3188,22 @@ impl DirectMemo {
         }
         let &(gpu, made) = self.at.get(&key)?;
         if made == 0 || made == fills + 1 {
+            // Promote overflow hit back into the 2-way L1 fast set so subsequent
+            // draws with the same constant view hit without probing `self.at`.
+            if let Some(encoded) = encode_direct_made(made) {
+                let set = &mut self.fast[idx].0;
+                let evicted = set[1];
+                set[1] = set[0];
+                set[0] = DirectSlot {
+                    key,
+                    gpu: gpu.unwrap_or(DIRECT_NONE_GPU),
+                    made: encoded,
+                    epoch,
+                };
+                if evicted.epoch == epoch && evicted.key != key {
+                    self.at.insert(evicted.key, (evicted.decode_gpu(), evicted.made_u64()));
+                }
+            }
             Some((gpu, made != 0))
         } else {
             None
@@ -3657,12 +3676,20 @@ impl<T> Default for Picks<T> {
 /// per-frame CPU refresh range tracking in `published_batch.unowned`.
 trait PickCopy {
     fn is_only_held(&self) -> bool;
+    fn has_uploaded_obj(&self) -> bool {
+        false
+    }
 }
 
 impl PickCopy for crate::shadow::Shadow {
     #[inline(always)]
     fn is_only_held(&self) -> bool {
         self.only_held()
+    }
+
+    #[inline(always)]
+    fn has_uploaded_obj(&self) -> bool {
+        self.has_uploaded()
     }
 }
 
@@ -3758,13 +3785,18 @@ impl Endpoints {
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
+/// In release builds, `only_held` copies only need reference counting (`count`)
+/// since they are never CPU-refreshed by byte range — bypassing `Endpoints`
+/// `BTreeMap` churn on large fed-heap / streamed-geometry slabs.
 struct Span<T = crate::shadow::Shadow> {
     shadow: std::sync::Arc<T>,
     from: Endpoints,
     to: Endpoints,
     min_from: u64,
     max_to: u64,
+    count: u32,
     only_held: bool,
+    has_uploaded: bool,
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -3896,8 +3928,15 @@ impl<T: PickCopy> Picks<T> {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                let (from_removed, from_empty) = span.from.remove(*from);
-                let (to_removed, _) = span.to.remove(*to);
+                span.count = span.count.saturating_sub(1);
+                let track_endpoints = cfg!(any(test, feature = "diagnostics")) || !span.only_held;
+                let (from_removed, from_empty, to_removed) = if track_endpoints {
+                    let (fr, fe) = span.from.remove(*from);
+                    let (tr, _) = span.to.remove(*to);
+                    (fr, fe, tr)
+                } else {
+                    (false, span.count == 0, false)
+                };
                 if from_empty {
                     let only_held = span.only_held;
                     self.spans.remove(&key);
@@ -3908,7 +3947,7 @@ impl<T: PickCopy> Picks<T> {
                     } else {
                         self.unowned_keys.remove(&key);
                     }
-                } else {
+                } else if track_endpoints {
                     if from_removed && *from == span.min_from {
                         span.min_from = span.from.min();
                         self.published = None;
@@ -3943,24 +3982,28 @@ impl<T: PickCopy> Picks<T> {
         if let Some((shadow, from, to)) = &picked.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                span.from.insert(*from);
-                span.to.insert(*to);
-                if *from < span.min_from {
-                    span.min_from = *from;
-                    self.published = None;
-                    if !span.only_held {
-                        self.published_batch = None;
+                span.count = span.count.saturating_add(1);
+                if cfg!(any(test, feature = "diagnostics")) || !span.only_held {
+                    span.from.insert(*from);
+                    span.to.insert(*to);
+                    if *from < span.min_from {
+                        span.min_from = *from;
+                        self.published = None;
+                        if !span.only_held {
+                            self.published_batch = None;
+                        }
                     }
-                }
-                if *to > span.max_to {
-                    span.max_to = *to;
-                    self.published = None;
-                    if !span.only_held {
-                        self.published_batch = None;
+                    if *to > span.max_to {
+                        span.max_to = *to;
+                        self.published = None;
+                        if !span.only_held {
+                            self.published_batch = None;
+                        }
                     }
                 }
             } else {
                 let only_held = shadow.is_only_held();
+                let has_uploaded = shadow.has_uploaded_obj();
                 self.spans.insert(
                     key,
                     Span {
@@ -3969,7 +4012,9 @@ impl<T: PickCopy> Picks<T> {
                         to: Endpoints::new(*to),
                         min_from: *from,
                         max_to: *to,
+                        count: 1,
                         only_held,
+                        has_uploaded,
                     },
                 );
                 self.published = None;
@@ -4007,11 +4052,52 @@ impl<T: PickCopy> Picks<T> {
     }
 
     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
-    /// changed.
+    /// changed, and skipping `spans` / `published_owned` churn when a slot stays
+    /// on the same `only_held` copy in release builds.
     fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
         match (self.slots.get(&slot), now.as_ref()) {
             (None, None) => return,
             (Some(was), Some(next)) if was.same(next) => return,
+            (Some(was), Some(next)) => {
+                let same_span = match (&was.copy, &next.copy) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) if std::sync::Arc::ptr_eq(&a.0, &b.0) => {
+                        (a.1 == b.1 && a.2 == b.2)
+                            || (cfg!(not(any(test, feature = "diagnostics"))) && a.0.is_only_held())
+                    }
+                    _ => false,
+                };
+                if same_span {
+                    let old_entry = was.entry;
+                    let old_watch = was.watch;
+                    let next = now.unwrap();
+                    if old_entry != next.entry {
+                        if let Some(entry) = old_entry {
+                            self.by_entry.remove(&(entry, slot));
+                        }
+                        if let Some(entry) = next.entry {
+                            self.by_entry.insert((entry, slot));
+                        }
+                    }
+                    if old_watch != next.watch {
+                        if let HashEntry::Occupied(mut watch) = self.by_watch.entry(old_watch)
+                            && watch.get_mut().remove(slot)
+                        {
+                            watch.remove();
+                            self.unindex_watch(old_watch);
+                        }
+                        match self.by_watch.entry(next.watch) {
+                            HashEntry::Occupied(mut watch) => watch.get_mut().insert(slot),
+                            HashEntry::Vacant(watch) => {
+                                watch.insert(WatchSlots::new(slot));
+                                self.index_watch(next.watch);
+                            }
+                        }
+                    }
+                    self.slots.insert(slot, next);
+                    return;
+                }
+            }
             _ => {}
         }
         self.take(slot);
@@ -4071,7 +4157,9 @@ impl Picks<crate::shadow::Shadow> {
                 if span.only_held {
                     owned_bytes = owned_bytes.saturating_add(span.max_to.saturating_sub(span.min_from));
                     owned_keys.push(std::sync::Arc::as_ptr(&span.shadow) as usize);
-                    if let Some(obj) = span.shadow.uploaded_object() {
+                    if span.has_uploaded
+                        && let Some(obj) = span.shadow.uploaded_object()
+                    {
                         uploaded.push(std::sync::Arc::clone(obj));
                     }
                     owned.push(std::sync::Arc::clone(&span.shadow));
@@ -4573,7 +4661,7 @@ impl State {
             self.clear();
         }
         self.pipeline = pipeline as usize;
-        self.resolved_pipeline = (0, 0);
+        self.resolved_pipeline = Self::speculative_resolve(pipeline);
     }
 
     /// Marks this state used, so the next [`Self::reset`] runs a full
@@ -4604,7 +4692,7 @@ impl State {
         use crate::host::Reuse;
         self.mark_used();
         self.pipeline = pipeline as usize;
-        self.resolved_pipeline = (0, 0);
+        self.resolved_pipeline = Self::speculative_resolve(pipeline);
         self.heaps = [0; 2];
         // Invalidates card-copy snapshots in `self.direct` while preserving
         // host-list non-snapshot direct constant addresses across coalesced lists.
@@ -4735,6 +4823,7 @@ impl State {
             kept_list,
             kept_ptrs,
             kept_unk,
+            pending_pipelines,
             recycled_clean,
             drawn_pending,
             dispatched_pending,
@@ -4843,15 +4932,21 @@ impl State {
         *kept_list = 0;
         kept_ptrs.clear();
         kept_unk.reuse();
+        pending_pipelines.clear();
         *recycled_clean = false;
     }
 
-    /// Flushes buffered COM holds into `list`'s deferred holds under one lock
-    /// before `list` is checked for `untouched()` or closed.
+    /// Flushes buffered COM holds and pipeline notes into `list` under one lock
+    /// each before `list` is checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
         self.flush_counters();
-        if self.kept_list == list.id() && !self.kept_unk.is_empty() {
-            list.keep_batch(&mut self.kept_unk);
+        if self.kept_list == list.id() {
+            if !self.kept_unk.is_empty() {
+                list.keep_batch(&mut self.kept_unk);
+            }
+            if !self.pending_pipelines.is_empty() {
+                list.used_pipelines_batch(&mut self.pending_pipelines);
+            }
         }
     }
 
@@ -4935,11 +5030,33 @@ impl State {
         };
     }
 
+    #[inline(always)]
+    fn speculative_resolve(pipeline: This) -> (usize, usize) {
+        let p = pipeline as usize;
+        if p == 0 {
+            return (0, 0);
+        }
+        match crate::pipeline::peek_resolved(pipeline) {
+            Some(hp) => {
+                let hp_ptr = std::ptr::from_ref(hp) as usize;
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: `hp` is a valid pinned `&HostPipeline`; non-faulting hint.
+                unsafe {
+                    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    _mm_prefetch(hp_ptr as *const i8, _MM_HINT_T0);
+                    _mm_prefetch((hp_ptr + 64) as *const i8, _MM_HINT_T0);
+                }
+                (p, hp_ptr)
+            }
+            None => (0, 0),
+        }
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         let p = pipeline as usize;
         if self.pipeline != p {
             self.pipeline = p;
-            self.resolved_pipeline = (0, 0);
+            self.resolved_pipeline = Self::speculative_resolve(pipeline);
         }
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
@@ -6083,6 +6200,7 @@ impl State {
                 self.kept_list = list_id;
                 self.kept_ptrs.clear();
                 self.kept_unk.clear();
+                self.pending_pipelines.clear();
             }
             // Root signatures shared by consecutive PSOs are already held.
             let _ = self.keep_unk(list, root, p.root_unk.as_ref());
@@ -6095,6 +6213,7 @@ impl State {
                 self.kept_list = list_id;
                 self.kept_ptrs.clear();
                 self.kept_unk.clear();
+                self.pending_pipelines.clear();
             }
             // SAFETY: an open list and a live pipeline.
             let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
@@ -6124,7 +6243,11 @@ impl State {
             // The title may release the pipeline before it submits the list;
             // `kept_ptrs` also deduplicates `used_pipeline` notes for this list.
             if self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref()) {
-                list.used_pipeline(p.name);
+                if self.kept_list == list.id() {
+                    self.pending_pipelines.push(p.name);
+                } else {
+                    list.used_pipeline(p.name);
+                }
             }
         }
         // Hoist per-draw invariant view-heap, live-serial, and `Seen` epoch

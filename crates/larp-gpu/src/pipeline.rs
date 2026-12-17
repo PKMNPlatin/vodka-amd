@@ -968,6 +968,21 @@ pub(crate) fn resolve<'a>(this: This) -> Resolved<'a> {
     }
 }
 
+/// Non-blocking read-only resolution for speculative `SetPipelineState` caching:
+/// returns `Some(&HostPipeline)` only if the pipeline is neither skipped nor a
+/// builder and is already compiled, without queuing or triggering a build.
+#[inline(always)]
+pub(crate) fn peek_resolved<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if p.skipped || p.builder {
+        return None;
+    }
+    make::peek(&p.host)
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
