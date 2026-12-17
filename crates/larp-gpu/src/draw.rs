@@ -1650,6 +1650,186 @@ struct Built {
     found: Vec<u64>,
 }
 
+/// Cross-list shared cache of resolved persistent descriptor table words
+/// (`Described::Persistent(pid)` for `pid < SHARED_PERSISTENT_SLOTS`).
+///
+/// Only caches persistent tables whose every entry is cross-list safe:
+/// staged views (`Own::None`), `BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP` fed-heap
+/// offsets, null slots, or `View::Constant(0, 0)` (patched per list with
+/// `State::null_constants`). Any table with a list-private single slot
+/// (`Own::View`/`Own::Refused`/`Own::Deferred` or scratch/copied CBV) is
+/// excluded. Validated against `(heap, table, writes, moved, title_null)`
+/// while `State::live` is already active, pinning every staged slot.
+const SHARED_PERSISTENT_SLOTS: usize = 128;
+
+struct SharedPersistent {
+    heap: usize,
+    table: u64,
+    writes: u64,
+    moved: u64,
+    title_null: u32,
+    count: u32,
+    entries: Box<[u32]>,
+    words: Box<[u32]>,
+    at: Box<[u16]>,
+    bytes: Box<[u32]>,
+    bytes_has_hi: bool,
+    bytes_mask: [u64; 2],
+    owing: Box<[u64]>,
+    owed: u32,
+    lasts_mask: u8,
+    records: Box<[[u64; 4]]>,
+    null_cbv_slots: Box<[u32]>,
+    fed_sample: Option<(u64, u64)>,
+}
+
+impl SharedPersistent {
+    #[inline(always)]
+    fn matches(&self, heap: usize, table: u64, writes: u64, moved: u64, title_null: u32) -> bool {
+        self.heap == heap
+            && self.table == table
+            && self.writes == writes
+            && self.moved == moved
+            && self.title_null == title_null
+    }
+}
+
+#[repr(align(64))]
+struct SharedPersistentSlot(std::sync::RwLock<Option<std::sync::Arc<SharedPersistent>>>);
+
+static SHARED_PERSISTENT: [SharedPersistentSlot; SHARED_PERSISTENT_SLOTS] =
+    [const { SharedPersistentSlot(std::sync::RwLock::new(None)) }; SHARED_PERSISTENT_SLOTS];
+
+fn clear_shared_persistent() {
+    for slot in &SHARED_PERSISTENT {
+        *slot.0.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[inline]
+fn shared_persistent_get(
+    pid: u32,
+    heap: usize,
+    table: u64,
+    writes: u64,
+    moved: u64,
+    title_null: u32,
+) -> Option<std::sync::Arc<SharedPersistent>> {
+    let slot = SHARED_PERSISTENT.get(pid as usize)?;
+    let guard = slot.0.read().unwrap_or_else(|e| e.into_inner());
+    let shared = guard.as_ref()?;
+    shared.matches(heap, table, writes, moved, title_null).then(|| std::sync::Arc::clone(shared))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shared_persistent_publish(
+    pid: u32,
+    heap: usize,
+    table: u64,
+    writes: u64,
+    moved: u64,
+    title_null: u32,
+    built: &Built,
+    records: &[[u64; 4]],
+) {
+    let Some(slot) = SHARED_PERSISTENT.get(pid as usize) else {
+        return;
+    };
+    if records.len() != built.entries.len()
+        || crate::tablefill::writes(pid) != writes
+        || crate::descriptor::stage::moved() != moved
+    {
+        return;
+    }
+    let mut entries = Vec::with_capacity(built.entries.len());
+    let mut owing = vec![0u64; built.words.len().div_ceil(64)];
+    let mut owed = 0u32;
+    let mut lasts_mask = 0u8;
+    let mut null_cbv_slots = Vec::new();
+    let mut uses_fed = false;
+    let mut fed_sample: Option<(u64, u64)> = None;
+    for (i, &e) in built.entries.iter().enumerate() {
+        let k = e & crate::tablefill::INDEX;
+        let Some(&w) = built.words.get(k as usize) else {
+            return;
+        };
+        match Own::of(e) {
+            Own::None => {
+                if w == title_null {
+                    entries.push(e & !OWED);
+                    lasts_mask |= 1u8 << (Lasts::of(e) as u8);
+                } else if crate::descriptor::stage::numbered(w).is_some() {
+                    // Consuming lists have not yet validated this staged slot
+                    // against their own `Seen` / `HostList`; mark owed so
+                    // `State::stand` runs `work()` only for entries their stage reads.
+                    entries.push(e | OWED);
+                    owing[k as usize / 64] |= 1u64 << (k % 64);
+                    owed += 1;
+                    lasts_mask |= 1u8 << (Lasts::of(e) as u8);
+                } else {
+                    return;
+                }
+            }
+            Own::Place => {
+                if (w & larp_shader::emit::BYTES_IN_HEAP) != 0 {
+                    uses_fed = true;
+                    if fed_sample.is_none()
+                        && let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(records[i])
+                        && let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r)
+                    {
+                        fed_sample = Some((at, u64::from(len)));
+                    }
+                    entries.push(e & !OWED);
+                    lasts_mask |= 1u8 << (Lasts::List as u8);
+                } else if (w & larp_shader::emit::CONSTANTS_IN_HEAP) != 0 {
+                    uses_fed = true;
+                    if fed_sample.is_none()
+                        && let Some(DecodedRecord::Constant(at, len)) = crate::descriptor::record_from_words(records[i])
+                    {
+                        fed_sample = Some((at, u64::from(len)));
+                    }
+                    entries.push(e & !OWED);
+                    lasts_mask |= 1u8 << (Lasts::List as u8);
+                } else if matches!(
+                    crate::descriptor::record_from_words(records[i]),
+                    Some(DecodedRecord::Constant(at, len)) if at == 0 || len == 0
+                ) {
+                    null_cbv_slots.push(k);
+                    entries.push(e & !OWED);
+                    lasts_mask |= 1u8 << (Lasts::List as u8);
+                } else {
+                    return;
+                }
+            }
+            Own::View | Own::Refused | Own::Deferred => return,
+        }
+    }
+    if uses_fed && fed_sample.is_none() {
+        return;
+    }
+    let shared = std::sync::Arc::new(SharedPersistent {
+        heap,
+        table,
+        writes,
+        moved,
+        title_null,
+        count: built.count,
+        entries: entries.into_boxed_slice(),
+        words: built.words.clone().into_boxed_slice(),
+        at: built.at.clone().into_boxed_slice(),
+        bytes: built.bytes.clone().into_boxed_slice(),
+        bytes_has_hi: built.bytes_has_hi,
+        bytes_mask: built.bytes_mask,
+        owing: owing.into_boxed_slice(),
+        owed,
+        lasts_mask,
+        records: records.to_vec().into_boxed_slice(),
+        null_cbv_slots: null_cbv_slots.into_boxed_slice(),
+        fed_sample,
+    });
+    *slot.0.write().unwrap_or_else(|e| e.into_inner()) = Some(shared);
+}
+
 /// The counts a list's entries were walked under ([`Built`]):
 /// `stage::moved`, and [`Seen`]'s of the bits of buffer views, of texture
 /// views and of buffer objects' views emptied.
@@ -3815,6 +3995,7 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
 
 /// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
 fn forget_heap_at(host_ptr: usize) {
+    clear_shared_persistent();
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s.
     let gone = HEAP_PICKS
@@ -9125,7 +9306,7 @@ impl State {
         // The unlocked fast-path count could have changed while waiting
         // for the last rewrite. Pair the count with the records under the
         // same guard. A later rewrite invalidates this list at its next bind.
-        let (guard, writes) = match described {
+        let (mut guard, writes) = match described {
             Described::Persistent(i) => (crate::list::table_reading(i), tablefill::writes(i)),
             _ => (None, 0),
         };
@@ -9135,33 +9316,85 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
-        let prior = !stands && std::mem::take(&mut built.prior);
-        let count = if stands {
-            built.count
-        } else {
-            built.made = false;
-            if prior {
-                std::mem::swap(&mut built.entries, &mut built.before);
-                std::mem::swap(&mut built.bytes, &mut built.before_bytes);
-            }
-            built.entries.clear();
-            built.clear_bytes();
-            tablefill::entries(described, &mut built.entries)?
-        };
         let persistent = matches!(described, Described::Persistent(_));
-        if persistent {
-            let all = !stands || built.counts.moved != now.moved || cfg!(feature = "diagnostics");
-            snapshot.capture_with_prefetch(built, all, built.counts.dirty_mask(now), reads, halves, read, |k| {
-                if k < in_heap {
-                    crate::descriptor::prefetch_record(table + u64::from(k) * 32);
+        let mut used_shared = false;
+        if !stands
+            && cfg!(not(feature = "diagnostics"))
+            && staged_here
+            && halves.is_empty()
+            && let Described::Persistent(pid) = described
+            && let Some(shared) = shared_persistent_get(pid, heap_key, table, writes, now.moved, host.title_null())
+        {
+            let fed_ok = match shared.fed_sample {
+                Some((at, len)) => match crate::heapfeed::copy_holding(at, len) {
+                    Some(copy) => {
+                        hold_fed_once(&mut self.fed_held, list, copy, at, len, Who::TableSrv);
+                        true
+                    }
+                    None => false,
+                },
+                None => true,
+            };
+            if fed_ok {
+                drop(guard.take());
+                built.made = false;
+                built.entries.clear();
+                built.entries.extend_from_slice(&shared.entries);
+                built.words.clear();
+                built.words.extend_from_slice(&shared.words);
+                if !shared.null_cbv_slots.is_empty() {
+                    let null_cbv = self.null_constants(heap_key, host)?;
+                    for &k in shared.null_cbv_slots.iter() {
+                        built.words[k as usize] = null_cbv;
+                    }
                 }
-            });
+                built.at.clear();
+                built.at.extend_from_slice(&shared.at);
+                built.bytes.clear();
+                built.bytes.extend_from_slice(&shared.bytes);
+                built.bytes_has_hi = shared.bytes_has_hi;
+                built.bytes_mask = shared.bytes_mask;
+                built.owing.clear();
+                built.owing.extend_from_slice(&shared.owing);
+                built.owed = shared.owed;
+                built.lasts_mask = shared.lasts_mask;
+                built.found.clear();
+                snapshot.entries.clear();
+                snapshot.entries.extend_from_slice(&shared.records);
+                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                (built.part, built.list, built.live, built.heap, built.writes) =
+                    (self.part, list.id(), self.live.serial(), heap_key, writes);
+                (built.counts, built.count, built.layout, built.made) = (now, shared.count, 0, true);
+                used_shared = true;
+            }
         }
-        // No driver calls, staging, residency waits or scratch uploads under
-        // the rewrite lock. Live still protects the staged slots we resolve.
-        drop(guard);
         let mut transient_captured = false;
-        if !stands {
+        if !used_shared {
+            let prior = !stands && std::mem::take(&mut built.prior);
+            let count = if stands {
+                built.count
+            } else {
+                built.made = false;
+                if prior {
+                    std::mem::swap(&mut built.entries, &mut built.before);
+                    std::mem::swap(&mut built.bytes, &mut built.before_bytes);
+                }
+                built.entries.clear();
+                built.clear_bytes();
+                tablefill::entries(described, &mut built.entries)?
+            };
+            if persistent {
+                let all = !stands || built.counts.moved != now.moved || cfg!(feature = "diagnostics");
+                snapshot.capture_with_prefetch(built, all, built.counts.dirty_mask(now), reads, halves, read, |k| {
+                    if k < in_heap {
+                        crate::descriptor::prefetch_record(table + u64::from(k) * 32);
+                    }
+                });
+            }
+            // No driver calls, staging, residency waits or scratch uploads under
+            // the rewrite lock. Live still protects the staged slots we resolve.
+            drop(guard.take());
+            if !stands {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -9373,18 +9606,34 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
-            tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
-            tablefill::add(N::Entries, built.entries.len() as u64);
-            tablefill::add(N::Bytes, built.bytes.len() as u64);
-            if !from_before {
-                return Some(());
+                tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
+                tablefill::add(N::Entries, built.entries.len() as u64);
+                tablefill::add(N::Bytes, built.bytes.len() as u64);
+                if cfg!(not(feature = "diagnostics"))
+                    && staged_here
+                    && let Described::Persistent(pid) = described
+                {
+                    shared_persistent_publish(
+                        pid,
+                        heap_key,
+                        table,
+                        writes,
+                        now.moved,
+                        host.title_null(),
+                        built,
+                        &snapshot.entries,
+                    );
+                }
+                if !from_before {
+                    return Some(());
+                }
+                tablefill::add(N::Carries, 1);
+                tablefill::add(N::Carried, carried);
+                tablefill::add(N::CarriesInPlace, u64::from(!changed));
+                // (The work owed by the carried entries this stage reads: below,
+                // as a standing list's; not that of the entries found anew,
+                // whose work this build did.)
             }
-            tablefill::add(N::Carries, 1);
-            tablefill::add(N::Carried, carried);
-            tablefill::add(N::CarriesInPlace, u64::from(!changed));
-            // (The work owed by the carried entries this stage reads: below,
-            // as a standing list's; not that of the entries found anew,
-            // whose work this build did.)
         }
         let captured = (persistent || transient_captured).then_some(snapshot.entries.as_slice());
         if built.counts.moved != now.moved {
@@ -9470,7 +9719,7 @@ impl State {
         // Nothing owed by any entry: nothing to read.
         if built.owed == 0 {
             built.found.clear();
-            if stands {
+            if stands || used_shared {
                 tablefill::add(N::Found, 1);
                 tablefill::add(N::Skipped, 1);
             }
@@ -9592,7 +9841,7 @@ impl State {
             // Earlier recorded draws must keep the old list of words.
             (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
         }
-        if !stands {
+        if !stands && !used_shared {
             // (A list just built: not a bind of a standing list.)
         } else if worked == 0 {
             tablefill::add(N::Found, 1);
@@ -9696,8 +9945,15 @@ impl State {
             if let Some(taken) = stage::find_with_quick(&r, Some(&qs), &self.live)
                 && taken.index() == word
             {
+                #[cfg(feature = "diagnostics")]
+                let why = taken.why();
+                #[cfg(not(feature = "diagnostics"))]
+                let why = 0;
                 return Ok(match readable(list, kind, taken.view(), Some(&taken), !self.stage_no_stores)? {
-                    Some(steady) if was_named => {
+                    Some(steady) if (was_named || cfg!(not(feature = "diagnostics"))) && why == 0 => {
+                        if !was_named {
+                            self.seen.mark_named(n);
+                        }
                         self.seen.made_ready(list, n, steady);
                         Some(steady.lasts())
                     }

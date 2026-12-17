@@ -27,7 +27,7 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "replay")]
@@ -389,7 +389,7 @@ fn persistent() -> Option<&'static Persistent> {
 
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
-    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Acquire))
 }
 
 /// The device is about to write the view descriptors `[dst, dst + len)`
@@ -428,7 +428,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
+            p.writes[t.index as usize].fetch_add(1, Release);
         }
     }
 }
