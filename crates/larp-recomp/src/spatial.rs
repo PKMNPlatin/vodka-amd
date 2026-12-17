@@ -4374,6 +4374,210 @@ extern "win64" fn recomp_occl_rasterize_binned_triangles(
     }
 }
 
+// ============================================================================
+// OCCL_RasterizeSmallBinnedTriangles (+0x52836e0, 1,287 B)
+// ============================================================================
+//
+// Small-triangle sibling of `OCCL_RasterizeBinnedTriangles` (`+0x5283bf0`):
+// rasterizes every triangle in a tile's small-tri bin (<= 4x4 quads = 8x8
+// sub-pixels) into the 32x24-quad (`3072 f32`) tile Z-buffer with `vmaxps`.
+//
+// Why the original is slow (`0.06%` total CPU, 1,287 B pure leaf):
+// - Unrolls all 4 rows x 2 half-passes simultaneously, exceeding 16 YMM
+//   registers and spilling/reloading 8 YMM vectors on the stack EVERY triangle.
+// - Unconditionally evaluates and loads/stores all 4 rows x 2 halves (8 YMM
+//   read-modify-writes = 256 B) even for tiny 1x1 or 2x1 quad triangles.
+// - No prefetching of upcoming 64-byte `OcclTri` structs.
+//
+// Optimizations (100% bit-exact):
+// - Splits into two 2-quad half-passes (cols 0..1, and cols 2..3 only when
+//   `tri_max_x + 0.5 > cx + 2.0`), keeping all vectors in <= 14 YMM registers
+//   with ZERO stack spills.
+// - Clamps active rows `n_rows in 0..=4` conservatively from `tri_max_y + 1.5 - cy`
+//   with a >= 0.5-quad margin, skipping completely out-of-AABB rows.
+// - Prefetches upcoming 64-byte `OcclTri` structs 2 triangles ahead.
+
+pub const OCCL_RASTERIZE_SMALL_BINNED_TRIS_RVA: usize = 0x528_36e0;
+pub(crate) const OCCL_RASTERIZE_SMALL_BINNED_TRIS_PROLOGUE: &[u8] = &[
+    0x56, 0x48, 0x81, 0xec, 0xd0, 0x01, 0x00, 0x00, 0xc5, 0x78, 0x29, 0xbc,
+    0x24, 0xc0, 0x01, 0x00, 0x00, 0xc5, 0x78, 0x29, 0xb4, 0x24, 0xb0, 0x01,
+];
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn occl_raster_small_half_avx2(
+    base_256: core::arch::x86_64::__m256,
+    neg_a_256: core::arch::x86_64::__m256,
+    step_cols: core::arch::x86_64::__m256,
+    lhs0_init: core::arch::x86_64::__m128,
+    lhs1_init: core::arch::x86_64::__m128,
+    lhs2_init: core::arch::x86_64::__m128,
+    lhsz_init: core::arch::x86_64::__m128,
+    neg_b: core::arch::x86_64::__m128,
+    n_rows: usize,
+    dst_base: *mut f32,
+) {
+    use core::arch::x86_64::*;
+
+    let v = _mm256_fmadd_ps(neg_a_256, step_cols, base_256);
+    let e0 = _mm256_shuffle_ps::<0x00>(v, v);
+    let e1 = _mm256_shuffle_ps::<0x55>(v, v);
+    let e2 = _mm256_shuffle_ps::<0xaa>(v, v);
+    let ez = _mm256_shuffle_ps::<0xff>(v, v);
+
+    let mut l0 = _mm256_set_m128(lhs0_init, lhs0_init);
+    let mut l1 = _mm256_set_m128(lhs1_init, lhs1_init);
+    let mut l2 = _mm256_set_m128(lhs2_init, lhs2_init);
+    let mut lz = _mm256_set_m128(lhsz_init, lhsz_init);
+
+    let s0 = _mm256_broadcastss_ps(neg_b);
+    let s1 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(neg_b, neg_b));
+    let s2 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(neg_b, neg_b));
+    let sz = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xff>(neg_b, neg_b));
+
+    let mut r = 0usize;
+    while r < n_rows {
+        unsafe {
+            let m0 = _mm256_cmp_ps::<_CMP_LT_OS>(l0, e0);
+            let m1 = _mm256_cmp_ps::<_CMP_LT_OS>(l1, e1);
+            let m2 = _mm256_cmp_ps::<_CMP_LT_OS>(l2, e2);
+            let mask = _mm256_and_ps(_mm256_and_ps(m0, m1), m2);
+            let zval = _mm256_and_ps(mask, _mm256_sub_ps(ez, lz));
+            let p = dst_base.add(r * 128);
+            let old = _mm256_loadu_ps(p);
+            _mm256_storeu_ps(p, _mm256_max_ps(old, zval));
+        }
+        l0 = _mm256_add_ps(l0, s0);
+        l1 = _mm256_add_ps(l1, s1);
+        l2 = _mm256_add_ps(l2, s2);
+        lz = _mm256_add_ps(lz, sz);
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn occl_rasterize_small_binned_tris_avx2(
+    indices: *const u16,
+    count: u32,
+    tris: *const u8,
+    zbuf: *mut f32,
+    tile_origin: *const [f32; 4],
+) {
+    use core::arch::x86_64::*;
+
+    if count == 0 {
+        return;
+    }
+    let (tx, ty) = unsafe { ((*tile_origin)[0], (*tile_origin)[1]) };
+    let origin_lo = _mm_setr_ps(tx, tx, ty, ty);
+    let origin_hi = _mm_add_ps(origin_lo, _mm_setr_ps(28.0, 28.0, 20.0, 20.0));
+    let x_sub = _mm_setr_ps(0.0, 0.5, 0.0, 0.5);
+    let y_sub = _mm_setr_ps(0.0, 0.0, 0.5, 0.5);
+    let sign_mask = _mm_set1_ps(-0.0f32);
+    let step_01 = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+    let step_23 = _mm256_setr_ps(2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0);
+
+    let n = count as usize;
+    let mut i = 0usize;
+    while i < n {
+        unsafe {
+            if i + 2 < n {
+                let pf_idx = usize::from(*indices.add(i + 2));
+                _mm_prefetch(tris.add(pf_idx << 6) as *const i8, _MM_HINT_T0);
+            }
+            let tri_idx = usize::from(*indices.add(i));
+            let tri = tris.add(tri_idx << 6) as *const f32;
+
+            let bbox = _mm_loadu_ps(tri.add(12));
+            let clamped = _mm_min_ps(_mm_max_ps(bbox, origin_lo), origin_hi);
+            let qxy = _mm_cvttps_epi32(_mm_sub_ps(clamped, origin_lo));
+            let qx = _mm_cvtsi128_si32(qxy) as isize;
+            let qy = _mm_extract_epi32::<2>(qxy) as isize;
+
+            let cx = _mm_cvtss_f32(clamped);
+            let cy = _mm_cvtss_f32(_mm_shuffle_ps::<0xaa>(clamped, clamped));
+            let max_x = _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(bbox, bbox));
+            let max_y = _mm_cvtss_f32(_mm_shuffle_ps::<0xff>(bbox, bbox));
+
+            if max_y + 0.5 <= cy {
+                i += 1;
+                continue;
+            }
+            let n_rows = _mm_cvttss_si32(_mm_min_ss(
+                _mm_max_ss(_mm_set_ss(max_y + 1.5 - cy), _mm_set_ss(1.0)),
+                _mm_set_ss(4.0),
+            )) as usize;
+
+            let c_vec = _mm_loadu_ps(tri);
+            let b_vec = _mm_loadu_ps(tri.add(4));
+            let a_vec = _mm_loadu_ps(tri.add(8));
+            let neg_a = _mm_xor_ps(a_vec, sign_mask);
+            let neg_b = _mm_xor_ps(b_vec, sign_mask);
+
+            // Exact sub-pixel edge/z offsets: `-((b * y_sub) - (a * x_sub))`.
+            let b0 = _mm_shuffle_ps::<0x00>(b_vec, b_vec);
+            let b1 = _mm_shuffle_ps::<0x55>(b_vec, b_vec);
+            let b2 = _mm_shuffle_ps::<0xaa>(b_vec, b_vec);
+            let bz = _mm_shuffle_ps::<0xff>(b_vec, b_vec);
+            let a0 = _mm_shuffle_ps::<0x00>(a_vec, a_vec);
+            let a1 = _mm_shuffle_ps::<0x55>(a_vec, a_vec);
+            let a2 = _mm_shuffle_ps::<0xaa>(a_vec, a_vec);
+            let az = _mm_shuffle_ps::<0xff>(a_vec, a_vec);
+
+            let lhs0 = _mm_xor_ps(_mm_fnmadd_ps(a0, x_sub, _mm_mul_ps(b0, y_sub)), sign_mask);
+            let lhs1 = _mm_xor_ps(_mm_fnmadd_ps(a1, x_sub, _mm_mul_ps(b1, y_sub)), sign_mask);
+            let lhs2 = _mm_xor_ps(_mm_fnmadd_ps(a2, x_sub, _mm_mul_ps(b2, y_sub)), sign_mask);
+            let lhsz = _mm_xor_ps(_mm_fnmadd_ps(az, x_sub, _mm_mul_ps(bz, y_sub)), sign_mask);
+
+            let cx_4 = _mm_shuffle_ps::<0x00>(clamped, clamped);
+            let cy_4 = _mm_shuffle_ps::<0xaa>(clamped, clamped);
+            let base = _mm_fnmadd_ps(cx_4, a_vec, _mm_fmadd_ps(b_vec, cy_4, c_vec));
+            let base_256 = _mm256_set_m128(base, base);
+            let neg_a_256 = _mm256_set_m128(neg_a, neg_a);
+
+            let dst = zbuf.offset(qy * 128 + qx * 4);
+            occl_raster_small_half_avx2(base_256, neg_a_256, step_01, lhs0, lhs1, lhs2, lhsz, neg_b, n_rows, dst);
+            if max_x + 0.5 > cx + 2.0 {
+                occl_raster_small_half_avx2(
+                    base_256,
+                    neg_a_256,
+                    step_23,
+                    lhs0,
+                    lhs1,
+                    lhs2,
+                    lhsz,
+                    neg_b,
+                    n_rows,
+                    dst.add(8),
+                );
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Replacement for `OCCL_RasterizeSmallBinnedTriangles` (`+0x52836e0`, 1,287 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "win64" fn recomp_occl_rasterize_small_binned_triangles(
+    indices: *const u16,
+    count: u32,
+    tris: *const u8,
+    zbuf: *mut f32,
+    tile_origin: *const [f32; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        occl_rasterize_small_binned_tris_avx2(indices, count, tris, zbuf, tile_origin);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (indices, count, tris, zbuf, tile_origin);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // `JOB_WorkStealEntityVFuncLoop` (`+0x4eea9a0`, 205 B, 0.153% CPU).
 // ----------------------------------------------------------------------------
@@ -8875,6 +9079,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_occl_rasterize_binned_triangles as *const () as usize,
         },
         FunctionTarget {
+            name: "OCCL_RasterizeSmallBinnedTriangles",
+            offset: OCCL_RASTERIZE_SMALL_BINNED_TRIS_RVA,
+            prologue: OCCL_RASTERIZE_SMALL_BINNED_TRIS_PROLOGUE,
+            replacement: recomp_occl_rasterize_small_binned_triangles as *const () as usize,
+        },
+        FunctionTarget {
             name: "JOB_WorkStealEntityVFuncLoop",
             offset: JOB_WORK_STEAL_ENTITY_VFUNC_RVA,
             prologue: JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE,
@@ -11787,6 +11997,173 @@ mod tests {
                 );
             }
             assert!(untouched.iter().all(|&v| v.to_bits() == 1.0f32.to_bits()));
+        }
+    }
+
+    #[test]
+    fn occl_rasterize_small_binned_triangles_matches_scalar_reference() {
+        // Exact instruction-for-instruction scalar translation of `+0x52836e0`.
+        fn reference_small_raster(
+            indices: &[u16],
+            tris: &[[[f32; 4]; 4]],
+            zbuf: &mut [f32; 3072],
+            tile_origin: [f32; 4],
+        ) {
+            let tx = tile_origin[0];
+            let ty = tile_origin[1];
+            let x_sub = [0.0f32, 0.5, 0.0, 0.5];
+            let y_sub = [0.0f32, 0.0, 0.5, 0.5];
+
+            for &idx in indices {
+                let tri = &tris[idx as usize];
+                let c = tri[0];
+                let b = tri[1];
+                let a = tri[2];
+                let bbox = tri[3];
+
+                let cx = bbox[0].max(tx).min(tx + 28.0);
+                let cy = bbox[2].max(ty).min(ty + 20.0);
+                let qx = (cx - tx).trunc() as usize;
+                let qy = (cy - ty).trunc() as usize;
+
+                let mut sub = [[0.0f32; 4]; 4];
+                for k in 0..4 {
+                    for s in 0..4 {
+                        sub[k][s] = (-a[k]).mul_add(x_sub[s], b[k] * y_sub[s]);
+                    }
+                }
+                let mut base = [0.0f32; 4];
+                for k in 0..4 {
+                    base[k] = (-a[k]).mul_add(cx, b[k].mul_add(cy, c[k]));
+                }
+                let base_off = qy * 128 + qx * 4;
+                for r in 0..4usize {
+                    for q in 0..4usize {
+                        let mut rhs = [0.0f32; 4];
+                        for k in 0..4 {
+                            rhs[k] = (-a[k]).mul_add(q as f32, base[k]);
+                        }
+                        for s in 0..4 {
+                            let mut lhs = [0.0f32; 4];
+                            for k in 0..4 {
+                                lhs[k] = if r == 0 {
+                                    -sub[k][s]
+                                } else {
+                                    let mut v = (-b[k]) - sub[k][s];
+                                    for _ in 1..r {
+                                        v += -b[k];
+                                    }
+                                    v
+                                };
+                            }
+                            let inside = lhs[0] < rhs[0] && lhs[1] < rhs[1] && lhs[2] < rhs[2];
+                            let z = if inside {
+                                if r == 0 {
+                                    rhs[3] + sub[3][s]
+                                } else {
+                                    rhs[3] - lhs[3]
+                                }
+                            } else {
+                                0.0f32
+                            };
+                            let dst = base_off + r * 128 + q * 4 + s;
+                            let old = zbuf[dst];
+                            zbuf[dst] = if old > z { old } else { z };
+                        }
+                    }
+                }
+            }
+        }
+
+        fn make_small_tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> Option<[[f32; 4]; 4]> {
+            let area2 = (v0[0] - v1[0]) * (v2[1] - v0[1]) - (v0[1] - v1[1]) * (v2[0] - v0[0]);
+            if !(area2 > 1e-4) {
+                return None;
+            }
+            let ex = [v0[0] - v1[0], v1[0] - v2[0], v2[0] - v0[0], 0.0];
+            let ey = [v0[1] - v1[1], v1[1] - v2[1], v2[1] - v0[1], 0.0];
+            let vx = [v0[0], v1[0], v2[0], 0.0];
+            let vy = [v0[1], v1[1], v2[1], 0.0];
+            let inv_area = 1.0 / area2;
+            let dz_dx = ((v1[2] - v0[2]) * (v2[1] - v0[1]) - (v2[2] - v0[2]) * (v1[1] - v0[1])) * inv_area;
+            let dz_dy = ((v2[2] - v0[2]) * (v1[0] - v0[0]) - (v1[2] - v0[2]) * (v2[0] - v0[0])) * inv_area;
+            let z_const = v0[2] - dz_dx * v0[0] - dz_dy * v0[1];
+            let mut r0 = [0.0f32; 4];
+            let mut r1 = [0.0f32; 4];
+            let mut r2 = [0.0f32; 4];
+            for k in 0..3 {
+                r0[k] = ey[k] * vx[k] - ex[k] * vy[k];
+                r1[k] = ex[k];
+                r2[k] = ey[k];
+            }
+            r0[3] = z_const;
+            r1[3] = -dz_dy;
+            r2[3] = dz_dx;
+            let min_x = v0[0].min(v1[0]).min(v2[0]).floor();
+            let max_x = v0[0].max(v1[0]).max(v2[0]);
+            let min_y = v0[1].min(v1[1]).min(v2[1]).floor();
+            let max_y = v0[1].max(v1[1]).max(v2[1]);
+            Some([r0, r1, r2, [min_x, max_x, min_y, max_y]])
+        }
+
+        let mut seed = 0x5283_6e00_cafe_babe_u64;
+        let mut next_f = |lo: f32, hi: f32| -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            lo + (hi - lo) * u
+        };
+
+        let tile_origins = [
+            [0.0f32, 0.0, 0.0, 0.0],
+            [32.0, 0.0, 32.0, 32.0],
+            [0.0, 24.0, 0.0, 0.0],
+            [64.0, 48.0, 64.0, 64.0],
+        ];
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let mut total_modified = 0usize;
+            for origin in tile_origins {
+                let mut tris = Vec::new();
+                while tris.len() < 500 {
+                    let cx = origin[0] + next_f(-1.0, 32.0);
+                    let cy = origin[1] + next_f(-1.0, 24.0);
+                    let span = next_f(0.2, 3.8);
+                    let v0 = [cx + next_f(0.0, span), cy + next_f(0.0, span), next_f(1.05, 50.0)];
+                    let v1 = [cx + next_f(0.0, span), cy + next_f(0.0, span), next_f(1.05, 50.0)];
+                    let v2 = [cx + next_f(0.0, span), cy + next_f(0.0, span), next_f(1.05, 50.0)];
+                    if let Some(t) = make_small_tri(v0, v1, v2).or_else(|| make_small_tri(v0, v2, v1)) {
+                        tris.push(t);
+                    }
+                }
+                let indices: Vec<u16> = (0..tris.len() as u16).rev().collect();
+                let mut ref_z = [1.0f32; 3072];
+                let mut avx_z = [1.0f32; 3072];
+                reference_small_raster(&indices, &tris, &mut ref_z, origin);
+                unsafe {
+                    occl_rasterize_small_binned_tris_avx2(
+                        indices.as_ptr(),
+                        indices.len() as u32,
+                        tris.as_ptr().cast(),
+                        avx_z.as_mut_ptr(),
+                        &origin,
+                    );
+                }
+                for (k, (&a, &b)) in ref_z.iter().zip(avx_z.iter()).enumerate() {
+                    if a != 1.0 {
+                        total_modified += 1;
+                    }
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "small tile origin {origin:?} pixel {k}: ref={a} ({:#x}) vs avx={b} ({:#x})",
+                        a.to_bits(),
+                        b.to_bits()
+                    );
+                }
+            }
+            assert!(total_modified > 1000, "too few rasterized small-tri pixels: {total_modified}");
         }
     }
 }
