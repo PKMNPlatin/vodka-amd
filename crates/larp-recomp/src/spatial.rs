@@ -4578,6 +4578,501 @@ extern "win64" fn recomp_occl_rasterize_small_binned_triangles(
     }
 }
 
+// ============================================================================
+// OCCL_CollectVisibleOccluders (+0x55d33e0, 2,168 B)
+// ============================================================================
+//
+// Pure-leaf batched frustum-cull + screen-area-ranked top-512 occluder collector
+// called by the occlusion rasterizer (`+0x4834933`).
+//
+// Why the original is slow (`0.05%` total CPU, 0 calls, 60 spills):
+// - Reloads `m0_xy` (`0x10(%rsp)`) and `m1_xy` (`0x140(%rsp)`) from the stack
+//   on EVERY single occluder box in the inner loop.
+// - Has zero software prefetching on the 64-byte box array (`21.3%` stalled on
+//   loading the next box's `zmax` at `+0x18`).
+// - Keeps the full ZW projection, perspective divide, camera-inside override,
+//   and 512-entry linear eviction scan inline inside the inner loop, blowing
+//   register pressure (60 spills).
+//
+// Optimizations (100% bit-exact):
+// - Keeps `m0_xy..m3_xy` permanently resident in YMM registers across the entire
+//   inner cull loop (zero stack reloads per culled box) and prefetches 2 boxes ahead.
+// - Outlines the passing-XY path (ZW cull + screen area + top-512 insert) so the
+//   hot reject loop stays tiny with zero YMM spills.
+// - Vectorizes the 512-entry min-area rescan with 8-wide AVX2 while preserving
+//   exact tie-breaking semantics.
+
+pub const OCCL_COLLECT_VISIBLE_OCCLUDERS_RVA: usize = 0x55d_33e0;
+pub(crate) const OCCL_COLLECT_VISIBLE_OCCLUDERS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0x08, 0x02, 0x00, 0x00, 0xc5, 0x78, 0x29, 0xbc, 0x24,
+];
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+struct OcclCollectPrepared {
+    m0_zw: core::arch::x86_64::__m256,
+    m1_zw: core::arch::x86_64::__m256,
+    m2_zw: core::arch::x86_64::__m256,
+    m3_zw: core::arch::x86_64::__m256,
+    cam_pos: core::arch::x86_64::__m128,
+    screen_dims: core::arch::x86_64::__m128,
+    scr_w: core::arch::x86_64::__m128,
+    scr_h: core::arch::x86_64::__m128,
+    scr_area: core::arch::x86_64::__m128,
+    z_scale: core::arch::x86_64::__m128,
+    z_near_thresh: core::arch::x86_64::__m128,
+    min_area: core::arch::x86_64::__m128,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn occl_col_xy_avx2(m: core::arch::x86_64::__m128) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::*;
+    let p = _mm_shuffle_ps::<0x50>(m, m);
+    _mm256_castpd_ps(_mm256_permute4x64_pd::<0x50>(_mm256_castps_pd(_mm256_castps128_ps256(p))))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn occl_col_zw_avx2(m: core::arch::x86_64::__m128) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::*;
+    let p = _mm_shuffle_ps::<0xfa>(m, m);
+    _mm256_castpd_ps(_mm256_permute4x64_pd::<0x50>(_mm256_castps_pd(_mm256_castps128_ps256(p))))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn occl_test_zw_planes_avx2(
+    prep: &OcclCollectPrepared,
+    x_pat: core::arch::x86_64::__m256,
+    y_pat: core::arch::x86_64::__m256,
+    z0_8: core::arch::x86_64::__m256,
+    z1_8: core::arch::x86_64::__m256,
+    xy_z0: core::arch::x86_64::__m256,
+    xy_z1: core::arch::x86_64::__m256,
+) -> Option<(
+    core::arch::x86_64::__m128,
+    core::arch::x86_64::__m128,
+    core::arch::x86_64::__m128,
+    core::arch::x86_64::__m128,
+)> {
+    use core::arch::x86_64::*;
+    let zero = _mm_setzero_ps();
+    let zw0 = _mm256_fmadd_ps(
+        prep.m0_zw,
+        x_pat,
+        _mm256_fmadd_ps(prep.m1_zw, y_pat, _mm256_fmadd_ps(prep.m2_zw, z0_8, prep.m3_zw)),
+    );
+    let zw1 = _mm256_fmadd_ps(
+        prep.m0_zw,
+        x_pat,
+        _mm256_fmadd_ps(prep.m1_zw, y_pat, _mm256_fmadd_ps(prep.m2_zw, z1_8, prep.m3_zw)),
+    );
+    let cz0 = _mm256_castps256_ps128(zw0);
+    let cz1 = _mm256_castps256_ps128(zw1);
+    if _mm_movemask_ps(_mm_and_ps(_mm_cmple_ps(cz0, zero), _mm_cmple_ps(cz1, zero))) == 0xF {
+        return None;
+    }
+    let cw0 = _mm256_extractf128_ps::<1>(zw0);
+    let cw1 = _mm256_extractf128_ps::<1>(zw1);
+    let cy0 = _mm256_extractf128_ps::<1>(xy_z0);
+    let cy1 = _mm256_extractf128_ps::<1>(xy_z1);
+    if _mm_movemask_ps(_mm_and_ps(
+        _mm_cmplt_ps(_mm_mul_ps(prep.scr_h, cw0), cy0),
+        _mm_cmplt_ps(_mm_mul_ps(prep.scr_h, cw1), cy1),
+    )) == 0xF
+    {
+        return None;
+    }
+    let cx0 = _mm256_castps256_ps128(xy_z0);
+    let cx1 = _mm256_castps256_ps128(xy_z1);
+    if _mm_movemask_ps(_mm_and_ps(
+        _mm_cmplt_ps(_mm_mul_ps(prep.scr_w, cw0), cx0),
+        _mm_cmplt_ps(_mm_mul_ps(prep.scr_w, cw1), cx1),
+    )) == 0xF
+    {
+        return None;
+    }
+    Some((cz0, cz1, cw0, cw1))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn occl_collect_accept_box_avx2(
+    prep: &OcclCollectPrepared,
+    box_ptr: *const u8,
+    bmin: core::arch::x86_64::__m128,
+    bmax: core::arch::x86_64::__m128,
+    x_pat: core::arch::x86_64::__m256,
+    y_pat: core::arch::x86_64::__m256,
+    z0_8: core::arch::x86_64::__m256,
+    z1_8: core::arch::x86_64::__m256,
+    xy_z0: core::arch::x86_64::__m256,
+    xy_z1: core::arch::x86_64::__m256,
+    out_boxes: *mut u8,
+    out_flags: *mut u8,
+    out_keys: *mut u32,
+    count: &mut u32,
+    min_slot_area: &mut f32,
+    min_slot_idx: &mut u32,
+) {
+    use core::arch::x86_64::*;
+
+    let Some((cz0, cz1, cw0, cw1)) = (unsafe { occl_test_zw_planes_avx2(prep, x_pat, y_pat, z0_8, z1_8, xy_z0, xy_z1) }) else {
+        return;
+    };
+
+    let zero = _mm_setzero_ps();
+    let sign_mask = _mm_set1_ps(-0.0f32);
+    let one = _mm_set1_ps(1.0f32);
+
+    let zs0 = _mm_mul_ps(cz0, prep.z_scale);
+    let zs1 = _mm_mul_ps(cz1, prep.z_scale);
+    let z_min4 = _mm_min_ps(zs0, zs1);
+    let z_max4 = _mm_max_ps(zs0, zs1);
+
+    let w0_pos = _mm_movemask_ps(_mm_cmplt_ps(_mm_xor_ps(cw0, sign_mask), cw0)) == 0xF;
+    let w1_pos = _mm_movemask_ps(_mm_cmplt_ps(zero, cw1)) == 0xF;
+
+    let (scr_min, scr_max) = if w0_pos && w1_pos {
+        let r0 = _mm_rcp_ps(cw0);
+        let inv_w0 = _mm_fnmadd_ps(_mm_fmsub_ps(r0, cw0, one), r0, r0);
+        let r1 = _mm_rcp_ps(cw1);
+        let inv_w1 = _mm_fnmadd_ps(_mm_fmsub_ps(r1, cw1, one), r1, r1);
+
+        let cx0 = _mm256_castps256_ps128(xy_z0);
+        let cy0 = _mm256_extractf128_ps::<1>(xy_z0);
+        let cx1 = _mm256_castps256_ps128(xy_z1);
+        let cy1 = _mm256_extractf128_ps::<1>(xy_z1);
+
+        let px0 = _mm_mul_ps(cx0, inv_w0);
+        let py0 = _mm_mul_ps(cy0, inv_w0);
+        let px1 = _mm_mul_ps(cx1, inv_w1);
+        let py1 = _mm_mul_ps(cy1, inv_w1);
+
+        let min_x = _mm_min_ps(px0, px1);
+        let min_y = _mm_min_ps(py0, py1);
+        let max_x = _mm_max_ps(px0, px1);
+        let max_y = _mm_max_ps(py0, py1);
+
+        // Exact 4-lane horizontal min/max for [x, y, z, z].
+        let hmin4 = |v: __m128| -> __m128 {
+            let a = _mm_min_ps(v, _mm_shuffle_ps::<0x4e>(v, v));
+            _mm_min_ps(a, _mm_shuffle_ps::<0xb1>(a, a))
+        };
+        let hmax4 = |v: __m128| -> __m128 {
+            let a = _mm_max_ps(v, _mm_shuffle_ps::<0x4e>(v, v));
+            _mm_max_ps(a, _mm_shuffle_ps::<0xb1>(a, a))
+        };
+        let smin_xy = _mm_unpacklo_ps(hmin4(min_x), hmin4(min_y));
+        let smin_zz = hmin4(z_min4);
+        let smax_xy = _mm_unpacklo_ps(hmax4(max_x), hmax4(max_y));
+        let smax_zz = hmax4(z_max4);
+        (
+            _mm_movelh_ps(smin_xy, smin_zz),
+            _mm_movelh_ps(smax_xy, smax_zz),
+        )
+    } else {
+        let a_min = _mm_min_ps(z_min4, _mm_shuffle_ps::<0x4e>(z_min4, z_min4));
+        let hz_min = _mm_min_ps(a_min, _mm_shuffle_ps::<0xb1>(a_min, a_min));
+        let a_max = _mm_max_ps(z_max4, _mm_shuffle_ps::<0x4e>(z_max4, z_max4));
+        let hz_max = _mm_max_ps(a_max, _mm_shuffle_ps::<0xb1>(a_max, a_max));
+        (
+            _mm_blend_ps::<0x4>(zero, hz_min),
+            _mm_blend_ps::<0xb>(hz_max, prep.screen_dims),
+        )
+    };
+
+    let clamp_lo = _mm_setr_ps(0.0, 0.0, -100.0, 0.0);
+    let c_max = _mm_min_ps(_mm_max_ps(scr_max, clamp_lo), prep.screen_dims);
+    let c_min = _mm_min_ps(_mm_max_ps(scr_min, clamp_lo), prep.screen_dims);
+    let diff = _mm_sub_ps(c_max, c_min);
+    let area_raw = _mm_mul_ps(_mm_shuffle_ps::<0x00>(diff, diff), _mm_shuffle_ps::<0x55>(diff, diff));
+    let z_ok = _mm_shuffle_ps::<0xaa>(_mm_cmplt_ps(zero, c_max), _mm_cmplt_ps(zero, c_max));
+
+    let cam_in = _mm_and_ps(_mm_cmplt_ps(prep.cam_pos, bmax), _mm_cmplt_ps(bmin, prep.cam_pos));
+    let cam_all = _mm_and_ps(
+        _mm_and_ps(_mm_shuffle_ps::<0x00>(cam_in, cam_in), _mm_shuffle_ps::<0x55>(cam_in, cam_in)),
+        _mm_shuffle_ps::<0xaa>(cam_in, cam_in),
+    );
+    let area_v = _mm_blendv_ps(area_raw, prep.scr_area, cam_all);
+    let area_ok = _mm_cmplt_ps(prep.min_area, area_v);
+    if _mm_testz_ps(area_ok, z_ok) != 0 {
+        return;
+    }
+
+    let area_f = _mm_cvtss_f32(area_v);
+    let area_u32 = _mm_cvtsi128_si32(_mm_cvttps_epi32(area_v)) as u32;
+    let cmin_z = _mm_shuffle_ps::<0xaa>(c_min, c_min);
+    // Exact match to `vcmpnleps z_near_thresh, cmin_z; vtestps; sete` (`1` iff `cmin_z <= z_near_thresh`).
+    let flag = u8::from(_mm_movemask_ps(_mm_cmp_ps::<_CMP_NLE_US>(cmin_z, prep.z_near_thresh)) == 0);
+
+    unsafe {
+        if *count < 512 {
+            let idx = *count;
+            if *min_slot_area > area_f {
+                *min_slot_area = area_f;
+                *min_slot_idx = idx;
+            }
+            out_flags.add(idx as usize).write(flag);
+            let b0 = _mm256_loadu_ps(box_ptr as *const f32);
+            let b1 = _mm256_loadu_ps(box_ptr.add(32) as *const f32);
+            let dst = out_boxes.add((idx as usize) << 6) as *mut f32;
+            _mm256_storeu_ps(dst, b0);
+            _mm256_storeu_ps(dst.add(8), b1);
+            out_keys.add(idx as usize).write((area_u32 << 16) | idx);
+            *count = idx + 1;
+        } else {
+            if *min_slot_area > area_f {
+                return;
+            }
+            let idx = *min_slot_idx;
+            out_flags.add(idx as usize).write(flag);
+            let b0 = _mm256_loadu_ps(box_ptr as *const f32);
+            let b1 = _mm256_loadu_ps(box_ptr.add(32) as *const f32);
+            let dst = out_boxes.add((idx as usize) << 6) as *mut f32;
+            _mm256_storeu_ps(dst, b0);
+            _mm256_storeu_ps(dst.add(8), b1);
+            out_keys.add(idx as usize).write((area_u32 << 16) | idx);
+
+            // 8-wide AVX2 min-area rescan matching exact `vucomiss` strict-greater tie-breaking.
+            let mut cur_min = area_f;
+            let mut cur_idx = idx;
+            let mut v_cur = _mm256_set1_ps(cur_min);
+            let mut k = 0usize;
+            while k < 512 {
+                let keys8 = _mm256_loadu_si256(out_keys.add(k) as *const __m256i);
+                let areas8 = _mm256_cvtepi32_ps(_mm256_srli_epi32::<16>(keys8));
+                let lt = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(areas8, v_cur)) as u32;
+                if lt != 0 {
+                    for lane in 0..8usize {
+                        if (lt >> lane) & 1 != 0 {
+                            let val = (out_keys.add(k + lane).read() >> 16) as f32;
+                            if cur_min > val {
+                                cur_min = val;
+                                cur_idx = (k + lane) as u32;
+                            }
+                        }
+                    }
+                    v_cur = _mm256_set1_ps(cur_min);
+                }
+                k += 8;
+            }
+            *min_slot_area = cur_min;
+            *min_slot_idx = cur_idx;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn occl_collect_visible_occluders_avx2(
+    ctx: *const u8,
+    buckets: *const u8,
+    out_boxes: *mut u8,
+    out_flags: *mut u8,
+    bucket_count: usize,
+    min_area_ptr: *const [f32; 4],
+    out_keys: *mut u32,
+) -> i32 {
+    use core::arch::x86_64::*;
+
+    if bucket_count == 0 {
+        return 0;
+    }
+
+    unsafe {
+        let m0 = _mm_loadu_ps(ctx as *const f32);
+        let m1 = _mm_loadu_ps(ctx.add(0x10) as *const f32);
+        let m2 = _mm_loadu_ps(ctx.add(0x20) as *const f32);
+        let m3 = _mm_loadu_ps(ctx.add(0x30) as *const f32);
+        let cam_pos = _mm_loadu_ps(ctx.add(0x40) as *const f32);
+        let screen_dims = _mm_loadu_ps(ctx.add(0x60) as *const f32);
+
+        let m0_xy = occl_col_xy_avx2(m0);
+        let m1_xy = occl_col_xy_avx2(m1);
+        let m2_xy = occl_col_xy_avx2(m2);
+        let m3_xy = occl_col_xy_avx2(m3);
+
+        let scr_w = _mm_shuffle_ps::<0x00>(screen_dims, screen_dims);
+        let scr_h = _mm_shuffle_ps::<0x55>(screen_dims, screen_dims);
+        let z_scale = _mm_shuffle_ps::<0xff>(screen_dims, screen_dims);
+        let scr_area = _mm_mul_ps(scr_w, scr_h);
+        let z_near_thresh = _mm_mul_ps(z_scale, _mm_set1_ps(5.0f32));
+
+        let prep = OcclCollectPrepared {
+            m0_zw: occl_col_zw_avx2(m0),
+            m1_zw: occl_col_zw_avx2(m1),
+            m2_zw: occl_col_zw_avx2(m2),
+            m3_zw: occl_col_zw_avx2(m3),
+            cam_pos,
+            screen_dims,
+            scr_w,
+            scr_h,
+            scr_area,
+            z_scale,
+            z_near_thresh,
+            min_area: _mm_loadu_ps(min_area_ptr.cast()),
+        };
+
+        let zero = _mm_setzero_ps();
+        let mut count = 0u32;
+        let mut min_slot_area = f32::MAX;
+        let mut min_slot_idx = 0u32;
+
+        for bi in 0..bucket_count {
+            let bucket = buckets.add(bi << 6);
+            let bmin = _mm_loadu_ps(bucket.add(0x20) as *const f32);
+            let bmax = _mm_loadu_ps(bucket.add(0x30) as *const f32);
+
+            let y_pair = _mm_shuffle_ps::<0x55>(bmin, bmax);
+            let x_pair = _mm_shuffle_ps::<0x00>(bmin, bmax);
+            let x_alt = _mm_shuffle_ps::<0xd8>(x_pair, x_pair);
+            let y_pat = _mm256_set_m128(y_pair, y_pair);
+            let x_pat = _mm256_set_m128(x_alt, x_alt);
+            let z0_8 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(bmin, bmin));
+            let z1_8 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(bmax, bmax));
+
+            let xy_z0 = _mm256_fmadd_ps(
+                m0_xy,
+                x_pat,
+                _mm256_fmadd_ps(m1_xy, y_pat, _mm256_fmadd_ps(m2_xy, z0_8, m3_xy)),
+            );
+            let xy_z1 = _mm256_fmadd_ps(
+                m0_xy,
+                x_pat,
+                _mm256_fmadd_ps(m1_xy, y_pat, _mm256_fmadd_ps(m2_xy, z1_8, m3_xy)),
+            );
+
+            if _mm_movemask_ps(_mm_and_ps(
+                _mm_cmple_ps(_mm256_castps256_ps128(xy_z0), zero),
+                _mm_cmple_ps(_mm256_castps256_ps128(xy_z1), zero),
+            )) == 0xF
+            {
+                continue;
+            }
+            if _mm_movemask_ps(_mm_and_ps(
+                _mm_cmple_ps(_mm256_extractf128_ps::<1>(xy_z0), zero),
+                _mm_cmple_ps(_mm256_extractf128_ps::<1>(xy_z1), zero),
+            )) == 0xF
+            {
+                continue;
+            }
+            if occl_test_zw_planes_avx2(&prep, x_pat, y_pat, z0_8, z1_8, xy_z0, xy_z1).is_none() {
+                continue;
+            }
+
+            let box_count = (bucket.add(0x08) as *const i32).read_unaligned();
+            if box_count <= 0 {
+                continue;
+            }
+            let boxes = (bucket as *const *const u8).read_unaligned();
+            let n = box_count as usize;
+            for i in 0..n {
+                if i + 2 < n {
+                    _mm_prefetch(boxes.add((i + 2) << 6) as *const i8, _MM_HINT_T0);
+                }
+                let bp = boxes.add(i << 6);
+                let imin = _mm_loadu_ps(bp as *const f32);
+                let imax = _mm_loadu_ps(bp.add(0x10) as *const f32);
+
+                let iy_pair = _mm_shuffle_ps::<0x55>(imin, imax);
+                let ix_pair = _mm_shuffle_ps::<0x00>(imin, imax);
+                let ix_alt = _mm_shuffle_ps::<0xd8>(ix_pair, ix_pair);
+                let iy_pat = _mm256_set_m128(iy_pair, iy_pair);
+                let ix_pat = _mm256_set_m128(ix_alt, ix_alt);
+                let iz0_8 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(imin, imin));
+                let iz1_8 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(imax, imax));
+
+                let ixy_z0 = _mm256_fmadd_ps(
+                    m0_xy,
+                    ix_pat,
+                    _mm256_fmadd_ps(m1_xy, iy_pat, _mm256_fmadd_ps(m2_xy, iz0_8, m3_xy)),
+                );
+                let ixy_z1 = _mm256_fmadd_ps(
+                    m0_xy,
+                    ix_pat,
+                    _mm256_fmadd_ps(m1_xy, iy_pat, _mm256_fmadd_ps(m2_xy, iz1_8, m3_xy)),
+                );
+
+                if _mm_movemask_ps(_mm_and_ps(
+                    _mm_cmple_ps(_mm256_castps256_ps128(ixy_z0), zero),
+                    _mm_cmple_ps(_mm256_castps256_ps128(ixy_z1), zero),
+                )) == 0xF
+                {
+                    continue;
+                }
+                if _mm_movemask_ps(_mm_and_ps(
+                    _mm_cmple_ps(_mm256_extractf128_ps::<1>(ixy_z0), zero),
+                    _mm_cmple_ps(_mm256_extractf128_ps::<1>(ixy_z1), zero),
+                )) == 0xF
+                {
+                    continue;
+                }
+
+                occl_collect_accept_box_avx2(
+                    &prep,
+                    bp,
+                    imin,
+                    imax,
+                    ix_pat,
+                    iy_pat,
+                    iz0_8,
+                    iz1_8,
+                    ixy_z0,
+                    ixy_z1,
+                    out_boxes,
+                    out_flags,
+                    out_keys,
+                    &mut count,
+                    &mut min_slot_area,
+                    &mut min_slot_idx,
+                );
+            }
+        }
+        count as i32
+    }
+}
+
+/// Replacement for `OCCL_CollectVisibleOccluders` (`+0x55d33e0`, 2,168 B).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+extern "win64" fn recomp_occl_collect_visible_occluders(
+    ctx: *const u8,
+    buckets: *const u8,
+    out_boxes: *mut u8,
+    out_flags: *mut u8,
+    bucket_count: usize,
+    min_area_ptr: *const [f32; 4],
+    out_keys: *mut u32,
+) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        occl_collect_visible_occluders_avx2(
+            ctx,
+            buckets,
+            out_boxes,
+            out_flags,
+            bucket_count,
+            min_area_ptr,
+            out_keys,
+        )
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (ctx, buckets, out_boxes, out_flags, bucket_count, min_area_ptr, out_keys);
+        0
+    }
+}
+
 // ----------------------------------------------------------------------------
 // `JOB_WorkStealEntityVFuncLoop` (`+0x4eea9a0`, 205 B, 0.153% CPU).
 // ----------------------------------------------------------------------------
@@ -9085,6 +9580,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_occl_rasterize_small_binned_triangles as *const () as usize,
         },
         FunctionTarget {
+            name: "OCCL_CollectVisibleOccluders",
+            offset: OCCL_COLLECT_VISIBLE_OCCLUDERS_RVA,
+            prologue: OCCL_COLLECT_VISIBLE_OCCLUDERS_PROLOGUE,
+            replacement: recomp_occl_collect_visible_occluders as *const () as usize,
+        },
+        FunctionTarget {
             name: "JOB_WorkStealEntityVFuncLoop",
             offset: JOB_WORK_STEAL_ENTITY_VFUNC_RVA,
             prologue: JOB_WORK_STEAL_ENTITY_VFUNC_PROLOGUE,
@@ -12164,6 +12665,260 @@ mod tests {
                 }
             }
             assert!(total_modified > 1000, "too few rasterized small-tri pixels: {total_modified}");
+        }
+    }
+
+    #[test]
+    fn occl_collect_visible_occluders_matches_scalar_reference() {
+        #[repr(C, align(16))]
+        struct TestCtx {
+            m: [[f32; 4]; 4],
+            cam_pos: [f32; 4],
+            pad: [f32; 4],
+            screen_dims: [f32; 4],
+        }
+
+        #[repr(C, align(16))]
+        #[derive(Clone, Copy)]
+        struct TestBox {
+            bmin: [f32; 4],
+            bmax: [f32; 4],
+            payload: [u32; 8],
+        }
+
+        #[repr(C, align(16))]
+        struct TestBucket {
+            boxes: *const TestBox,
+            count: i32,
+            _pad: [u32; 5],
+            bmin: [f32; 4],
+            bmax: [f32; 4],
+        }
+        assert_eq!(std::mem::size_of::<TestBox>(), 64);
+        assert_eq!(std::mem::size_of::<TestBucket>(), 64);
+
+        fn project_corners(m: &[[f32; 4]; 4], bmin: [f32; 4], bmax: [f32; 4]) -> [[f32; 4]; 8] {
+            let mut out = [[0.0f32; 4]; 8];
+            let xs = [bmin[0], bmax[0], bmin[0], bmax[0]];
+            let ys = [bmin[1], bmin[1], bmax[1], bmax[1]];
+            let zs = [bmin[2], bmax[2]];
+            for zi in 0..2 {
+                for ci in 0..4 {
+                    let mut p = [0.0f32; 4];
+                    for k in 0..4 {
+                        p[k] = m[0][k].mul_add(
+                            xs[ci],
+                            m[1][k].mul_add(ys[ci], m[2][k].mul_add(zs[zi], m[3][k])),
+                        );
+                    }
+                    out[zi * 4 + ci] = p;
+                }
+            }
+            out
+        }
+
+        fn frustum_visible(corners: &[[f32; 4]; 8], sw: f32, sh: f32) -> bool {
+            if corners.iter().all(|c| c[0] <= 0.0) {
+                return false;
+            }
+            if corners.iter().all(|c| c[1] <= 0.0) {
+                return false;
+            }
+            if corners.iter().all(|c| c[2] <= 0.0) {
+                return false;
+            }
+            if corners.iter().all(|c| sh * c[3] < c[1]) {
+                return false;
+            }
+            if corners.iter().all(|c| sw * c[3] < c[0]) {
+                return false;
+            }
+            true
+        }
+
+        fn ref_collect(
+            ctx: &TestCtx,
+            buckets: &[TestBucket],
+            min_area: f32,
+        ) -> (Vec<[u8; 64]>, Vec<u8>, Vec<u32>) {
+            let sw = ctx.screen_dims[0];
+            let sh = ctx.screen_dims[1];
+            let z_scale = ctx.screen_dims[3];
+            let scr_area = sw * sh;
+            let z_near_thresh = 5.0 * z_scale;
+            let clamp_lo = [0.0f32, 0.0, -100.0, 0.0];
+
+            let mut out_boxes = vec![[0u8; 64]; 512];
+            let mut out_flags = vec![0u8; 512];
+            let mut out_keys = vec![0u32; 512];
+            let mut count = 0usize;
+            let mut min_slot_area = f32::MAX;
+            let mut min_slot_idx = 0usize;
+
+            for bucket in buckets {
+                let bc = project_corners(&ctx.m, bucket.bmin, bucket.bmax);
+                if !frustum_visible(&bc, sw, sh) || bucket.count <= 0 {
+                    continue;
+                }
+                let slice = unsafe { std::slice::from_raw_parts(bucket.boxes, bucket.count as usize) };
+                for b in slice {
+                    let c = project_corners(&ctx.m, b.bmin, b.bmax);
+                    if !frustum_visible(&c, sw, sh) {
+                        continue;
+                    }
+                    let all_w_pos = c.iter().all(|p| p[3] > 0.0);
+                    let mut z_min = f32::INFINITY;
+                    let mut z_max = f32::NEG_INFINITY;
+                    for p in &c {
+                        let zs = p[2] * z_scale;
+                        z_min = z_min.min(zs);
+                        z_max = z_max.max(zs);
+                    }
+                    let (scr_min, scr_max) = if all_w_pos {
+                        let mut x_min = f32::INFINITY;
+                        let mut y_min = f32::INFINITY;
+                        let mut x_max = f32::NEG_INFINITY;
+                        let mut y_max = f32::NEG_INFINITY;
+                        for p in &c {
+                            let inv_w = 1.0 / p[3];
+                            x_min = x_min.min(p[0] * inv_w);
+                            y_min = y_min.min(p[1] * inv_w);
+                            x_max = x_max.max(p[0] * inv_w);
+                            y_max = y_max.max(p[1] * inv_w);
+                        }
+                        ([x_min, y_min, z_min, z_min], [x_max, y_max, z_max, z_max])
+                    } else {
+                        ([0.0, 0.0, z_min, 0.0], [sw, sh, z_max, ctx.screen_dims[3]])
+                    };
+                    let mut cmin = [0.0f32; 4];
+                    let mut cmax = [0.0f32; 4];
+                    for k in 0..4 {
+                        cmin[k] = scr_min[k].max(clamp_lo[k]).min(ctx.screen_dims[k]);
+                        cmax[k] = scr_max[k].max(clamp_lo[k]).min(ctx.screen_dims[k]);
+                    }
+                    let cam_in = (0..3).all(|k| b.bmin[k] < ctx.cam_pos[k] && ctx.cam_pos[k] < b.bmax[k]);
+                    let area = if cam_in {
+                        scr_area
+                    } else {
+                        (cmax[0] - cmin[0]) * (cmax[1] - cmin[1])
+                    };
+                    if !(cmax[2] > 0.0 && area > min_area) {
+                        continue;
+                    }
+                    let flag = u8::from(cmin[2] <= z_near_thresh);
+                    let area_u32 = (area as i32) as u32;
+                    let raw: [u8; 64] = unsafe { std::mem::transmute_copy(b) };
+                    if count < 512 {
+                        if min_slot_area > area {
+                            min_slot_area = area;
+                            min_slot_idx = count;
+                        }
+                        out_flags[count] = flag;
+                        out_boxes[count] = raw;
+                        out_keys[count] = (area_u32 << 16) | (count as u32);
+                        count += 1;
+                    } else if !(min_slot_area > area) {
+                        let idx = min_slot_idx;
+                        out_flags[idx] = flag;
+                        out_boxes[idx] = raw;
+                        out_keys[idx] = (area_u32 << 16) | (idx as u32);
+                        let mut cm = area;
+                        let mut ci = idx;
+                        for k in 0..512 {
+                            let v = (out_keys[k] >> 16) as f32;
+                            if cm > v {
+                                cm = v;
+                                ci = k;
+                            }
+                        }
+                        min_slot_area = cm;
+                        min_slot_idx = ci;
+                    }
+                }
+            }
+            out_boxes.truncate(count);
+            out_flags.truncate(count);
+            out_keys.truncate(count);
+            (out_boxes, out_flags, out_keys)
+        }
+
+        let ctx = TestCtx {
+            m: [
+                [32.0, 0.0, 0.0, 0.0],
+                [0.0, 18.0, 0.0, 0.0],
+                [32.0, 18.0, 1.0, 1.0],
+                [0.0, 0.0, -0.5, 0.0],
+            ],
+            cam_pos: [0.0, 0.0, 0.0, 1.0],
+            pad: [0.0; 4],
+            screen_dims: [64.0, 36.0, 1000.0, 1.0],
+        };
+
+        let mut seed = 0x55d3_3e00_1234_5678_u64;
+        let mut next_f = |lo: f32, hi: f32| -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            lo + (hi - lo) * u
+        };
+
+        // 2 visible buckets totaling 900 boxes (triggering >512 eviction + straddling + cam-inside)
+        // plus 1 completely off-screen culled bucket.
+        let mut b0 = Vec::with_capacity(500);
+        let mut b1 = Vec::with_capacity(400);
+        let mut b2 = Vec::with_capacity(20);
+        for i in 0..900u32 {
+            let z = next_f(-2.0, 40.0);
+            let cx = next_f(-30.0, 30.0);
+            let cy = next_f(-20.0, 20.0);
+            let sx = next_f(0.5, 5.0);
+            let sy = next_f(0.5, 5.0);
+            let sz = next_f(0.5, 5.0);
+            let tb = TestBox {
+                bmin: [cx - sx, cy - sy, z - sz, 0.0],
+                bmax: [cx + sx, cy + sy, z + sz, 0.0],
+                payload: [i, i ^ 0xaa, i * 3, 7, 1, 2, 3, 4],
+            };
+            if i < 500 { b0.push(tb); } else { b1.push(tb); }
+        }
+        // Explicitly add camera-inside box and near-plane-straddling box.
+        b0[0] = TestBox { bmin: [-2.0, -2.0, -2.0, 0.0], bmax: [2.0, 2.0, 2.0, 0.0], payload: [999; 8] };
+        b0[1] = TestBox { bmin: [-1.0, -1.0, -0.5, 0.0], bmax: [1.0, 1.0, 3.0, 0.0], payload: [888; 8] };
+        for i in 0..20u32 {
+            b2.push(TestBox { bmin: [100.0, 100.0, -50.0, 0.0], bmax: [110.0, 110.0, -40.0, 0.0], payload: [i; 8] });
+        }
+
+        let buckets = [
+            TestBucket { boxes: b0.as_ptr(), count: b0.len() as i32, _pad: [0; 5], bmin: [-40.0, -30.0, -10.0, 0.0], bmax: [40.0, 30.0, 50.0, 0.0] },
+            TestBucket { boxes: b2.as_ptr(), count: b2.len() as i32, _pad: [0; 5], bmin: [90.0, 90.0, -60.0, 0.0], bmax: [120.0, 120.0, -30.0, 0.0] },
+            TestBucket { boxes: b1.as_ptr(), count: b1.len() as i32, _pad: [0; 5], bmin: [-40.0, -30.0, -10.0, 0.0], bmax: [40.0, 30.0, 50.0, 0.0] },
+        ];
+
+        let min_area = [1.5f32; 4];
+        let (ref_boxes, ref_flags, ref_keys) = ref_collect(&ctx, &buckets, min_area[0]);
+        assert_eq!(ref_boxes.len(), 512, "expected top-512 eviction to trigger");
+
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let mut avx_boxes = vec![[0u8; 64]; 512];
+            let mut avx_flags = vec![0u8; 512];
+            let mut avx_keys = vec![0u32; 512];
+            let got = unsafe {
+                occl_collect_visible_occluders_avx2(
+                    (&ctx as *const TestCtx).cast(),
+                    buckets.as_ptr().cast(),
+                    avx_boxes.as_mut_ptr().cast(),
+                    avx_flags.as_mut_ptr(),
+                    buckets.len(),
+                    &min_area,
+                    avx_keys.as_mut_ptr(),
+                )
+            } as usize;
+            assert_eq!(got, ref_boxes.len());
+            assert_eq!(&avx_flags[..got], &ref_flags[..]);
+            assert_eq!(&avx_keys[..got], &ref_keys[..]);
+            assert_eq!(&avx_boxes[..got], &ref_boxes[..]);
         }
     }
 }
