@@ -2317,6 +2317,13 @@ impl HostHeap {
         self.make_from_known(index, handle, by, false, None, true).recorded_view()
     }
 
+    /// [`HostHeap::mirror_by`] when the caller discards the returned `View`:
+    /// passes `want_view = false` so unchanged slots hit the fast liveness path
+    /// without locking `VIEWS` or cloning a 128-byte `View`.
+    pub(crate) fn mirror_discard(&self, index: u32, handle: u64, by: By) {
+        let _ = self.make_from_known(index, handle, by, false, None, false);
+    }
+
     /// [`HostHeap::mirror_by`] when the caller just wrote `view` under `key`
     /// into `handle` and does not need the `View` cloned back.
     pub(crate) fn mirror_known(&self, index: u32, handle: u64, by: By, key: u64, view: &View) {
@@ -3541,6 +3548,13 @@ pub(super) enum NotFed {
 /// address binders' are raw, structured or typed as their caller says.
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
     let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    fed_bytes_parts(width, base, words)
+}
+
+#[inline]
+pub(super) fn fed_bytes_parts(width: u64, base: u64, words: &[u32; 10]) -> Result<(u64, u32), NotFed> {
     let desc_host = srv_desc(words);
     // SAFETY: a buffer view's union member.
     let b = unsafe { desc_host.Anonymous.Buffer };
@@ -3550,8 +3564,6 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     if !raw && !structured {
         return Err(NotFed::Typed);
     }
-    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let element = element_size(&desc_host);
     let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
     let bytes = u64::from(b.NumElements) * element;

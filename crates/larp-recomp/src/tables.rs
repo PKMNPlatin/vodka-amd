@@ -657,12 +657,31 @@ unsafe fn fill_descriptor_table_vodka(
             let null_srv = (base + NULL_SRV_TABLE_RVA) as *const *const u8;
             let resolve_srv: ResolveFn = std::mem::transmute(base + tl.resolve_srv_rva);
 
+            // Prime L1/L2 prefetches for the first few SRV descriptors before
+            // iteration 0 so the 32-byte `src` loads overlap early misses.
+            for p in 1..srv_count.min(3) {
+                let sp = (*entries.add(p) & 0x7ff) as usize;
+                if *dirty_base.add(sp) == 0 {
+                    let op = *ptr_base.add(sp);
+                    if !op.is_null() {
+                        prefetch_t0(*(op.add(0x18) as *const *const u8));
+                    }
+                }
+            }
+            for p in 3..srv_count.min(5) {
+                let sp = (*entries.add(p) & 0x7ff) as usize;
+                let op = *ptr_base.add(sp);
+                if !op.is_null() {
+                    prefetch_t0(op.add(0x18));
+                }
+            }
+
             for i in 0..srv_count {
-                if i + 2 < srv_count {
-                    let s2 = (*entries.add(i + 2) & 0x7ff) as usize;
-                    let o2 = *ptr_base.add(s2);
-                    if !o2.is_null() {
-                        prefetch_t0(o2.add(0x18));
+                if i + 5 < srv_count {
+                    let s5 = (*entries.add(i + 5) & 0x7ff) as usize;
+                    let o5 = *ptr_base.add(s5);
+                    if !o5.is_null() {
+                        prefetch_t0(o5.add(0x18));
                     }
                 }
                 let entry = *entries.add(i);
@@ -676,12 +695,12 @@ unsafe fn fill_descriptor_table_vodka(
                     *obj_slot = resolved;
                     resolved
                 } else {
-                    if i + 1 < srv_count {
-                        let s1 = (*entries.add(i + 1) & 0x7ff) as usize;
-                        if *dirty_base.add(s1) == 0 {
-                            let o1 = *ptr_base.add(s1);
-                            if !o1.is_null() {
-                                prefetch_t0(*(o1.add(0x18) as *const *const u8));
+                    if i + 3 < srv_count {
+                        let s3 = (*entries.add(i + 3) & 0x7ff) as usize;
+                        if *dirty_base.add(s3) == 0 {
+                            let o3 = *ptr_base.add(s3);
+                            if !o3.is_null() {
+                                prefetch_t0(*(o3.add(0x18) as *const *const u8));
                             }
                         }
                     }
@@ -703,19 +722,27 @@ unsafe fn fill_descriptor_table_vodka(
             let ptr_base = ctx.wrapping_sub(tl.uav_ptr_sub) as *const *mut u8;
             let null_uav = (base + NULL_UAV_TABLE_RVA) as *const *const u8;
 
+            for p in 1..uav_count.min(3) {
+                let sp = (*entries.add(p) & 0x7ff) as usize;
+                let op = *ptr_base.add(sp);
+                if !op.is_null() {
+                    prefetch_t0(*(op.add(0x18) as *const *const u8));
+                }
+            }
+
             for i in 0..uav_count {
-                if i + 2 < uav_count {
-                    let s2 = (*entries.add(i + 2) & 0x7ff) as usize;
-                    let o2 = *ptr_base.add(s2);
-                    if !o2.is_null() {
-                        prefetch_t0(o2.add(0x18));
+                if i + 5 < uav_count {
+                    let s5 = (*entries.add(i + 5) & 0x7ff) as usize;
+                    let o5 = *ptr_base.add(s5);
+                    if !o5.is_null() {
+                        prefetch_t0(o5.add(0x18));
                     }
                 }
-                if i + 1 < uav_count {
-                    let s1 = (*entries.add(i + 1) & 0x7ff) as usize;
-                    let o1 = *ptr_base.add(s1);
-                    if !o1.is_null() {
-                        prefetch_t0(*(o1.add(0x18) as *const *const u8));
+                if i + 3 < uav_count {
+                    let s3 = (*entries.add(i + 3) & 0x7ff) as usize;
+                    let o3 = *ptr_base.add(s3);
+                    if !o3.is_null() {
+                        prefetch_t0(*(o3.add(0x18) as *const *const u8));
                     }
                 }
                 let entry = *entries.add(i);
@@ -739,12 +766,22 @@ unsafe fn fill_descriptor_table_vodka(
             let null_cbv = (base + NULL_CBV_PTR_RVA) as *const *const u8;
             let resolve_cbv: ResolveFn = std::mem::transmute(base + tl.resolve_cbv_rva);
 
+            for p in 1..cbv_count.min(3) {
+                let sp = (*entries.add(p) & 0x7ff) as usize;
+                if *dirty_base.add(sp) == 0 {
+                    let op = *ptr_base.add(sp);
+                    if !op.is_null() {
+                        prefetch_t0(*(op.add(0x38) as *const *const u8));
+                    }
+                }
+            }
+
             for i in 0..cbv_count {
-                if i + 2 < cbv_count {
-                    let s2 = (*entries.add(i + 2) & 0x7ff) as usize;
-                    let o2 = *ptr_base.add(s2);
-                    if !o2.is_null() {
-                        prefetch_t0(o2.add(0x38));
+                if i + 5 < cbv_count {
+                    let s5 = (*entries.add(i + 5) & 0x7ff) as usize;
+                    let o5 = *ptr_base.add(s5);
+                    if !o5.is_null() {
+                        prefetch_t0(o5.add(0x38));
                     }
                 }
                 let entry = *entries.add(i);
@@ -758,12 +795,12 @@ unsafe fn fill_descriptor_table_vodka(
                     *obj_slot = resolved;
                     resolved
                 } else {
-                    if i + 1 < cbv_count {
-                        let s1 = (*entries.add(i + 1) & 0x7ff) as usize;
-                        if *dirty_base.add(s1) == 0 {
-                            let o1 = *ptr_base.add(s1);
-                            if !o1.is_null() {
-                                prefetch_t0(*(o1.add(0x38) as *const *const u8));
+                    if i + 3 < cbv_count {
+                        let s3 = (*entries.add(i + 3) & 0x7ff) as usize;
+                        if *dirty_base.add(s3) == 0 {
+                            let o3 = *ptr_base.add(s3);
+                            if !o3.is_null() {
+                                prefetch_t0(*(o3.add(0x38) as *const *const u8));
                             }
                         }
                     }

@@ -334,7 +334,7 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| {
-        let _ = host.mirror_by(index, handle, by);
+        host.mirror_discard(index, handle, by);
     });
 }
 
@@ -874,6 +874,24 @@ struct PackedShape {
 
 impl PackedShape {
     #[inline(always)]
+    unsafe fn from_raw_placed_srv(resource: *const [u32; 14], desc: *const [u32; 16]) -> Self {
+        let mut words = [0u32; 24];
+        // SAFETY: caller verified non-null `resource` and `desc` pointers.
+        unsafe {
+            let rp = resource as *const u32;
+            let dp = desc as *const u32;
+            std::ptr::copy_nonoverlapping(rp, words.as_mut_ptr(), 14);
+            words[1] = 0;
+            words[13] = 0;
+            let dim = dp.add(1).read_unaligned();
+            let used = placed_desc_used_words(false, dim);
+            std::ptr::copy_nonoverlapping(dp, words.as_mut_ptr().add(14), used);
+            words[17] = 0;
+        }
+        Self { words }
+    }
+
+    #[inline(always)]
     fn from_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], normalized: bool) -> Self {
         let mut words = [0u32; 24];
         words[..14].copy_from_slice(resource);
@@ -1097,10 +1115,10 @@ fn shape_indexed_packed(unordered: bool, words: &[u32; 24], h: u64) -> Result<u3
     }
 }
 
-/// Direct-mapped inline L1D hot cache slots per thread (64 × 128 B = 8 KiB).
+/// Direct-mapped inline L1D hot cache slots per thread (128 × 128 B = 16 KiB).
 /// Hits verify exact equality against inline packed words with 3 AVX2 XORs and
 /// zero global [`SHAPE_PAGES`] pointer chases or atomic loads.
-const LOCAL_SHAPE_SLOTS: usize = 64;
+const LOCAL_SHAPE_SLOTS: usize = 128;
 
 /// Sets of a thread's 4-way [`SHAPE_NUMBERS`] tag cache (128 sets × 4 ways =
 /// 512 entries = 8 KiB), backing [`LOCAL_SHAPE_SLOTS`] on conflict misses.
@@ -2573,13 +2591,40 @@ pub(crate) extern "system" fn create_placed_srv(
     if handle == 0 {
         return;
     }
-    let resource = unsafe { resource.read_unaligned() };
-    let mut desc = unsafe { desc.read_unaligned() };
-    let used = placed_desc_used_words(false, desc[1]);
-    desc[used..10].fill(0);
-    desc[3] = 0;
-    desc[12..16].fill(0);
-    placed_buffer_record(handle, false, &resource, &desc);
+    // Build `PackedShape` directly from raw title pointers in one pass (avoiding
+    // 120 bytes of intermediate stack copies + a redundant `mips::is_handle`
+    // check); cold fallbacks materialize normalized `[u32; 14]` / `[u32; 16]`
+    // on demand from the still-live pointers.
+    let packed = unsafe { PackedShape::from_raw_placed_srv(resource, desc) };
+    let materialize = || unsafe {
+        let r = resource.read_unaligned();
+        let mut d = desc.read_unaligned();
+        let used = placed_desc_used_words(false, d[1]);
+        d[used..10].fill(0);
+        d[3] = 0;
+        d[12..16].fill(0);
+        (r, d)
+    };
+    let hash = shape_hash_packed(false, &packed.words);
+    let [i, generation] = if addr >> PLACED_ADDRESS_BITS == 0
+        && let Some(n) = shape_cached_packed(false, &packed, hash)
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        placed_words(n, addr)
+    } else {
+        let (_, norm_desc) = materialize();
+        words_for_placed_slow(false, &packed, &norm_desc, true, hash, addr)
+    };
+    let width = u64::from(packed.words[4]) | u64::from(packed.words[5]) << 32;
+    let desc10: &[u32; 10] = packed.words[14..24].try_into().unwrap();
+    let carried = stage::carry_placed_buffer_srv_parts(width, addr, desc10, i, generation, materialize);
+    write_words(handle, i, generation, Some(carried));
+    let key = u64::from(generation) << 32 | u64::from(i);
+    if let Some((heap, index)) = shader_slot(handle) {
+        let (r, d) = materialize();
+        remake_known_placed_slow(heap, index, handle, host::By::Write, key, false, &r, &d);
+    }
 }
 
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
@@ -2740,8 +2785,24 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        if count > 0 {
+            if let Some((heap, base_idx)) = shader_slot(dst) {
+                let fast = heap.host_fast.0.load(std::sync::atomic::Ordering::Acquire);
+                if !fast.is_null()
+                    && heap.desc.kind == kind
+                    && u64::from(base_idx) + u64::from(count) <= u64::from(heap.desc.count)
+                {
+                    // SAFETY: `host_fast` lives for the lifetime of `heap`.
+                    let host = unsafe { &*fast };
+                    for i in 0..count {
+                        host.mirror_discard(base_idx + i, dst + u64::from(i) * step, host::By::Write);
+                    }
+                } else {
+                    for i in 0..u64::from(count) {
+                        mirror(dst + i * step, host::By::Write);
+                    }
+                }
+            }
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {

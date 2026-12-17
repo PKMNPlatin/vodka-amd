@@ -2556,6 +2556,41 @@ pub(crate) fn carry_placed_buffer(
     carry_placed_buffer_framed(unordered, resource, desc, i, generation, range)
 }
 
+/// Zero-copy hot-path variant of [`carry_placed_buffer`] for placed buffer SRVs:
+/// reads `width` and `desc[..10]` directly from packed words and only invokes
+/// `materialize` on the cold non-fed graphics-heap framed fallback.
+#[inline]
+pub(crate) fn carry_placed_buffer_srv_parts(
+    width: u64,
+    address: u64,
+    desc10: &[u32; 10],
+    i: u32,
+    generation: u32,
+    materialize: impl FnOnce() -> ([u32; 14], [u32; 16]),
+) -> [u32; 5] {
+    if generation >> KIND_SHIFT != PLACED {
+        return [0; 5];
+    }
+    let range = (address, address.saturating_add(width.max(1)));
+    if crate::pieces::holds(range.0, 1) {
+        return carry_placed_buffer_piece(i, generation, range.0);
+    }
+    let way = match super::host::fed_bytes_parts(width, address, desc10) {
+        Ok((at, len)) => {
+            ways::add(Way::Bytes);
+            return bytes_words(&Record { i, generation, carried: [0; 5] }, at, len);
+        }
+        Err(super::host::NotFed::Typed) => Way::Typed,
+        Err(super::host::NotFed::Outside) => Way::Outside,
+    };
+    ways::add(way);
+    if !crate::regions::in_graphics_heap(range.0 as usize, range.1 as usize) {
+        return [0; 5];
+    }
+    let (resource, desc) = materialize();
+    carry_placed_buffer_framed(false, &resource, &desc, i, generation, range)
+}
+
 /// A thread's own: the staging slots it took and has not used, its set of
 /// views of per-frame memory, and the views it made at a bind in that set.
 struct Mine {
