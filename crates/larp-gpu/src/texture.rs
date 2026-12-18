@@ -313,6 +313,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             crate::formatviews::add(crate::formatviews::N::Copies, 1);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+            list.flush_pending_barriers();
             // SAFETY: an open list and live compatible resources; `from` is
             // bracketed into `COPY_SOURCE` when needed, `to` is in `COMMON`.
             unsafe {

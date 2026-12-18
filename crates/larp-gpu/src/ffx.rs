@@ -338,9 +338,7 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
 fn query_versions(create_desc_type: u64) -> Vec<(u64, String)> {
     let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
     // Discovery enters the provider twice. Device loss can occur between queries.
-    if device_removed() {
-        return Vec::new();
-    }
+    if device_removed() { return Vec::new() }
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),

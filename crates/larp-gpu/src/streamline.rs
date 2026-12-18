@@ -418,14 +418,22 @@ pub(crate) fn load_mfg_unlocker() {
 /// The MFG Unlocker's DLL is loaded ([`load_mfg_unlocker`]).
 static MFG_UNLOCKER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Raw residency, independent of the generated-frame multiplier policy.
+pub(crate) fn mfg_unlocker_resident() -> bool {
+    MFG_UNLOCKER_LOADED.load(Relaxed)
+}
+
+fn unlocker_multiplier(resident: bool, most: Option<&str>) -> bool {
+    resident && most.map(str::trim) != Some("1")
+}
+
 /// Whether the MFG Unlocker is loaded: it changes the generated-frame count
 /// inside DLSS-G, while Streamline still reports the card's own most (one on
 /// RTX 20/30/40), so [`crate::dlssfg`] does not hold to that most. A count
 /// Streamline refuses is still stepped down ([`stepped_down_max`]).
 /// `LARP_MFG_STREAMLINE_MOST=1` holds to Streamline's most anyway (#198).
 pub(crate) fn mfg_unlocker_loaded() -> bool {
-    MFG_UNLOCKER_LOADED.load(Relaxed)
-        && !matches!(std::env::var("LARP_MFG_STREAMLINE_MOST").as_deref().map(str::trim), Ok("1"))
+    unlocker_multiplier(mfg_unlocker_resident(), std::env::var("LARP_MFG_STREAMLINE_MOST").ok().as_deref())
 }
 
 fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, ()> {
@@ -761,6 +769,18 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
 /// Checks the Authenticode signature of `path` (`WinVerifyTrust`, no
 /// prompt, no revocation lookup).
 fn verify_signature(path: &std::path::Path) -> Result<(), String> {
+    verify(path, None)
+}
+
+/// [`verify_signature`], and that the certificate `path` is signed with is
+/// issued to `signer` (its subject's simple display name, the name Windows
+/// shows under Digital Signatures): a valid signature of anyone else's is
+/// refused.
+pub(crate) fn verify_signed_by(path: &std::path::Path, signer: &str) -> Result<(), String> {
+    verify(path, Some(signer))
+}
+
+fn verify(path: &std::path::Path, signer: Option<&str>) -> Result<(), String> {
     #[repr(C)]
     struct FileInfo {
         size: u32,
@@ -784,10 +804,37 @@ fn verify_signature(path: &std::path::Path) -> Result<(), String> {
         ui_context: u32,
         signature_settings: *mut c_void,
     }
+    /// The start of `CRYPT_PROVIDER_CERT` (`wintrust.h`): what is read of it.
+    #[repr(C)]
+    struct ProviderCert {
+        size: u32,
+        cert: *const c_void,
+    }
     #[link(name = "wintrust")]
     unsafe extern "system" {
         fn WinVerifyTrust(window: *mut c_void, action: *const Guid, data: *mut TrustData) -> i32;
+        fn WTHelperProvDataFromStateData(state: *mut c_void) -> *mut c_void;
+        fn WTHelperGetProvSignerFromChain(
+            provider: *mut c_void,
+            signer: u32,
+            counter_signer: i32,
+            counter: u32,
+        ) -> *mut c_void;
+        fn WTHelperGetProvCertFromChain(signer: *mut c_void, cert: u32) -> *mut ProviderCert;
     }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertGetNameStringW(
+            cert: *const c_void,
+            kind: u32,
+            flags: u32,
+            kind_parameter: *const c_void,
+            name: *mut u16,
+            length: u32,
+        ) -> u32;
+    }
+    /// `CERT_NAME_SIMPLE_DISPLAY_TYPE`.
+    const SIMPLE_DISPLAY: u32 = 4;
     const GENERIC_VERIFY_V2: Guid = Guid(0x00aac56b, 0xcd44, 0x11d0, [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee]);
     let name = wide(path.as_os_str());
     let mut file = FileInfo { size: size_of::<FileInfo>() as u32, path: name.as_ptr(), file: std::ptr::null_mut(), subject: std::ptr::null() };
@@ -802,22 +849,66 @@ fn verify_signature(path: &std::path::Path) -> Result<(), String> {
         state_action: 1, // WTD_STATEACTION_VERIFY
         state_data: std::ptr::null_mut(),
         url_reference: std::ptr::null(),
-        provider_flags: 0x10, // WTD_REVOCATION_CHECK_NONE
+        // NR verification must stay offline, including chain retrieval.
+        // Preserve Streamline's existing policy for its own components.
+        provider_flags: if signer.is_some() { 0x1010 } else { 0x10 }, // WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE
         ui_context: 0,
         signature_settings: std::ptr::null_mut(),
     };
     // SAFETY: structures of the layouts `wintrust.h` gives, alive for the
-    // calls; the state is closed again.
-    let status = unsafe {
+    // calls; the signer's certificate is read from the verification's
+    // state while it is open (the first certificate of the first signer's
+    // chain is the one it signed with), and the state is closed again.
+    let (status, signed_by) = unsafe {
         let status = WinVerifyTrust(std::ptr::null_mut(), &GENERIC_VERIFY_V2, &mut data);
+        let signed_by = if status == 0 && signer.is_some() {
+            let provider = WTHelperProvDataFromStateData(data.state_data);
+            let first = if provider.is_null() {
+                std::ptr::null_mut()
+            } else {
+                WTHelperGetProvSignerFromChain(provider, 0, 0, 0)
+            };
+            let cert = if first.is_null() {
+                std::ptr::null_mut()
+            } else {
+                WTHelperGetProvCertFromChain(first, 0)
+            };
+            if cert.is_null() || (*cert).cert.is_null() {
+                None
+            } else {
+                let mut name = [0u16; 256];
+                let length = CertGetNameStringW(
+                    (*cert).cert,
+                    SIMPLE_DISPLAY,
+                    0,
+                    std::ptr::null(),
+                    name.as_mut_ptr(),
+                    name.len() as u32,
+                );
+                // The count includes the terminating null; 1 is no name.
+                (length > 1).then(|| String::from_utf16_lossy(&name[..length as usize - 1]))
+            }
+        } else {
+            None
+        };
         data.state_action = 2; // WTD_STATEACTION_CLOSE
         WinVerifyTrust(std::ptr::null_mut(), &GENERIC_VERIFY_V2, &mut data);
-        status
+        (status, signed_by)
     };
     if status != 0 {
         return Err(format!("{} is not validly signed (WinVerifyTrust {:#010x})", path.display(), status as u32));
     }
-    Ok(())
+    match (signer, signed_by) {
+        (None, _) => Ok(()),
+        (Some(wanted), Some(name)) if name == wanted => Ok(()),
+        (Some(wanted), Some(name)) => {
+            Err(format!("{} is signed by {name}, not {wanted}", path.display()))
+        }
+        (Some(wanted), None) => Err(format!(
+            "{}: who signed it could not be read (wanted {wanted})",
+            path.display()
+        )),
+    }
 }
 
 /// `factory` as Streamline's proxy, through which the swap chain is made;
@@ -1158,6 +1249,14 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{dlss_int8_ini, dlss_int8_modes};
+
+    #[test]
+    fn multiplier_mask_does_not_define_residency() {
+        assert!(!super::unlocker_multiplier(false, None));
+        assert!(super::unlocker_multiplier(true, None));
+        assert!(super::unlocker_multiplier(true, Some("0")));
+        assert!(!super::unlocker_multiplier(true, Some(" 1 ")));
+    }
 
     #[test]
     fn support_error_keeps_the_probe_result_and_only_its_remedy() {
