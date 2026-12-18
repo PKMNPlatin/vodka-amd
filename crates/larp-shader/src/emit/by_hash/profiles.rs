@@ -70,4 +70,9 @@
     (0xc5d4ff74b695d1f2, OptProfile::AggressiveSinkRematWide),
     (0xc599b17a8137cf75, OptProfile::AggressiveSinkRematWide),
     (0x87df99711607dd60, OptProfile::LoopOnlyDescWide), // Gather_Classified_19 (-4.3% avg/peak)
+    (0xa9a0b814cd938ec0, OptProfile::AggressiveSinkRematWide), // -3.4% (-0.013 ms)
+    (0xdf4b2c7798c14c90, OptProfile::AggressiveSinkRematWide), // mesh+pixel pair -4.3% (-0.014 ms)
+    (0xd9fcb8a4425fc59b, OptProfile::AggressiveSinkRematWide),
+    (0xda22b2adfd4f76d3, OptProfile::AggressiveSinkRematWide), // mesh+pixel pair -4.1% (-0.010 ms)
+    (0xd4f7cbbbf181e452, OptProfile::AggressiveSinkRematWide),
 ]
