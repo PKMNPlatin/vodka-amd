@@ -202,10 +202,17 @@ pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
+        let policy_adaptive = crate::vendor::policy().adaptive_driver_cache;
+        // `is_driver_cache` only trims native Windows NVIDIA `\nvidia\dxcache\`
+        // mappings; avoid spawning 5x ~167 ms full address-space VirtualQuery
+        // scans by default on AMD/Intel or Wine where 0 views ever match.
+        if value.is_none() && !policy_adaptive {
+            return;
+        }
         let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;
         };
-        let adaptive = schedule.adaptive(crate::vendor::policy().adaptive_driver_cache);
+        let adaptive = schedule.adaptive(policy_adaptive);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
         match std::thread::Builder::new()
             .name("larp-driver-cache".into())
