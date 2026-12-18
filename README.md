@@ -253,6 +253,26 @@ Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S pres
 
 In addition to Sprints 1–8 (which cut D3D12 command-list submissions from **152.5 to 78 lists/frame** and stripped >28,000 static DXIL instructions while keeping bit-exact unfused `SV_Position` invariance), `v0.3.0` adds Fat LTO + Prologue/City PGO (`x86-64-v3`), `RaytraceVBuffer` release-counter removal & `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` across 81 compute RT shaders, VRAM `LiveSlab` + `PREFER_FAST_TRACE` DXR acceleration, lock-free descriptor & region hot paths, 8 GB VRAM size-segregated heaps + `ownedslab` + `placeline`, split `sendprep` submissions, the complete **Gimzzy v3.0.0** audio-crackling and RAM/VRAM leak fix pack, and `larp-shader` exact mesh output counts & native f16/interp fixes. See the [changelog](CHANGELOG.md) for full details.
 
+### Linux / Proton / RADV Lossless Optimization Pass (`1f680be..07ef416`)
+
+Measured on an **RX 6900 XT 16 GB** + **Ryzen 7 5800X3D (8C/16T)**, **2560×1440 (WQHD)**, Proton GE + RADV + `ntsync`, `LARP_THIN_THREADS=2`, `LARP_COALESCE_THIN_LISTS=32`, `LARP_SUBRENDER_WORKERS=6`, Fat-LTO + dual-scene PGO (`-C target-cpu=znver3`), and `scripts/vodka-thp.c` (`libvodka_thp.so`):
+
+| Benchmark / Metric | Baseline (`1f680be`) | Final (`07ef416` + PGO + THP) | Delta |
+| --- | ---: | ---: | ---: |
+| **`201-apt` Steady Avg** (6.5–6.8k draws, CPU-bound) | `43.10 fps` (`23.3 ms`) | **`45.19 fps`** (`48.04` in `[5.5k,6.5k)`) | **+2.09 fps (+4.8%)** |
+| **`201-apt` CPU Prep / Submit-Ahead** | `2.60 ms` / `3.90 ms` | **`1.96 ms`** (`1.57–1.72` bins) / **`3.24 ms`** (`2.65–2.98` bins) | **-24.6% Prep / -16.9% SA** |
+| **`201-apt` Frame Pacing (p95 / p99)** | `27.2 ms` / `29.9 ms` | **`26.34 ms`** / **`29.76 ms`** (`28.65 ms` in `[6.5k,7.2k)`) | **-0.86 ms p95 / -1.25 ms bin p99** |
+| **`201-apt` iTLB Load Misses (12 s steady)** | `77.0M` | **`20.3M`** | **-73.6%** |
+| **`gpu-native` WQHD Native** (GPU-bound sanity) | `47.80 fps` · Prep `1.20 ms` · SA `1.90 ms` | **`47.26 fps`** (`98.7%` GPU busy) · Prep **`0.82 ms`** · SA **`1.55 ms`** | **-31.7% Prep / -18.4% SA**, 0 dropped draws |
+
+**Key lossless changes (`1f680be..07ef416`, 20 commits):**
+- **Command-list submission & host overhead:** Default `LARP_DEFER_CLOSE=0` on AMD under Wine/Proton (`53e1d0f`), gate diagnostic `stale_read` `RwLock`/`BTreeMap` probes (`4e403ed`), box `draw::State` in `Recorded`/`Detached`/`SPARE_STATES` (`efbf21f`), close unexpectedly open `HostList`s before reset/release/submit (`5593a3d`), and inline `HostList::ensure_closed`'s `Closed` fast path with cold recovery (`07ef416`).
+- **Descriptor & root-signature efficiency:** Share a single `VISIBILITY_ALL` `SLOT_TABLES` root table across multi-stage graphics pipelines (`d40d551`, cutting `SetGraphicsRootDescriptorTable` calls ~6.9×), remove dead stack/Vec zero-fills (`84db3a4`), emit AVX2 `vmovdqa`/`vmovdqu` descriptor loads (`4cbaa39`), and optimize `Built::refresh_shifts` (`ae04154`).
+- **Cache-line layout & branchless prefetching:** Cache `HostPipeline` pointer in cache line 0 (`b2bbdd0`), precompute `BuiltPipeline` bind flags and pack hot `Stage` fields (`3269512`), inline 128-slot `TablePlan` bitsets into one 64 B cache line (`b756735`), cache `Plan::tables` on `Stage` (`043daa0`), and branchlessly prefetch `Stage`/`Plan::tables`/`Kept` views in `State::bind` (`afdf70a`).
+- **Background stutter elimination:** Prevent in-world `DiskIndex::scan` directory storms on blob writes (`ff9cea9`) and skip the NVIDIA DXCache trimmer by default on non-NVIDIA GPUs and Wine (`024bf2a`).
+- **RDNA 2 lossless shader tuning:** Verified RDNA 2 1440p `OptProfile`s for `a9a0b814`, `df4b2c77+d9fcb8a4`, and `da22b2ad+d4f7cbbb` (`9186480`), plus hoisted probe plane dot and fused `exp2`/`log2`/`tanh` math in `940c2635` and `2dc364df` (`e352301`).
+- **Linux Wine/Proton THP promoter (`scripts/vodka-thp.c`):** One-shot `MADV_COLLAPSE` `LD_PRELOAD` helper (`8ed29bc`, Pass 2 RSS plateau raised to `8000 MB` in `be873eb`) cutting iTLB misses ~74% and promoting ~2.2–2.9 GiB of anonymous `.text` and world heaps to 2 MiB hugepages with zero gameplay overhead.
+
 ### Offline shader prewarming
 
 To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before launching (also integrated into the GUI launcher):
