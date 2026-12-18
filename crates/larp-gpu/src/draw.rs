@@ -7758,6 +7758,15 @@ impl State {
             self.flush_replay(list);
         }
         list.flush_pending_barriers();
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `_mm_prefetch` is a non-faulting hint; prefetch `Stage[0]` cache
+        // lines 0–1 ahead of root-sig/PSO/epoch setup to hide `p.stages` L3 misses.
+        unsafe {
+            use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let sp = p.stages.as_ptr().cast::<i8>();
+            _mm_prefetch(sp, _MM_HINT_T0);
+            _mm_prefetch(sp.wrapping_add(64), _MM_HINT_T0);
+        }
         let list_id = list.id();
         self.begin_raw_list(list_id);
         let epochs = || (list_id, list.indirect_epoch(), list.texture_writes(), list.rt_write_epoch());
@@ -7945,6 +7954,7 @@ impl State {
                 if !stage.root_srv_ops.is_empty() {
                     _mm_prefetch(stage.root_srv_ops.as_ptr() as *const i8, _MM_HINT_T0);
                 }
+                _mm_prefetch(stage.plan.tables.as_ptr().cast::<i8>(), _MM_HINT_T0);
                 if stage_idx + 1 < p.stages.len() {
                     _mm_prefetch(std::ptr::from_ref(&p.stages[stage_idx + 1]) as *const i8, _MM_HINT_T0);
                 }

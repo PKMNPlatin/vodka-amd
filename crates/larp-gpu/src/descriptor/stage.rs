@@ -1578,8 +1578,17 @@ pub(crate) fn quick_with_slot(r: &Record) -> Option<QuickSlot> {
         0 => {
             let slot = TABLE.slot_made(r.i)?;
             let key = slot.key.load(Acquire);
+            if !answers(key, r.generation) {
+                return None;
+            }
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `slot.view` shares this 16-byte `KeyView` cache line; prefetching
+            // `Kept` hides the L3 miss if `seen.named_ready_opt` falls through to `take_with_quick`.
+            unsafe {
+                core::arch::x86_64::_mm_prefetch(slot.view.load(Relaxed).cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+            }
             let flags = (key >> 32) as u32;
-            answers(key, r.generation).then_some(QuickSlot {
+            Some(QuickSlot {
                 quick: Quick {
                     index: key as u32,
                     texture: flags & TEXTURE != 0,
@@ -1593,9 +1602,17 @@ pub(crate) fn quick_with_slot(r: &Record) -> Option<QuickSlot> {
                 let (i, generation) = carried_entry(r)?;
                 let slot = PLACED_TABLE.slot_made(i)?;
                 let key = slot.key.load(Acquire);
+                if !answers(key, generation) {
+                    return None;
+                }
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: non-faulting prefetch of `Kept` Cache Line 0 from the same `KeyView` line.
+                unsafe {
+                    core::arch::x86_64::_mm_prefetch(slot.view.load(Relaxed).cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+                }
                 let flags = (key >> 32) as u32;
                 let words = u64::from(r.generation) << 32 | u64::from(r.i);
-                return answers(key, generation).then_some(QuickSlot {
+                return Some(QuickSlot {
                     quick: Quick {
                         index: key as u32,
                         texture: flags & TEXTURE != 0,
