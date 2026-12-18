@@ -125,7 +125,7 @@ struct List {
 struct Recorded {
     uploads: Vec<Vec<u8>>,
     host: Option<Arc<HostLease>>,
-    state: crate::draw::State,
+    state: Box<crate::draw::State>,
     earlier: Vec<Part>,
     gate: Vec<ValueWait>,
     compute: bool,
@@ -329,7 +329,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -420,11 +420,13 @@ const SPARE_STATES_MOST: usize = 128;
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
-/// recording. At most [`SPARE_STATES_MOST`] of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+/// recording. Boxed so detaching, merging, and recycling swap an 8-byte
+/// pointer instead of copying the multi-KiB `State` struct by value.
+/// At most [`SPARE_STATES_MOST`] of them.
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
+fn spare_state() -> Box<crate::draw::State> {
     let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
     spare.unwrap_or_default()
 }
@@ -477,15 +479,13 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let mut cleared: smallvec::SmallVec<[Box<crate::draw::State>; 32]> = smallvec::SmallVec::new();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear_for_recycle();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < SPARE_STATES_MOST {
-                spare.push(state);
-            }
+            cleared.push(state);
         }
         drop(_uploads);
         if !ran.contains(&i) {
@@ -494,6 +494,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         host.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !cleared.is_empty() {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        let room = SPARE_STATES_MOST.saturating_sub(spare.len());
+        spare.extend(cleared.drain(..cleared.len().min(room)));
     }
 }
 
@@ -893,12 +898,12 @@ impl Recorded {
         Some((host, std::mem::take(&mut self.earlier)))
     }
 
-    fn take_payload(&mut self) -> (Vec<Vec<u8>>, crate::draw::State) {
+    fn take_payload(&mut self) -> (Vec<Vec<u8>>, Box<crate::draw::State>) {
         (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare_state()))
     }
 }
 
-type TakenRecording = (Arc<HostLease>, Vec<Part>, Vec<ValueWait>, Vec<Vec<u8>>, crate::draw::State);
+type TakenRecording = (Arc<HostLease>, Vec<Part>, Vec<ValueWait>, Vec<Vec<u8>>, Box<crate::draw::State>);
 
 /// Both detach paths replace the entire recording under the same guard as
 /// tables_done. A repeated submission takes the spare and repeats only syncs.
@@ -927,10 +932,13 @@ fn take_recording(this: This) -> Option<TakenRecording> {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
     // The lists taken, with the places of their host lists in `taken`.
-    let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
-    let mut order = Vec::new();
+    let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::with_capacity_and_hasher(
+        lists.len(),
+        Default::default(),
+    );
+    let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
