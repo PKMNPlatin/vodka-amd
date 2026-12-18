@@ -13668,9 +13668,10 @@ impl Host {
             self.sends_signal(&mut submitted, late);
             false
         };
-        // Steal from the back while the closer drains the front.
+        // Steal from the back while the closer drains the front, and ensure no
+        // list can reach ExecuteCommandLists while still in recording state.
         for list in runs.iter().rev() {
-            list.finish_pending_close();
+            list.ensure_closed();
         }
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
@@ -14452,6 +14453,31 @@ impl HostList {
         );
     }
 
+    /// Ensures the native command list is closed before `Reset()`, `release()`,
+    /// or `ExecuteCommandLists()`, closing an unexpectedly `Open` list rather
+    /// than triggering `DXGI_ERROR_INVALID_CALL` (0x887A0001).
+    fn ensure_closed(&self) {
+        let mut state = self.close_state();
+        if matches!(*state, closing::State::Open) {
+            tracing::warn!(id = self.id(), "host list still open before reset/release/submit; closing inline");
+            self.record_close();
+            self.close_inline();
+            *state = closing::State::Closed;
+            return;
+        }
+        state.finish(
+            || {
+                self.record_close();
+                self.close_inline();
+            },
+            |ticket| {
+                closing::join(ticket, self);
+                self.closed_side(LEASE_LIST);
+            },
+            || { PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed); },
+        );
+    }
+
     fn prepare_close(&self) {
         self.flush_pending_barriers();
         crate::query::close(self);
@@ -14504,7 +14530,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
+        self.ensure_closed();
         self.clear();
         self.open();
         #[cfg(feature = "diagnostics")]
@@ -14527,7 +14553,7 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
-        self.finish_pending_close();
+        self.ensure_closed();
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
     }
@@ -14545,7 +14571,7 @@ impl HostList {
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         if side == LEASE_LIST {
-            self.finish_pending_close();
+            self.ensure_closed();
         }
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
