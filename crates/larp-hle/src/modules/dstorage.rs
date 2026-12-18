@@ -238,6 +238,16 @@ extern "system" fn create_queue(
     )
 }
 
+fn staging_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_STAGING_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.clamp(16, 1024) << 20)
+    })
+}
+
 /// Adapted from VGLALALA/vodka-rdna#80 (@ddxsuperman) and
 /// VictoryX-dev/Revive#107. Keep the console budget for low or unknown RAM.
 fn staging_floor(ram_gib: Option<u64>) -> u64 {
@@ -250,7 +260,7 @@ fn staging_floor(ram_gib: Option<u64>) -> u64 {
 
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = u64::from(size).max(staging_floor(total_ram_gib()));
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(staging_floor(total_ram_gib())));
     tracing::debug!(size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.set_staging(effective);
@@ -645,15 +655,22 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
+        Some(_) => 8,
         None => 8,
     }
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    parallelism.max(1).min(memory_cap(ram_gib))
+    // Cap default workers at 8 on 12+ logical threads so streaming bursts do
+    // not oversubscribe 8-core CPUs alongside game jobs and list translation.
+    let cpu_cap = if parallelism >= 12 {
+        8
+    } else if parallelism >= 8 {
+        (parallelism / 2).max(4)
+    } else {
+        parallelism.max(1)
+    };
+    cpu_cap.min(memory_cap(ram_gib))
 }
 
 // On smaller CPUs a burst of ordinary reads can occupy every logical
@@ -722,7 +739,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 next_id: 0,
                 next_seq: 0,
                 staged: 0,
-                staging: staging_floor(total_ram_gib()),
+                staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                 starved: false,
                 clock: [0; 4],
                 now: 0,
@@ -2180,15 +2197,16 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
         assert_eq!(dstorage_workers_for(Some(23), 16), 6);
         assert_eq!(dstorage_workers_for(Some(24), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(33), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(65), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(128), 32), 8);
         assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 8), 4);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }
@@ -2201,13 +2219,13 @@ mod queue_tests {
             (primary, burst_workers_for(base, primary, ecores))
         };
         assert_eq!(pool(32, 12, 0), (2, 2));
-        assert_eq!(pool(32, 13, 0), (12, 0));
-        assert_eq!(pool(32, 15, 0), (12, 0));
-        assert_eq!(pool(32, 16, 0), (12, 0));
-        assert_eq!(pool(64, 16, 0), (16, 0));
+        assert_eq!(pool(32, 13, 0), (8, 0));
+        assert_eq!(pool(32, 15, 0), (8, 0));
+        assert_eq!(pool(32, 16, 0), (8, 0));
+        assert_eq!(pool(64, 16, 0), (8, 0));
         assert_eq!(pool(16, 16, 0), (4, 0));
         assert_eq!(pool(32, 16, 6), (6, 0));
-        assert_eq!(pool(32, 17, 0), (12, 0));
+        assert_eq!(pool(32, 17, 0), (8, 0));
     }
 
     fn test_lanes(staging: u64) -> Lanes {
