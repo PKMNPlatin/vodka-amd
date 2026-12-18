@@ -2539,6 +2539,7 @@ pub(crate) fn record_words(handle: u64) -> [u64; 4] {
 
 /// Snapshot live view slots in entry order. The caller verifies the masked
 /// indices against the heap extent before batching (as for `record_words`).
+#[cfg(test)]
 #[inline]
 pub(crate) fn read_records_table_batch(table: u64, entries: &[u32], index_mask: u32, out: &mut [[u64; 4]]) {
     assert_eq!(entries.len(), out.len());
@@ -2562,6 +2563,47 @@ pub(crate) fn read_records_handles(handles: &[u64], out: &mut [[u64; 4]]) {
     read_records_batch(handles, out, |&handle| handle, read_words::<8>);
 }
 
+pub(crate) fn read_records_table_batch_into(
+    table: u64,
+    entries: &[u32],
+    index_mask: u32,
+    out: &mut Vec<[u64; 4]>,
+) {
+    out.clear();
+    if entries.is_empty() {
+        return;
+    }
+    out.reserve(entries.len());
+    // SAFETY: `read_records_batch_uninit` initializes every element in `0..entries.len()`.
+    unsafe {
+        read_records_batch_uninit(
+            entries,
+            &mut out.spare_capacity_mut()[..entries.len()],
+            |&entry| table.checked_add(u64::from(entry & index_mask) * 32).unwrap_or(0),
+            read_words::<8>,
+        );
+        out.set_len(entries.len());
+    }
+}
+
+pub(crate) fn read_records_handles_into(handles: &[u64], out: &mut Vec<[u64; 4]>) {
+    out.clear();
+    if handles.is_empty() {
+        return;
+    }
+    out.reserve(handles.len());
+    // SAFETY: `read_records_batch_uninit` initializes every element in `0..handles.len()`.
+    unsafe {
+        read_records_batch_uninit(
+            handles,
+            &mut out.spare_capacity_mut()[..handles.len()],
+            |&handle| handle,
+            read_words::<8>,
+        );
+        out.set_len(handles.len());
+    }
+}
+
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
@@ -2570,37 +2612,62 @@ fn read_records_batch<T>(
     entries: &[T],
     out: &mut [[u64; 4]],
     handle_of: impl Fn(&T) -> u64,
+    read: impl FnMut(u64) -> [u32; 8],
+) {
+    debug_assert_eq!(entries.len(), out.len());
+    // SAFETY: `MaybeUninit<[u64; 4]>` has the same layout as `[u64; 4]`, and
+    // `read_records_batch_uninit` writes every element before returning.
+    let out_uninit = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<std::mem::MaybeUninit<[u64; 4]>>(), out.len())
+    };
+    read_records_batch_uninit(entries, out_uninit, handle_of, read);
+}
+
+#[inline]
+fn read_records_batch_uninit<T>(
+    entries: &[T],
+    out: &mut [std::mem::MaybeUninit<[u64; 4]>],
+    handle_of: impl Fn(&T) -> u64,
     mut read: impl FnMut(u64) -> [u32; 8],
 ) {
+    use std::mem::MaybeUninit;
     use std::sync::atomic::Ordering;
     const CHUNK: usize = 32;
     debug_assert_eq!(entries.len(), out.len());
-    let mut pending = [(0, &STRIPE[0].0, 0); CHUNK];
+    if entries.is_empty() {
+        return;
+    }
+    let mut pending: [MaybeUninit<(u64, &'static std::sync::atomic::AtomicU64, u64)>; CHUNK] =
+        [const { MaybeUninit::uninit() }; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
-        let batch = &mut pending[..entries.len()];
-        for (slot, entry) in batch.iter_mut().zip(entries) {
-            let handle = handle_of(entry);
+        let len = entries.len();
+        for i in 0..len {
+            let handle = handle_of(&entries[i]);
             let counter = stripe(handle);
-            *slot = (handle, counter, counter.load(Ordering::Acquire));
+            pending[i].write((handle, counter, counter.load(Ordering::Acquire)));
         }
-        for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {
+        for i in 0..len {
+            // SAFETY: initialized in the loop above for `0..len`.
+            let (handle, _, before) = unsafe { pending[i].assume_init() };
             if handle == 0 || handle > u64::MAX - 31 {
-                *words = [0; 4];
+                out[i].write([0; 4]);
             } else if before & STRIPE_WRITERS == 0 {
                 // SAFETY: eight u32s and four u64s have identical size and validity.
-                *words = unsafe { std::mem::transmute(read(handle)) };
+                out[i].write(unsafe { std::mem::transmute(read(handle)) });
             }
         }
         // Pair with writing()'s release fence before validating every counter.
         std::sync::atomic::fence(Ordering::Acquire);
-        for (&(handle, counter, before), words) in batch.iter().zip(out) {
+        for i in 0..len {
+            // SAFETY: initialized in the first loop for `0..len`.
+            let (handle, counter, before) = unsafe { pending[i].assume_init() };
             if (before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before)
                 && handle != 0
                 && handle <= u64::MAX - 31
             {
                 // Reuse the single-record reader's spin, yield and park policy.
                 // SAFETY: same array conversion as above.
-                *words = unsafe { std::mem::transmute(read_striped(handle, || read(handle))) };
+                out[i].write(unsafe { std::mem::transmute(read_striped(handle, || read(handle))) });
             }
         }
     }

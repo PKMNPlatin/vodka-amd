@@ -1271,16 +1271,15 @@ impl TableSnapshot {
         halves: &[u32],
         mut handle: impl FnMut(u32) -> u64,
     ) {
-        use crate::descriptor::{read_records_handles, read_records_table_batch};
+        use crate::descriptor::{read_records_handles_into, read_records_table_batch_into};
         use crate::tablefill::INDEX;
-        self.entries.resize(built.entries.len(), [0; 4]);
         self.handles.clear();
         if all {
             if let Some(table) = full_table {
-                read_records_table_batch(table, &built.entries, INDEX, &mut self.entries);
+                read_records_table_batch_into(table, &built.entries, INDEX, &mut self.entries);
             } else {
                 self.handles.extend(built.entries.iter().map(|&e| handle(e & INDEX)));
-                read_records_handles(&self.handles, &mut self.entries);
+                read_records_handles_into(&self.handles, &mut self.entries);
             }
         } else {
             // A standing list only visits named or selected slots. Keep the
@@ -1323,20 +1322,27 @@ impl TableSnapshot {
                     take(k);
                 }
             }
-            self.sparse.resize(self.handles.len(), [0; 4]);
-            read_records_handles(&self.handles, &mut self.sparse);
-            for (&i, &record) in self.indices.iter().zip(&self.sparse) {
-                self.entries[i] = record;
+            if !self.handles.is_empty() {
+                if self.entries.len() < built.entries.len() {
+                    self.entries.resize(built.entries.len(), [0; 4]);
+                }
+                read_records_handles_into(&self.handles, &mut self.sparse);
+                for (&i, &record) in self.indices.iter().zip(&self.sparse) {
+                    self.entries[i] = record;
+                }
             }
         }
-        self.capture_halves(halves, handle);
+        if halves.is_empty() {
+            self.halves.clear();
+        } else {
+            self.capture_halves(halves, handle);
+        }
     }
 
     fn capture_halves(&mut self, halves: &[u32], mut handle: impl FnMut(u32) -> u64) {
         self.handles.clear();
         self.handles.extend(halves.iter().map(|&dword| handle(dword / 8)));
-        self.halves.resize(halves.len(), [0; 4]);
-        crate::descriptor::read_records_handles(&self.handles, &mut self.halves);
+        crate::descriptor::read_records_handles_into(&self.handles, &mut self.halves);
     }
 }
 
@@ -11971,9 +11977,10 @@ impl State {
                 let in_heap = view_records_in(heap, table);
                 snapshot.handles.clear();
                 snapshot.handles.extend(viewed.iter().map(|&(k, ..)| table_handle(table, in_heap, k)));
-                snapshot.sparse.resize(viewed.len(), [0; 4]);
-                crate::descriptor::read_records_handles(&snapshot.handles, &mut snapshot.sparse);
-                snapshot.entries.resize(built.entries.len(), [0; 4]);
+                crate::descriptor::read_records_handles_into(&snapshot.handles, &mut snapshot.sparse);
+                if snapshot.entries.len() < built.entries.len() {
+                    snapshot.entries.resize(built.entries.len(), [0; 4]);
+                }
                 for (&(_, _, i), &record) in viewed.iter().zip(&snapshot.sparse) {
                     snapshot.entries[i] = record;
                 }
