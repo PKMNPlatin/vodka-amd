@@ -2429,16 +2429,23 @@ impl ProgressCounts {
     fn since(self, previous: Self) -> Activity {
         let disk = self.disk.saturating_sub(previous.disk);
         let queued = self.loads.saturating_sub(previous.loads).saturating_sub(disk);
-        let work = if self.misses.saturating_sub(previous.misses) > 0 {
+        let misses = self.misses.saturating_sub(previous.misses);
+        let makes = self.makes.saturating_sub(previous.makes);
+        let hits = self.hits.saturating_sub(previous.hits);
+        let work = if misses > 0 {
             ProgressWork::Compiling
-        } else if self.makes.saturating_sub(previous.makes) > 0 {
+        } else if makes > 0 {
             ProgressWork::Building
         } else if queued > 0 || self.passes.saturating_sub(previous.passes) > 0 {
             ProgressWork::Preparing
         } else {
             ProgressWork::Unknown
         };
-        Activity { loading: disk > 0 || self.hits.saturating_sub(previous.hits) > 0, work }
+        // Only treat shader-cache hits as "loading from cache" when actual
+        // disk blobs are loading or no cold compilation/builds occurred in the
+        // same tick — otherwise shared vertex/pixel shaders during a cold
+        // compile make the banner flip back and forth every 250–500 ms.
+        Activity { loading: disk > 0 || (hits > 0 && misses == 0 && makes == 0), work }
     }
 }
 
@@ -2468,11 +2475,12 @@ struct ProgressText {
 struct ProgressWindow {
     previous: ProgressCounts,
     last: Activity,
+    held: Option<ProgressText>,
 }
 
 impl ProgressWindow {
     fn new(baseline: ProgressCounts) -> Self {
-        Self { previous: baseline, last: Activity::default() }
+        Self { previous: baseline, last: Activity::default(), held: None }
     }
 
     fn tick(&mut self, now: ProgressCounts, waiting: u64, of: u64, listing: bool) -> ProgressText {
@@ -2480,6 +2488,7 @@ impl ProgressWindow {
         self.previous = now;
         if waiting == 0 {
             self.last = Activity::default();
+            self.held = None;
             if of == 0 || listing {
                 return ProgressText { headline: "Checking shader cache...", detail: None, meter: false };
             }
@@ -2488,6 +2497,12 @@ impl ProgressWindow {
         let loading = current.loading || self.last.loading;
         let work = current.work.max(self.last.work);
         self.last = current;
+        if !loading && work == ProgressWork::Unknown {
+            if let Some(prev) = self.held {
+                return prev;
+            }
+            return ProgressText { headline: "Preparing pipelines...", detail: None, meter: true };
+        }
         let (headline, detail) = if loading {
             let detail = match work {
                 ProgressWork::Compiling => Some("Compiling missing shaders..."),
@@ -2503,7 +2518,9 @@ impl ProgressWindow {
             };
             (headline, None)
         };
-        ProgressText { headline, detail, meter: true }
+        let text = ProgressText { headline, detail, meter: true };
+        self.held = Some(text);
+        text
     }
 }
 
@@ -4126,10 +4143,10 @@ mod tests {
             (ProgressCounts { loads: 2, ..empty }, preparing, None), // Writer queue only.
             (ProgressCounts { hits: 1, ..empty }, loading, None),
             (ProgressCounts { loads: 1, disk: 1, ..empty }, loading, None),
-            (ProgressCounts { hits: 1, makes: 1, ..empty }, loading, Some(building)),
+            (ProgressCounts { hits: 1, makes: 1, ..empty }, building, None),
             (ProgressCounts { misses: 1, ..empty }, compiling, None),
             (ProgressCounts { misses: 1, makes: 1, ..empty }, compiling, None),
-            (ProgressCounts { misses: 1, hits: 1, ..empty }, loading, Some(missing)),
+            (ProgressCounts { misses: 1, hits: 1, ..empty }, compiling, None),
             (ProgressCounts { misses: 1, disk: 1, loads: 2, makes: 1, ..empty }, loading, Some(missing)),
             // No cache, damaged bytes or a rejected blob followed by a successful make.
             (ProgressCounts { makes: 1, ..empty }, building, None),
@@ -4166,7 +4183,7 @@ mod tests {
         assert_eq!(loading.detail, None);
         assert_ne!(loading, mixed);
         let stale = window.tick(warm, 4, 12, false);
-        assert_eq!(stale.headline, "Preparing pipelines...");
+        assert_eq!(stale.headline, loading.headline);
         assert_eq!(stale.detail, None);
     }
 
