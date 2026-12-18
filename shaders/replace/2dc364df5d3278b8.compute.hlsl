@@ -368,6 +368,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const int    stepX    = select(cellDiff.x < 0.0f, -1, select(cellDiff.x > 0.0f, 1, 0));
         const int    stepY    = select(cellDiff.y < 0.0f, -1, select(cellDiff.y > 0.0f, 1, 0));
 
+        // Hoist dot(reconstruct_ray(pNdc), N) * invLinearZ outside the 6xN probe loop.
+        const float nDotCamX   = dot(float3(cam8.z, cam24.y, cam40.x), N);
+        const float nDotCamY   = dot(float3(cam8.w, cam24.z, cam40.y), N);
+        const float nDotCamZ   = dot(float3(cam24.x, cam24.w, cam40.z), N);
+        const float nDotUVxZ   = (2.0f * nDotCamX) * invLinearZ;
+        const float nDotUVyZ   = (-2.0f * nDotCamY) * invLinearZ;
+        const float nDotUV0Z   = (nDotCamZ - nDotCamX + nDotCamY) * invLinearZ;
+        const float negPlaneDZ = negPlaneD * invLinearZ;
+
         [loop]
         for (uint pass = 0u; pass < 6u; ++pass)
         {
@@ -393,18 +402,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
                 uint pWord0 = pRaw.x;
                 float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
-                float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
-                float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
-                float3 pN   = decode_norm8x3(pRaw.z);
+                float3 pNRaw = mad(0.00784313772f, float3(pRaw.z & 255u, (pRaw.z >> 8u) & 255u, (pRaw.z >> 16u) & 255u), -1.0f);
+                float ndot   = max(0.0f, dot(pNRaw, N) * rsqrt(dot(pNRaw, pNRaw)));
 
-                float2 dGrid = mad(gridSizeF, pUV, -gridPos);
-                float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
-                float ndot     = max(0.0f, dot(pN, N));
-                float pPlaneD  = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
-                float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
-                float absDz    = abs(pZ - linearZ);
-                float wDepth   = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
-                float w        = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
+                float2 dGrid     = mad(gridSizeF, pUV, -gridPos);
+                float pPlaneD    = mad(mad(nDotUVxZ, pUV.x, mad(nDotUVyZ, pUV.y, nDotUV0Z)), pZ, negPlaneDZ);
+                float wSpatPlane = exp2(mad(-500000.0f, pPlaneD * pPlaneD, -2.88539004f * dot(dGrid, dGrid)));
+                float absDz      = abs(pZ - linearZ);
+                float wDepth     = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
+                float w          = ((ndot * ndot) * wSpatPlane) * wDepth;
 
                 float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
                 if (fbScore > bestFallbackScore)
@@ -417,7 +423,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 {
                     risWeightSum += w;
                     float u = hash24_to_unit(probeIdx + bnZBits);
-                    if (u < (w / risWeightSum))
+                    if (u * risWeightSum < w)
                     {
                         risIdx = (int)probeIdx;
                     }
@@ -428,8 +434,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
                     if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
 
-                    float key = exp2(log2(u) / w);
-                    if (key > minW)
+                    float logMinW = select(minW > 0.0f, log2(minW), -126.0f);
+                    if (log2(u) > w * logMinW)
                     {
                         topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
                         topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
@@ -697,21 +703,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float mip1    = min(3.0f, mip0 + 1.0f);
             float mipFrac = frac(mipF);
 
-            float res0 = (float)(8u >> ((uint)mip0 & 31u));
-            float2 uv0 = mad(8.0f * clamp(octUV * res0, 0.5f, res0 - 0.5f), 1.0f / res0, tileXY) * invAtlasSize;
+            uint  mip0I = (uint)mip0 & 31u;
+            float res0  = (float)(8u >> mip0I);
+            float2 uv0  = mad(clamp(octUV * res0, 0.5f, res0 - 0.5f), (float)(1u << mip0I), tileXY) * invAtlasSize;
             float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
 
-            float res1 = (float)(8u >> ((uint)mip1 & 31u));
-            float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
+            uint  mip1I = (uint)mip1 & 31u;
+            float res1  = (float)(8u >> mip1I);
+            float2 uv1  = mad(clamp(octUV * res1, 0.5f, res1 - 0.5f), (float)(1u << mip1I), tileXY) * invAtlasSize;
             float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
             if (sp == 0u)
             {
                 float x     = min(10.0f, 0.0199999996f * linearZ);
-                float exP   = exp2(1.44269502f * x);
-                float exN   = exp2(-1.44269502f * x);
-                float th    = saturate((exP - exN) / (exP + exN));
+                float e2x   = exp2(2.88539004f * x);
+                float th    = saturate((e2x - 1.0f) / (e2x + 1.0f));
                 float aoExp = max(cbMain224.z, cbMain224.w * (th * th));
                 float aoScale = exp2(log2(saturate(bentDotN)) * aoExp);
                 outSpec1Tex[pix] = float4(specRGB * aoScale, 0.0f);
