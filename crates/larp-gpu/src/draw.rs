@@ -8323,16 +8323,15 @@ impl State {
                             };
                             values[usize::from(dst)].write(bias);
                         }
+                        crate::pipeline::host::UserDataOp::PromotedSrvShifts { dst } => {
+                            values[usize::from(dst)].write(promoted_srv_shifts);
+                        }
                         crate::pipeline::host::UserDataOp::HostWord { dst, kind, slot, dword } => {
                             let val = self.host_word(compute, kind, slot, u32::from(dword), memory.as_ref());
                             values[usize::from(dst)].write(val);
                         }
                         crate::pipeline::host::UserDataOp::Other { dst, root, slot, dword } => {
-                            let val = if root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) {
-                                promoted_srv_shifts
-                            } else {
-                                self.user_value(compute, slot, root, dword)
-                            };
+                            let val = self.user_value(compute, slot, root, dword);
                             values[usize::from(dst)].write(val);
                         }
                     }

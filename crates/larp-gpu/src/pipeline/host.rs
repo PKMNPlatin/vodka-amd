@@ -591,6 +591,7 @@ pub(crate) enum UserDataOp {
     ConstantRun { dst: u16, slot: u8, src: u16, count: u16 },
     Table { dst: u16, slot: u8, dword: u16 },
     ViewBias { dst: u16, slot: u8 },
+    PromotedSrvShifts { dst: u16 },
     HostWord { dst: u16, kind: u32, slot: u8, dword: u16 },
     Other { dst: u16, root: larp_shader::RootType, slot: u8, dword: u32 },
 }
@@ -624,6 +625,9 @@ fn compile_user_data_ops(ops: &[larp_shader::emit::UserData]) -> Box<[UserDataOp
             }
             RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
                 out.push(UserDataOp::ViewBias { dst, slot: u.slot });
+            }
+            RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) => {
+                out.push(UserDataOp::PromotedSrvShifts { dst });
             }
             RootType::Other(kind) if u.dword <= u32::from(u16::MAX) => {
                 out.push(UserDataOp::HostWord { dst, kind, slot: u.slot, dword: u.dword as u16 });
