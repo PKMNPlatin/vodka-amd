@@ -1064,6 +1064,10 @@ pub(crate) struct BuiltPipeline {
     pub(crate) rr_observe: u8,
     /// Precomputed `stages.iter().any(|s| s.stores)` for indirect epoch bumps.
     pub(crate) any_stage_stores: bool,
+    /// True when a multi-stage graphics pipeline shares a single
+    /// `D3D12_SHADER_VISIBILITY_ALL` descriptor table for `SLOT_TABLES`,
+    /// requiring all stages of a draw to read from the same scratch chunk.
+    pub(crate) shared_tables: bool,
 }
 
 /// Runtime metadata belongs to the finished pipeline. The same translation
@@ -1108,10 +1112,12 @@ impl ParamMasks {
 
     fn srv(&mut self, param: u32, slot: u8, stores: bool) {
         use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites};
-        // SLOT_TABLES is a read-only scratch table even in a writing
-        // pipeline. System root descriptors are always data-volatile.
+        // SLOT_TABLES points to the list's CPU-written scratch upload chunk
+        // (`list.scratch_words`), which the GPU never writes, so GPU write
+        // epochs (`indirect_epoch`/`texture_writes`) never invalidate it.
+        // System root descriptors are always data-volatile.
         let rtas = sites::is_rtas_slot(slot);
-        if slot == SLOT_TABLES || rtas || (!stores && !matches!(slot, SLOT_MEMORY | SLOT_SHIFTS | SLOT_STRIDES)) {
+        if rtas || (!stores && !matches!(slot, SLOT_TABLES | SLOT_MEMORY | SLOT_SHIFTS | SLOT_STRIDES)) {
             self.mark(param, rtas);
         }
     }
@@ -1412,7 +1418,14 @@ impl HostPipeline {
                     translation(s, q, fallback, lean.of(i)).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
+        let both_use_tables = compute.is_none()
+            && stages.len() >= 2
+            && stages.iter().enumerate().all(|(i, &(s, _, q))| {
+                translation(s, q, fallback, lean.of(i))
+                    .is_some_and(|tr| tr.host.root_srvs.contains(&larp_shader::emit::SLOT_TABLES))
+            });
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
+        let mut shared_tables_param: Option<u32> = None;
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1512,6 +1525,12 @@ impl HostPipeline {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                     };
                     if tabled {
+                        if !uav && both_use_tables {
+                            if let Some(param) = shared_tables_param {
+                                push_out((slot, param));
+                                continue;
+                            }
+                        }
                         let range_flags = if uav {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                         } else {
@@ -1530,7 +1549,11 @@ impl HostPipeline {
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                        push_out((slot, params.len() as u32));
+                        let param = params.len() as u32;
+                        if !uav && both_use_tables {
+                            shared_tables_param = Some(param);
+                        }
+                        push_out((slot, param));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1539,7 +1562,11 @@ impl HostPipeline {
                                     pDescriptorRanges: range,
                                 },
                             },
-                            ShaderVisibility: visibility,
+                            ShaderVisibility: if !uav && both_use_tables {
+                                D3D12_SHADER_VISIBILITY_ALL
+                            } else {
+                                visibility
+                            },
                         });
                         continue;
                     }
@@ -2040,6 +2067,7 @@ impl HostPipeline {
                 indirect_guarded,
                 rr_observe,
                 any_stage_stores,
+                shared_tables: false,
             });
         }
         let Some(g) = g else {
@@ -2115,6 +2143,7 @@ impl HostPipeline {
                 indirect_guarded: false,
                 rr_observe: 0,
                 any_stage_stores,
+                shared_tables: shared_tables_param.is_some(),
             });
         }
 
@@ -2276,6 +2305,7 @@ impl HostPipeline {
             indirect_guarded: false,
             rr_observe: 0,
             any_stage_stores,
+            shared_tables: shared_tables_param.is_some(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2857,7 +2887,7 @@ mod tests {
     #[test]
     fn static_param_masks_use_final_indices_and_pipeline_wide_stores() {
         let read = binding_stage(false);
-        let always = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5);
+        let always = (1 << 1) | (1 << 2) | (1 << 4);
         let read_only = (1 << 3) | (1 << 9) | (1 << 10) | (1 << 11);
         assert_eq!(derive_static_param_masks(&[]), (0, 0));
         assert_eq!(derive_static_param_masks(std::slice::from_ref(&read)), (always | read_only, 1 << 4));
