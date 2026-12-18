@@ -338,26 +338,27 @@ thread_local! {
     static ABI_SHRINK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Master kill switch for promoted direct root-signature bindings
-/// (`LARP_PROMOTE_BINDINGS`, default ON on NVIDIA/Intel and OFF on AMD where
-/// RDNA's unified L0/L1 cache does not need ULDC/L1TEX offloading and the
-/// extra ~100k SetGraphicsRoot* calls/frame saturate thin-list workers; set
-/// `LARP_PROMOTE_BINDINGS=1` or `0` to override).
+/// Explicit `LARP_PROMOTE_BINDINGS` override from the process environment, if set.
+fn global_promote_bindings_explicit() -> Option<bool> {
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *EXPLICIT.get_or_init(|| {
+        std::env::var("LARP_PROMOTE_BINDINGS").ok().map(|v| {
+            let t = v.trim();
+            !matches!(t, "0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        })
+    })
+}
+
+/// Master kill switch for auto-promoted direct root-signature bindings
+/// (`LARP_PROMOTE_BINDINGS`, default ON on native Windows and NVIDIA/Intel,
+/// and default OFF on AMD under Wine/Proton where vkd3d-proton pays a heavy
+/// CPU tax for ~100k extra SetGraphicsRoot* calls/frame; set `1` or `0` to override).
 pub fn promote_bindings_enabled() -> bool {
     !PROMOTE_CBVS_DISABLED.with(|c| c.get()) && global_promote_bindings_enabled()
 }
 
 pub(super) fn global_promote_bindings_enabled() -> bool {
-    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    if let Some(on) = *EXPLICIT.get_or_init(|| {
-        std::env::var("LARP_PROMOTE_BINDINGS").ok().map(|v| {
-            let t = v.trim();
-            !matches!(t, "0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        })
-    }) {
-        return on;
-    }
-    !host_is_amd()
+    global_promote_bindings_explicit().unwrap_or_else(|| !(host_is_amd() && super::on_wine()))
 }
 
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose

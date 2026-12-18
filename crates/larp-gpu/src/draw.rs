@@ -3566,7 +3566,7 @@ fn transient_mode() -> TransientMode {
     }) {
         return mode;
     }
-    if larp_shader::emit::host_is_amd() {
+    if larp_shader::emit::host_is_amd() && crate::host::on_wine() {
         TransientMode::Off
     } else if cfg!(feature = "diagnostics") {
         // Diagnostics must still run carry_checked, constcheck and shows.
@@ -3738,7 +3738,7 @@ impl Default for StagedMemo {
             })
         }) {
             Some(on) => on,
-            None => !larp_shader::emit::host_is_amd(),
+            None => !(larp_shader::emit::host_is_amd() && crate::host::on_wine()),
         };
         Self {
             entries: if enabled { vec![StagedMemoEntry::default(); STAGED_MEMO_LEN] } else { Vec::new() },
