@@ -3550,18 +3550,30 @@ enum TransientMode {
 }
 
 fn transient_mode() -> TransientMode {
-    static MODE: std::sync::OnceLock<TransientMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        const FLAG: &str = "LARP_TRANSIENT_TABLE_CACHE";
-        if !opt_flag(FLAG) {
-            TransientMode::Off
-        } else if cfg!(feature = "diagnostics") || std::env::var(FLAG).is_ok_and(|v| v.trim().eq_ignore_ascii_case("probe")) {
-            // Diagnostics must still run carry_checked, constcheck and shows.
-            TransientMode::Probe
-        } else {
-            TransientMode::Reuse
-        }
-    })
+    static EXPLICIT: std::sync::OnceLock<Option<TransientMode>> = std::sync::OnceLock::new();
+    const FLAG: &str = "LARP_TRANSIENT_TABLE_CACHE";
+    if let Some(mode) = *EXPLICIT.get_or_init(|| {
+        std::env::var(FLAG).ok().map(|v| {
+            let t = v.trim();
+            if matches!(t.to_ascii_lowercase().as_str(), "off" | "0" | "false") {
+                TransientMode::Off
+            } else if cfg!(feature = "diagnostics") || t.eq_ignore_ascii_case("probe") {
+                TransientMode::Probe
+            } else {
+                TransientMode::Reuse
+            }
+        })
+    }) {
+        return mode;
+    }
+    if larp_shader::emit::host_is_amd() {
+        TransientMode::Off
+    } else if cfg!(feature = "diagnostics") {
+        // Diagnostics must still run carry_checked, constcheck and shows.
+        TransientMode::Probe
+    } else {
+        TransientMode::Reuse
+    }
 }
 
 #[derive(Default)]
@@ -3711,7 +3723,7 @@ impl Built {
 /// changes and PUBLISHED covers mip exchanges after removal from the index.
 /// Never retain a Taken pointer or a readability decision here.
 struct StagedMemo {
-    entries: Box<[StagedMemoEntry; STAGED_MEMO_LEN]>,
+    entries: Vec<StagedMemoEntry>,
     epoch: u16,
     scope: StagedScope,
     enabled: bool,
@@ -3719,12 +3731,20 @@ struct StagedMemo {
 
 impl Default for StagedMemo {
     fn default() -> Self {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let enabled = match *EXPLICIT.get_or_init(|| {
+            std::env::var("LARP_STAGED_MEMO").ok().map(|v| {
+                !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false")
+            })
+        }) {
+            Some(on) => on,
+            None => !larp_shader::emit::host_is_amd(),
+        };
         Self {
-            entries: Box::new([StagedMemoEntry::default(); STAGED_MEMO_LEN]),
+            entries: if enabled { vec![StagedMemoEntry::default(); STAGED_MEMO_LEN] } else { Vec::new() },
             epoch: 1,
             scope: StagedScope::default(),
-            enabled: *ON.get_or_init(|| opt_flag("LARP_STAGED_MEMO")),
+            enabled,
         }
     }
 }
@@ -3732,6 +3752,9 @@ impl Default for StagedMemo {
 impl StagedMemo {
     #[inline]
     fn sync(&mut self, scope: StagedScope) {
+        if !self.enabled {
+            return;
+        }
         if self.scope != scope {
             self.scope = scope;
             self.epoch = self.epoch.wrapping_add(1);
