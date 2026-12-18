@@ -353,6 +353,22 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
+// Hand-written DoF bicubic composite pair (VS_TileGridDefaultPass + PS_CompositeIndirectDrawBlend):
+// eliminates the rect_list_gs Geometry Shader and early-discards |cocBias| <= 0.5 pixels to skip
+// 118 MB/frame of RGBA16F ROP RMW. Retired globally only for NVIDIA #2811 (USER_ZERO); safe on
+// AMD Linux/RADV (no quad derivatives, no tile culling, exact 606783/999999 heap slots).
+const DOF_COMPOSITE_VS: ReplacementKey = (ReplacementHash(0xe732_a8b4_bea4_c0dd), "vertex");
+const DOF_COMPOSITE_PS: ReplacementKey = (ReplacementHash(0x456f_02b5_2910_aabc), "pixel");
+
+fn dof_composite_supported(amd: bool, wine: bool, null: u32, heap_view: u32) -> bool {
+    amd && wine
+        && !larp_shader::emit::heap_first_lane_enabled()
+        && null == 999_999
+        && heap_view == 606_783
+        && !std::env::var("LARP_DOF_REPLACE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
 // load() validates the container and recalculates this digest. Older packs,
@@ -460,6 +476,14 @@ impl Replacements {
             larp_shader::emit::host_is_amd(),
             crate::host::on_wine(),
             larp_shader::emit::host_max_wave(),
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+        ) {
+            return None;
+        }
+        if (key == DOF_COMPOSITE_VS || key == DOF_COMPOSITE_PS) && !dof_composite_supported(
+            larp_shader::emit::host_is_amd(),
+            crate::host::on_wine(),
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::heap_view_slot(),
         ) {
