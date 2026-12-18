@@ -298,7 +298,8 @@ latestInclude="$(find "$repository/shaders" -type f \( -name '*.hlsli' -o -name 
     sort -n | tail -1 | cut -d' ' -f2-)"
 shaderFiles=()
 hasHlsl=false
-for source in "$shaderSource"/*.hlsl "$shaderSource"/*.views "$shaderSource"/*.interface; do
+for source in "$shaderSource"/*.hlsl "$shaderSource"/*.views "$shaderSource"/*.interface \
+    "$shaderSource"/*.cbvs "$shaderSource"/*.srvs "$shaderSource"/*.tsrvs "$shaderSource"/*.tuavs; do
     [ -f "$source" ] || continue
     file="${source##*/}"
     stem="${file%.*}"
@@ -341,7 +342,7 @@ rootFiles=(vodka.exe vodka-launcher.exe LICENSE README.md CHANGELOG.md)
 declare -A subfolders=(
     [scripts]='^get-runtimes\.ps1$'
     [licenses]='^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
-    [shader-replace]='^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
+    [shader-replace]='^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 )
 copyNames=(LICENSE README.md CHANGELOG.md scripts/get-runtimes.ps1 licenses/D3D12MA-LICENSE.txt
     licenses/D3D12MA-NOTICES.txt licenses/VI-Ultrawide-CREDITS.txt)
