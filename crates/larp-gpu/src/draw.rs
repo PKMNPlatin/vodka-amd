@@ -14708,11 +14708,26 @@ impl Built {
     /// shift (`4, 8, or 12`), for packing into bits `28..29` on `packed_shifts` shaders.
     fn refresh_shifts(&mut self, host: &crate::descriptor::host::HostHeap) {
         self.shifted.clear();
-        for (k, &w) in self.words.iter().enumerate() {
-            if w & larp_shader::emit::BYTES_IN_HEAP == 0 {
-                let sh = host.slot_shift(w);
+        let Some(held) = host.shifts_held_if_nonzero() else {
+            return;
+        };
+        let title_null = host.title_null();
+        let skip_flags = larp_shader::emit::BYTES_IN_HEAP | larp_shader::emit::CONSTANTS_IN_HEAP;
+        for &e in &self.entries {
+            if Lasts::of(e) == Lasts::Textures {
+                continue;
+            }
+            let k = e & crate::tablefill::INDEX;
+            let Some(&w) = self.words.get(k as usize) else {
+                continue;
+            };
+            if w == title_null || w & skip_flags != 0 {
+                continue;
+            }
+            if let Some(a) = held.get(w as usize) {
+                let sh = a.load(std::sync::atomic::Ordering::Relaxed);
                 if sh != 0 && sh < 16 {
-                    self.shifted.push((k as u32, sh >> 2));
+                    self.shifted.push((k, sh >> 2));
                 }
             }
         }

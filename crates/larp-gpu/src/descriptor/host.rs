@@ -1779,6 +1779,15 @@ impl HostHeap {
             .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Returns the raw-view shift table slice when at least one slot currently
+    /// holds a non-zero raw-buffer shift (`4, 8, or 12`), or `None` when none
+    /// exist so `Built::refresh_shifts` can skip scanning the 1 MB table.
+    #[inline(always)]
+    pub(crate) fn shifts_held_if_nonzero(&self) -> Option<&[std::sync::atomic::AtomicU8]> {
+        let s = &self.shifts.as_ref()?.1;
+        (s.nonzero_raw.load(std::sync::atomic::Ordering::Acquire) != 0).then_some(&s.held[..])
+    }
+
     /// Records the encoded DXIL SRV/UAV shape of host slot `index`.
     #[inline]
     pub(crate) fn set_slot_shape(&self, index: u32, shape: u8) {
@@ -3653,6 +3662,8 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     /// Encoded DXIL SRV/UAV shape currently stored in each slot, for O(1)
     /// Tier-3 descriptor-table verification.
     shape: Box<[std::sync::atomic::AtomicU8]>,
+    /// Number of slots currently holding a non-zero raw-buffer shift (`1..16`).
+    nonzero_raw: std::sync::atomic::AtomicU32,
 }
 // SAFETY: `buffer` owns the mapping for as long as `Shifts` lives; a slot's
 // dword has one writer at a time ([`write_shift`]).
@@ -3684,7 +3695,7 @@ impl<B> Shifts<B> {
             unsafe { card.add(larp_shader::emit::SLOT_STRIDES_COUNT as usize - 2).write(cap) };
         }
         let shape = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held, shape }
+        Self { buffer, card, held, shape, nonzero_raw: std::sync::atomic::AtomicU32::new(0) }
     }
 }
 
@@ -3907,13 +3918,21 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
         return;
     };
     // (A shift past a byte never equals what is held, and is stored.)
-    let same = u32::from(held.load(Relaxed)) == shift;
+    let old = held.load(Relaxed);
+    let same = u32::from(old) == shift;
     #[cfg(feature = "diagnostics")]
     SHIFTS_SET[usize::from(same)].fetch_add(1, Relaxed);
     if same {
         return;
     }
     held.store(shift as u8, Relaxed);
+    let was_raw = old != 0 && old < 16;
+    let is_raw = shift != 0 && shift < 16;
+    if !was_raw && is_raw {
+        shifts.nonzero_raw.fetch_add(1, std::sync::atomic::Ordering::Release);
+    } else if was_raw && !is_raw {
+        shifts.nonzero_raw.fetch_sub(1, Relaxed);
+    }
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
