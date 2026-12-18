@@ -339,15 +339,25 @@ thread_local! {
 }
 
 /// Master kill switch for promoted direct root-signature bindings
-/// (`LARP_PROMOTE_BINDINGS`, default ON; `0`/`off`/`false` disables all
-/// promoted CBVs, SRVs, table SRVs, samplers, table UAVs, and packed shifts).
+/// (`LARP_PROMOTE_BINDINGS`, default ON on NVIDIA/Intel and OFF on AMD where
+/// RDNA's unified L0/L1 cache does not need ULDC/L1TEX offloading and the
+/// extra ~100k SetGraphicsRoot* calls/frame saturate thin-list workers; set
+/// `LARP_PROMOTE_BINDINGS=1` or `0` to override).
 pub fn promote_bindings_enabled() -> bool {
     !PROMOTE_CBVS_DISABLED.with(|c| c.get()) && global_promote_bindings_enabled()
 }
 
 pub(super) fn global_promote_bindings_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"))
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(on) = *EXPLICIT.get_or_init(|| {
+        std::env::var("LARP_PROMOTE_BINDINGS").ok().map(|v| {
+            let t = v.trim();
+            !matches!(t, "0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        })
+    }) {
+        return on;
+    }
+    !host_is_amd()
 }
 
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
