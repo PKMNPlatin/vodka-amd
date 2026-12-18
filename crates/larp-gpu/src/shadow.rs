@@ -5197,11 +5197,6 @@ pub(crate) fn zeros() -> Option<u64> {
     zeros_res().map(|z| z.1)
 }
 
-/// The 64 KiB zero-filled buffer resource backing [`zeros`].
-pub(crate) fn zeros_buffer() -> Option<&'static ID3D12Resource> {
-    zeros_res().map(|z| &z.0)
-}
-
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
 /// our code they were made (`std::panic::Location` of the caller of
 /// `find`; s1's backtraces had no symbols): the first of each

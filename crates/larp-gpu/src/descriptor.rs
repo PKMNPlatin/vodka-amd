@@ -1015,15 +1015,6 @@ fn shape_hash_packed(unordered: bool, words: &[u32; 24]) -> u64 {
     h ^ (h >> 31)
 }
 
-/// A shape's hash matching [`shape_hash_packed`] for a materialized [`Shape`].
-#[inline(always)]
-fn shape_hash(shape: &Shape) -> u64 {
-    let mut words = [0u32; 24];
-    words[..14].copy_from_slice(&shape.1);
-    words[14..24].copy_from_slice(&shape.2[..10]);
-    shape_hash_packed(shape.0, &words)
-}
-
 /// Branchless AVX2 comparison of two 32-byte-aligned 96-byte packed shapes.
 #[inline(always)]
 fn packed_words_eq(a: &[u32; 24], b: &[u32; 24]) -> bool {
@@ -1740,6 +1731,7 @@ fn words_for(view: View) -> [u32; 2] {
 
 /// The view descriptor is already normalized. Only the record uses the
 /// resource key: staging still sees the original resource description.
+#[cfg(test)]
 fn words_for_placed_normalized(view: &View) -> [u32; 2] {
     let View::Placed(unordered, resource, desc) = view else { unreachable!() };
     words_for_placed(*unordered, resource, desc, true)
@@ -2483,36 +2475,6 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     view_at(i, generation)
-}
-
-#[cold]
-#[inline(never)]
-fn direct_bytes_slow(i: u32, generation: u32, end: u32) -> Option<Option<(u64, u32)>> {
-    let view = view_at(i, generation)?;
-    Some(match view {
-        View::Constant(address, size) => Some((address, size)),
-        ref other => host::buffer_range(other)
-            .map(|(address, len)| (address, len.min(u64::from(end)) as u32)),
-    })
-}
-
-/// Fast path for `State::direct_constants`: extracts `(address, size)` directly
-/// from a `CONSTANT` record without constructing a 128-byte [`View`] on the
-/// caller's stack. Returns `None` if no live view is recorded at `handle`,
-/// `Some(None)` if the view holds no buffer, or `Some(Some((address, size)))`.
-#[inline]
-pub(crate) fn direct_bytes_at(handle: u64, end: u32) -> Option<Option<(u64, u32)>> {
-    if handle == 0 {
-        return None;
-    }
-    let [tag, i, generation] = read_record::<3>(handle);
-    if tag != VIEW_TAG {
-        return None;
-    }
-    if generation >> KIND_SHIFT == CONSTANT {
-        return Some(Some(constant_parts(i, generation)));
-    }
-    direct_bytes_slow(i, generation, end)
 }
 
 /// The address in the record words `i` and `generation`, if they name a

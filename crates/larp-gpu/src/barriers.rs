@@ -1486,10 +1486,6 @@ impl Read {
         }
     }
 
-    fn statements(&self) -> impl Iterator<Item = (usize, &Texture, bool)> {
-        self.textures.iter().zip(&self.says).map(|(texture, &(at, written))| (at, texture, written))
-    }
-
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
         self.kept.push(g);

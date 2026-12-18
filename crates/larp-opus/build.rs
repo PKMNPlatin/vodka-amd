@@ -58,7 +58,6 @@ fn main() {
     let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let presume_avx2 = x86 && features.split(',').any(|f| f == "avx2");
     let presume_sse41 = presume_avx2 || (x86 && features.split(',').any(|f| f == "sse4.1"));
-    let release = std::env::var("PROFILE").as_deref() == Ok("release");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
     println!("cargo:rerun-if-env-changed=PROFILE");
 

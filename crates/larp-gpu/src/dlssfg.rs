@@ -1229,6 +1229,7 @@ fn next_signal(sent: u64) -> Option<u64> {
     sent.checked_add(1).filter(|&n| n != u64::MAX)
 }
 
+#[cfg(test)]
 fn retire_completed<T>(holds: &mut Vec<(u64, T)>, finished: Finished) {
     holds.retain(|(target, _)| *target > finished.0);
 }
@@ -2895,34 +2896,6 @@ pub(crate) fn before_resize() {
         crate::streamline::resizing();
         SL_PRESENTS.store(0, Relaxed);
     }
-}
-
-/// Final spin-wait margin (`1.5 ms`) before a paced present deadline so OS
-/// `Condvar::wait_timeout` timer overshoot does not jitter FG frame pacing.
-const PACER_SPIN_MARGIN: Duration = Duration::from_micros(1500);
-
-/// Sleeps on `WAITING` up to `PACER_SPIN_MARGIN` before `at`, then drops the
-/// `PRESENTING` lock and spins the final tail to hit `at` cleanly.
-fn wait_for_deadline<'a>(
-    guard: std::sync::MutexGuard<'a, Option<Presenting>>,
-    at: Instant,
-) -> std::sync::MutexGuard<'a, Option<Presenting>> {
-    let now = Instant::now();
-    if at <= now {
-        return guard;
-    }
-    let remaining = at - now;
-    if remaining > PACER_SPIN_MARGIN {
-        return WAITING
-            .wait_timeout(guard, remaining - PACER_SPIN_MARGIN)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-    }
-    drop(guard);
-    while Instant::now() < at {
-        std::hint::spin_loop();
-    }
-    held(&PRESENTING)
 }
 
 /// The thread that shows the pictures that wait, each at its time.

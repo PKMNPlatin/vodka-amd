@@ -249,20 +249,6 @@ pub(crate) fn frame_drew(frame: u64, world: bool) {
     }
 }
 
-/// Where the next presented frame goes ([`shoot`]).
-static SHOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Saves the next presented frame as `path` (PNG, full size), the layer's
-/// panel left out. Returns at once: the thread that asks may be the one
-/// that presents.
-pub fn shoot(path: PathBuf) {
-    *SHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
-}
-
-pub(crate) fn take_shot() -> Option<PathBuf> {
-    SHOT.lock().unwrap_or_else(|e| e.into_inner()).take()
-}
-
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too

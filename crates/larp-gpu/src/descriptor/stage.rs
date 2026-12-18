@@ -145,8 +145,6 @@ const IDLE_FRAMES: u64 = 60;
 const SWEEP_FRAMES: u64 = 30;
 const PRESSURE_IDLE_FRAMES: u64 = 4;
 const PRESSURE_SWEEP_FRAMES: u64 = 4;
-/// Frames of inactivity after which an idle thread's per-frame `FrameSet` ends.
-const DEAD_MINE_FRAMES: u64 = 16;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -2876,15 +2874,6 @@ impl Mine {
     }
 }
 
-/// Clears an entry's published key slot if it still answers `generation`.
-fn clear_released_key(slot: &KeyView, generation: u32) {
-    let key = slot.key.load(Acquire);
-    if answers(key, generation) && slot.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
-        count(N::Cleared);
-    }
-}
-
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
 /// Called with the view table locked. Returns whether the page exists so
@@ -3423,7 +3412,7 @@ pub(crate) fn line(frames: f64) {
     for page in PLACED_TABLE.pages.iter().filter_map(OnceLock::get) {
         kept_named += page.slots.iter().filter(|s| s.key.load(Relaxed) != 0).count();
     }
-    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
+    let named = NAMED.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
     tracing::debug!(
         "  entries of views of placed memory whose end is told (placed textures, mip handles, pieces of streamed \
          buffers) per frame: {:.1} given at a view's write and {:.1} writes of a record that had one ({:.1} of both \

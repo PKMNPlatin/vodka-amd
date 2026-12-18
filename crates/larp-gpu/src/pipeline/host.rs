@@ -682,11 +682,6 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
-    /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
-    pub(crate) quad: bool,
-    /// The stage fell back to the unreplaced translation after D3D12 refused
-    /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
-    pub(crate) fallback: bool,
     /// Whether it runs its translation with nothing promoted and no
     /// replacement (`Shader::unpromoted_translated`) for the sun-tile
     /// guard or a pipeline layout fallback.
@@ -950,18 +945,6 @@ impl Stage {
     }
 }
 
-fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
-    params
-        .iter()
-        .map(|p| match p.ParameterType {
-            // SAFETY: ParameterType selects the union field.
-            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
-            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
-            _ => 2,
-        })
-        .sum()
-}
-
 /// Allocated once per host PSO only when tracing is enabled. First use is
 /// scoped to State::bind, independent of any prebind during creation.
 pub(crate) struct BindTrace {
@@ -1060,9 +1043,6 @@ pub(crate) struct BuiltPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
-    /// Precomputed `stages.iter().any(|s| s.plan.lists)` so `State::bind` avoids
-    /// walking stages per draw.
-    pub(crate) has_lists: bool,
     /// Precomputed check for the full-resolution water resolve compute shader
     /// so `State::water_arguments` avoids per-dispatch `eq_ignore_ascii_case`.
     pub(crate) is_water_resolve: bool,
@@ -1078,8 +1058,6 @@ pub(crate) struct BuiltPipeline {
     /// Precomputed RR observation bitmask: bit 0 = view (`71883e40620a567a`),
     /// bit 1 = hit distance (`63381c3250b287fa`).
     pub(crate) rr_observe: u8,
-    /// Precomputed `!(replaced || stores || stores_images)` for the first stage.
-    pub(crate) gpu_command_only: bool,
     /// Precomputed `stages.iter().any(|s| s.stores)` for indirect epoch bumps.
     pub(crate) any_stage_stores: bool,
 }
@@ -1496,8 +1474,6 @@ impl HostPipeline {
                 heap_structures: !stage_fallback
                     && !stage_lean
                     && crate::shader_replace::heap_structures(&shader.hash),
-                quad,
-                fallback: stage_fallback,
                 lean: stage_lean,
                 plan_lists: plan.lists,
                 plan_memory: plan.memory,
@@ -2008,7 +1984,6 @@ impl HostPipeline {
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
-            let has_lists = bound.iter().any(|s| s.plan.lists);
             let is_water_resolve = bound
                 .first()
                 .is_some_and(|s| s.shader.hash.eq_ignore_ascii_case(crate::draw::water::RESOLVE));
@@ -2033,10 +2008,6 @@ impl HostPipeline {
                     rr_observe |= 2;
                 }
             }
-            let gpu_command_only = bound.first().is_some_and(|s| {
-                let sh = s.translated();
-                !(sh.replaced || sh.stores || sh.stores_images)
-            });
             let any_stage_stores = bound.iter().any(|s| s.stores);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
@@ -2058,14 +2029,12 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
-                has_lists,
                 is_water_resolve,
                 dispatch_skip_period,
                 after_dispatch_wait,
                 indirect_bounded,
                 indirect_guarded,
                 rr_observe,
-                gpu_command_only,
                 any_stage_stores,
             });
         }
@@ -2114,7 +2083,6 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
-            let has_lists = bound.iter().any(|s| s.plan.lists);
             let any_stage_stores = bound.iter().any(|s| s.stores);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
@@ -2136,14 +2104,12 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
-                has_lists,
                 is_water_resolve: false,
                 dispatch_skip_period: 0,
                 after_dispatch_wait: None,
                 indirect_bounded: None,
                 indirect_guarded: false,
                 rr_observe: 0,
-                gpu_command_only: false,
                 any_stage_stores,
             });
         }
@@ -2273,7 +2239,6 @@ impl HostPipeline {
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
-        let has_lists = bound.iter().any(|s| s.plan.lists);
         let any_stage_stores = bound.iter().any(|s| s.stores);
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
@@ -2300,14 +2265,12 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
-            has_lists,
             is_water_resolve: false,
             dispatch_skip_period: 0,
             after_dispatch_wait: None,
             indirect_bounded: None,
             indirect_guarded: false,
             rr_observe: 0,
-            gpu_command_only: false,
             any_stage_stores,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -2882,8 +2845,6 @@ mod tests {
             promoted_samplers: vec![(0, 0, 1, 15)],
             walks_listed: false,
             heap_structures: false,
-            quad: false,
-            fallback: false,
             lean: false,
             plan,
         }

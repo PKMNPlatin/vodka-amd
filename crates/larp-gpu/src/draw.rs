@@ -743,13 +743,9 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
-    /// Resolved direct-constant root SRV addresses for the current host list ([`DirectMemo`]).
-    direct: DirectMemo,
     /// Whole-stage table-list memo bypassing `stage_lists` when bound table
     /// slots, persistent write counts, and `Seen` epochs are unchanged.
     stage_memo: StageListMemo,
-    /// Monotonic counter bumped on table binds so card-copy direct-constant snapshots invalidate on rebind.
-    fills: u64,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -2562,7 +2558,6 @@ impl State {
         self.invalidate_bundle_views();
         self.transient_tables.invalidate();
         self.memo.clear();
-        self.direct.clear();
         self.stage_memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -3035,70 +3030,6 @@ impl Reads<'_> {
 /// emptied ([`SlotTable::reuse`]): the empty at a list's end skips the
 /// slots no bind of the list touched, whose lists, behind boxes of their
 /// own, are empty already.
-/// Max distinct `(entry, read_end)` direct-constant lookups cached inline per
-/// [`SlotTable`] (covers >99% of pass/frame/object constant tables with zero
-/// heap allocation).
-const DIRECT_SLOT_CAP: usize = 4;
-
-/// Inline per-slot cache for non-snapshot [`State::direct_constants`] answers,
-/// avoiding `descriptor::direct_bytes_at` (`read_record::<3>`) and `DirectMemo`
-/// hashing while the bound table slot, host list refresh epoch, view heap, and
-/// persistent write count stay unchanged.
-#[derive(Clone, Copy, Default)]
-struct DirectEntryCache {
-    refresh_key: (u64, u64),
-    writes: u64,
-    heap: usize,
-    len: u8,
-    entries: [(u32, u32, u64); DIRECT_SLOT_CAP],
-}
-
-impl DirectEntryCache {
-    #[inline(always)]
-    fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    #[inline(always)]
-    fn get(&self, refresh_key: (u64, u64), writes: u64, heap: usize, entry: u32, read_end: u32) -> Option<u64> {
-        if self.len == 0 || self.refresh_key != refresh_key || self.writes != writes || self.heap != heap {
-            return None;
-        }
-        let n = usize::from(self.len);
-        for &(e, end, gpu) in &self.entries[..n] {
-            if e == entry && end == read_end {
-                return Some(gpu);
-            }
-        }
-        None
-    }
-
-    #[inline(always)]
-    fn put(&mut self, refresh_key: (u64, u64), writes: u64, heap: usize, entry: u32, read_end: u32, gpu: u64) {
-        if self.refresh_key != refresh_key || self.writes != writes || self.heap != heap {
-            self.refresh_key = refresh_key;
-            self.writes = writes;
-            self.heap = heap;
-            self.len = 1;
-            self.entries[0] = (entry, read_end, gpu);
-            return;
-        }
-        let n = usize::from(self.len);
-        for slot in &mut self.entries[..n] {
-            if slot.0 == entry && slot.1 == read_end {
-                slot.2 = gpu;
-                return;
-            }
-        }
-        if n < DIRECT_SLOT_CAP {
-            self.entries[n] = (entry, read_end, gpu);
-            self.len = (n + 1) as u8;
-        } else {
-            self.entries[0] = (entry, read_end, gpu);
-        }
-    }
-}
-
 struct SlotTable {
     table: u64,
     described: Described,
@@ -3106,7 +3037,6 @@ struct SlotTable {
     /// Monotonic generation bumped whenever this slot's bound table, fill, or
     /// root-parameter binding changes (never 0 once initialized).
     slot_gen: u64,
-    direct_cache: DirectEntryCache,
     built: Box<Built>,
 }
 
@@ -3117,7 +3047,6 @@ impl Default for SlotTable {
             described: Described::None,
             used: false,
             slot_gen: 1,
-            direct_cache: DirectEntryCache::default(),
             built: Box::default(),
         }
     }
@@ -3127,7 +3056,6 @@ impl SlotTable {
     #[inline(always)]
     fn bump_gen(&mut self) {
         self.slot_gen = self.slot_gen.wrapping_add(1).max(1);
-        self.direct_cache.clear();
     }
 
     /// Its list emptied ([`Built::reuse`]); nothing to do where it was not
@@ -4164,40 +4092,6 @@ impl Seen {
         self.ready_from_flags(list, f, kind, texture)
     }
 
-    #[inline]
-    fn ready_with(
-        &mut self,
-        n: usize,
-        kind: ResourceType,
-        texture: bool,
-        sync: impl FnOnce(&mut Self),
-    ) -> Option<Lasts> {
-        if texture {
-            if kind != ResourceType::Srv {
-                return None;
-            }
-            sync(self);
-            (self.slot_flags(n) & SEEN_TEXTURE != 0).then_some(Lasts::Textures)
-        } else if kind == ResourceType::Uav {
-            let f = self.slot_flags(n);
-            if f & SEEN_OWNED_WRITE != 0 {
-                return Some(Lasts::List);
-            }
-            sync(self);
-            (self.slot_flags(n) & SEEN_WRITE != 0).then_some(Lasts::Buffers)
-        } else {
-            let f = self.slot_flags(n);
-            if f & SEEN_OWNED_READ != 0 {
-                return Some(Lasts::List);
-            }
-            if f & SEEN_OBJECT_READ != 0 {
-                return Some(Lasts::Opening);
-            }
-            sync(self);
-            (self.slot_flags(n) & SEEN_READ != 0).then_some(Lasts::Buffers)
-        }
-    }
-
     /// Slot `n`'s view was made readable in `list`, `steady` so.
     fn made_ready(&mut self, list: &HostList, n: usize, steady: Steady) {
         match steady {
@@ -4508,7 +4402,7 @@ fn piece_constants<'l>(list: &'l HostList, address: u64, size: u32) -> Option<Co
         inc_card_constants(10);
         return None;
     };
-    let Some((buffer, offset, gpu, remaining, to)) = list.scratch_view_sized(u64::from(size)) else {
+    let Some((buffer, offset, _gpu, _remaining, to)) = list.scratch_view_sized(u64::from(size)) else {
         inc_card_constants(11);
         return None;
     };
@@ -4518,7 +4412,7 @@ fn piece_constants<'l>(list: &'l HostList, address: u64, size: u32) -> Option<Co
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::Scratch { buffer, offset, gpu, remaining, snapshot: true })
+    Some(Constants::Scratch { buffer, offset })
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -4528,19 +4422,14 @@ enum Constants<'l> {
     /// 16 bytes: the card reads the fed heap's bytes where they are.
     InHeap(u32),
     /// Lent slice of the list's scratch buffer (zero COM AddRef/Release,
-    /// `GetDesc`, or `GetGPUVirtualAddress` round-trips). `snapshot` is true
-    /// when bytes were already copied from a piece (`piece_constants`), false
-    /// when deferred-filled from title memory.
+    /// `GetDesc`, or `GetGPUVirtualAddress` round-trips).
     Scratch {
         buffer: windows::core::InterfaceRef<'l, ID3D12Resource>,
         offset: u64,
-        gpu: u64,
-        remaining: u64,
-        snapshot: bool,
     },
     /// At this byte of a buffer of the host's, on 256 bytes with room for
-    /// the view (`bool`: true if already in card memory, false if CPU-filled scratch).
-    At(ID3D12Resource, u64, bool),
+    /// the view.
+    At(ID3D12Resource, u64),
     /// Point-in-list card/piece copy of the view's bytes.
     Copied(ID3D12Resource, u64),
 }
@@ -4608,7 +4497,7 @@ fn table_constants<'l>(
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             hold_fed_once(fed_held, list, shadow, address, u64::from(size), Who::TableCbv);
-            return Ok(Some(Constants::At(shadow.buffer.clone(), offset, true)));
+            return Ok(Some(Constants::At(shadow.buffer.clone(), offset)));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
@@ -4645,7 +4534,7 @@ fn table_constants<'l>(
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
             inc_card_constants(which);
-            return Some(Constants::At(shadow.buffer.clone(), offset, true));
+            return Some(Constants::At(shadow.buffer.clone(), offset));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -4705,242 +4594,13 @@ fn table_constants<'l>(
     if owned_status != crate::regions::OwnedStatus::None {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
-    let Some((buffer, offset, gpu, remaining, to)) = list.scratch_view_sized(u64::from(size)) else {
+    let Some((buffer, offset, _gpu, _remaining, to)) = list.scratch_view_sized(u64::from(size)) else {
         return Ok(None);
     };
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Ok(Some(Constants::Scratch { buffer, offset, gpu, remaining, snapshot: false }))
-}
-
-/// The most answers a [`DirectMemo`] holds in its overflow victim map: at one
-/// more it is emptied.
-const DIRECT_MEMO_MOST: usize = 1 << 12;
-/// 2-way set-associative cache in front of [`DirectMemo::at`]: 256 sets ×
-/// 2 ways × 32 B = 16 KiB (one 64-byte cache line per set), doubling capacity
-/// to cut overflow spills into `DirectMemo::at` while keeping each lookup
-/// inside a single cache line.
-const DIRECT_FAST_SETS: usize = 256;
-/// Sentinel GPU virtual address encoding `None` inside 8 bytes (D3D12 GPU
-/// virtual addresses are never `u64::MAX`).
-const DIRECT_NONE_GPU: u64 = u64::MAX;
-/// High bit of [`DirectSlot::made`] marks a snapshot-bound entry whose low 31
-/// bits hold the `fills` count it was created at (`0` = valid all epoch).
-const DIRECT_MADE_SNAPSHOT: u32 = 1 << 31;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DirectSlot {
-    key: (u64, u32, u32),
-    gpu: u64,
-    made: u32,
-    epoch: u32,
-}
-
-impl Default for DirectSlot {
-    fn default() -> Self {
-        Self { key: (0, 0, 0), gpu: DIRECT_NONE_GPU, made: 0, epoch: 0 }
-    }
-}
-
-impl DirectSlot {
-    #[inline(always)]
-    fn decode_gpu(self) -> Option<u64> {
-        (self.gpu != DIRECT_NONE_GPU).then_some(self.gpu)
-    }
-
-    #[inline(always)]
-    fn valid_for(self, fills: u64) -> bool {
-        self.made == 0 || (fills < u64::from(DIRECT_MADE_SNAPSHOT) && self.made == ((fills as u32) | DIRECT_MADE_SNAPSHOT))
-    }
-
-    #[inline(always)]
-    fn made_u64(self) -> u64 {
-        if self.made == 0 { 0 } else { u64::from(self.made & !DIRECT_MADE_SNAPSHOT) + 1 }
-    }
-}
-
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Default)]
-struct DirectSet([DirectSlot; 2]);
-
-const _: () = {
-    assert!(std::mem::size_of::<DirectSlot>() == 32);
-    assert!(std::mem::size_of::<DirectSet>() == 64);
-};
-
-#[inline(always)]
-fn direct_fast_idx(key: (u64, u32, u32)) -> usize {
-    let h = (key.0 >> 4)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (u64::from(key.1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-        ^ u64::from(key.2);
-    ((h ^ (h >> 32)) as usize) & (DIRECT_FAST_SETS - 1)
-}
-
-/// Where a host list's root SRVs of table constant views read
-/// ([`State::direct_constants`]), by `(address, size, end)`: resolved once per
-/// list refresh epoch (`HostList::refresh_key`), emptied at another list, reset,
-/// or when full. Card-copy snapshots stay cached until the next table bind (`fills`).
-struct DirectMemo {
-    list: (u64, u64),
-    epoch: u32,
-    /// True once at least one live 2-way set entry evicted into `at` in the
-    /// current epoch; while false, `get` skips probing `at` completely.
-    spilled: bool,
-    /// Inline 1-entry MRU slot checked before hashing or dereferencing `fast`.
-    last: DirectSlot,
-    fast: Box<[DirectSet; DIRECT_FAST_SETS]>,
-    at: crate::host::FastMap<(u64, u32, u32), (Option<u64>, u64)>,
-}
-
-impl Default for DirectMemo {
-    fn default() -> Self {
-        Self {
-            list: (0, 0),
-            epoch: 1,
-            spilled: false,
-            last: DirectSlot::default(),
-            fast: Box::new([DirectSet::default(); DIRECT_FAST_SETS]),
-            at: crate::host::FastMap::default(),
-        }
-    }
-}
-
-impl DirectMemo {
-    #[inline]
-    fn bump_epoch(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.epoch = 1;
-            self.last = DirectSlot::default();
-            self.fast.fill(DirectSet::default());
-        }
-    }
-
-    #[inline]
-    fn clear(&mut self) {
-        self.list = (0, 0);
-        if self.spilled {
-            self.at.clear();
-            self.spilled = false;
-        }
-        self.bump_epoch();
-    }
-
-    #[inline]
-    fn get_with_kind(&mut self, list: (u64, u64), fills: u64, key: (u64, u32, u32)) -> Option<(Option<u64>, bool)> {
-        if self.list != list {
-            self.list = list;
-            if self.spilled {
-                self.at.clear();
-                self.spilled = false;
-            }
-            self.bump_epoch();
-            return None;
-        }
-        let epoch = self.epoch;
-        if self.last.epoch == epoch && self.last.key == key {
-            return self.last.valid_for(fills).then_some((self.last.decode_gpu(), self.last.made != 0));
-        }
-        let idx = direct_fast_idx(key);
-        let set = &self.fast[idx].0;
-        if set[0].epoch == epoch && set[0].key == key {
-            self.last = set[0];
-            return set[0].valid_for(fills).then_some((set[0].decode_gpu(), set[0].made != 0));
-        }
-        if set[1].epoch == epoch && set[1].key == key {
-            self.last = set[1];
-            return set[1].valid_for(fills).then_some((set[1].decode_gpu(), set[1].made != 0));
-        }
-        if !self.spilled {
-            return None;
-        }
-        let &(gpu, made) = self.at.get(&key)?;
-        if made == 0 || made == fills + 1 {
-            // Promote overflow hit back into the 2-way L1 fast set so subsequent
-            // draws with the same constant view hit without probing `self.at`.
-            if let Some(encoded) = encode_direct_made(made) {
-                let set = &mut self.fast[idx].0;
-                let evicted = set[1];
-                set[1] = set[0];
-                set[0] = DirectSlot {
-                    key,
-                    gpu: gpu.unwrap_or(DIRECT_NONE_GPU),
-                    made: encoded,
-                    epoch,
-                };
-                if evicted.epoch == epoch && evicted.key != key {
-                    self.at.insert(evicted.key, (evicted.decode_gpu(), evicted.made_u64()));
-                }
-            }
-            Some((gpu, made != 0))
-        } else {
-            None
-        }
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline]
-    fn get(&mut self, list: (u64, u64), fills: u64, key: (u64, u32, u32)) -> Option<Option<u64>> {
-        self.get_with_kind(list, fills, key).map(|(gpu, _)| gpu)
-    }
-
-    #[inline]
-    fn put(&mut self, key: (u64, u32, u32), gpu: Option<u64>, snapshot: Option<u64>) {
-        let made_u64 = snapshot.map_or(0, |fills| fills + 1);
-        let Some(made) = encode_direct_made(made_u64) else {
-            if self.at.len() >= DIRECT_MEMO_MOST {
-                self.at.clear();
-                self.bump_epoch();
-            }
-            self.at.insert(key, (gpu, made_u64));
-            self.spilled = true;
-            return;
-        };
-        let slot = DirectSlot {
-            key,
-            gpu: gpu.unwrap_or(DIRECT_NONE_GPU),
-            made,
-            epoch: self.epoch,
-        };
-        self.last = slot;
-        let idx = direct_fast_idx(key);
-        let set = &mut self.fast[idx].0;
-        if set[0].epoch != self.epoch || set[0].key == key {
-            set[0] = slot;
-            return;
-        }
-        if set[1].epoch != self.epoch || set[1].key == key {
-            set[1] = set[0];
-            set[0] = slot;
-            return;
-        }
-        let evicted = set[1];
-        if self.at.len() >= DIRECT_MEMO_MOST {
-            self.at.clear();
-            self.spilled = false;
-            self.bump_epoch();
-            let fresh = DirectSlot { epoch: self.epoch, ..slot };
-            self.fast[idx].0[0] = fresh;
-            return;
-        }
-        self.at.insert(evicted.key, (evicted.decode_gpu(), evicted.made_u64()));
-        self.spilled = true;
-        set[1] = set[0];
-        set[0] = slot;
-    }
-}
-
-#[inline(always)]
-fn encode_direct_made(made: u64) -> Option<u32> {
-    if made == 0 {
-        Some(0)
-    } else {
-        let fills = made - 1;
-        (fills < u64::from(DIRECT_MADE_SNAPSHOT)).then_some((fills as u32) | DIRECT_MADE_SNAPSHOT)
-    }
+    Ok(Some(Constants::Scratch { buffer, offset }))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -6661,9 +6321,6 @@ impl State {
         self.pipeline = pipeline as usize;
         self.resolved_pipeline = Self::speculative_resolve(pipeline);
         self.heaps = [0; 2];
-        // Invalidates card-copy snapshots in `self.direct` while preserving
-        // host-list non-snapshot direct constant addresses across coalesced lists.
-        self.fills = self.fills.wrapping_add(1);
         self.graphics.reuse();
         self.compute.reuse();
         self.vertex = [VertexView::default(); 32];
@@ -6781,9 +6438,7 @@ impl State {
             part,
             scratch,
             memo,
-            direct,
             stage_memo,
-            fills,
             input_vertex,
             input_index,
             input_copies,
@@ -6917,9 +6572,7 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
-        direct.clear();
         stage_memo.clear();
-        *fills = 0;
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
@@ -7313,7 +6966,6 @@ impl State {
             at.bump_gen();
         }
         set(self.roots(compute), slot, Root::Table(handle));
-        self.fills = self.fills.wrapping_add(1);
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
@@ -13651,7 +13303,7 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
-                Ok(Some(Constants::Scratch { buffer, offset, .. })) => {
+                Ok(Some(Constants::Scratch { buffer, offset })) => {
                     // Preserve the full room of the original constant buffer view.
                     let len = u64::from(size).next_multiple_of(256);
                     let (index, made) = self.table_raw_at(heap_key, host, &buffer, offset, len, false)?;
@@ -13661,7 +13313,7 @@ impl State {
                     }
                     constants(index)
                 }
-                Ok(Some(Constants::At(buffer, offset, _) | Constants::Copied(buffer, offset))) => {
+                Ok(Some(Constants::At(buffer, offset) | Constants::Copied(buffer, offset))) => {
                     // Preserve the full room of the original constant buffer view.
                     let len = u64::from(size).next_multiple_of(256);
                     let (index, made) = self.table_raw_at(heap_key, host, &buffer, offset, len, false)?;
@@ -16962,11 +16614,6 @@ mod tests {
         s.targets_set = true;
         s.pending_replay = false;
         s.dirty_targets = false;
-        let list_key = (7, 1);
-        let fills0 = s.fills;
-        let _ = s.direct.get(list_key, fills0, (0x1000, 64, 64));
-        s.direct.put((0x1000, 64, 64), Some(0xABCD), None);
-        s.direct.put((0x2000, 64, 64), Some(0xBEEF), Some(fills0));
 
         s.reset_for_coalesce(std::ptr::null());
 
@@ -16983,9 +16630,6 @@ mod tests {
         assert_eq!(s.host_pipeline, 0x1234);
         assert_eq!(s.host_topology, Some(4));
         assert_eq!(s.heap_tables[0], (7, [0x33, 0x44], 0x9000));
-        // Non-snapshot direct constants persist, while card-copy snapshots invalidate via `fills`.
-        assert_eq!(s.direct.get(list_key, s.fills, (0x1000, 64, 64)), Some(Some(0xABCD)));
-        assert_eq!(s.direct.get(list_key, s.fills, (0x2000, 64, 64)), None);
     }
 
     #[test]
@@ -17070,28 +16714,6 @@ mod tests {
             bank.get(0xDEAD, 10, 20, 30, 0, buf_bumped, &s.table_slots[0], &mut made, |_| 9)
                 .is_none()
         );
-    }
-
-    #[test]
-    fn direct_entry_cache_invalidates_on_rebind_refresh_heap_and_writes() {
-        let mut s = State::default();
-        s.set_table_noted(false, 1, 0x1000, Some(0xAAA0));
-        let st = &mut s.table_slots[0][1];
-        st.direct_cache.put((10, 1), 0, 0xCAFE, 0, 64, 0x8000_0000);
-        st.direct_cache.put((10, 1), 0, 0xCAFE, 2, 128, 0x8000_1000);
-        assert_eq!(st.direct_cache.get((10, 1), 0, 0xCAFE, 0, 64), Some(0x8000_0000));
-        assert_eq!(st.direct_cache.get((10, 1), 0, 0xCAFE, 2, 128), Some(0x8000_1000));
-        assert_eq!(st.direct_cache.get((10, 1), 0, 0xCAFE, 0, 128), None);
-        // Refresh epoch, heap, or writes mismatch invalidates.
-        assert_eq!(st.direct_cache.get((10, 2), 0, 0xCAFE, 0, 64), None);
-        assert_eq!(st.direct_cache.get((10, 1), 1, 0xCAFE, 0, 64), None);
-        assert_eq!(st.direct_cache.get((10, 1), 0, 0xBEEF, 0, 64), None);
-        // Redundant rebind of the same handle without a new fill keeps the cache warm.
-        s.set_table_noted(false, 1, 0x1000, None);
-        assert_eq!(s.table_slots[0][1].direct_cache.get((10, 1), 0, 0xCAFE, 0, 64), Some(0x8000_0000));
-        // New transient fill or different table clears the cache via bump_gen.
-        s.set_table_noted(false, 1, 0x1000, Some(0xAAA0));
-        assert_eq!(s.table_slots[0][1].direct_cache.get((10, 1), 0, 0xCAFE, 0, 64), None);
     }
 
     #[test]
