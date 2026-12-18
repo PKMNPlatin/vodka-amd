@@ -361,6 +361,16 @@ pub(super) fn global_promote_bindings_enabled() -> bool {
     global_promote_bindings_explicit().unwrap_or_else(|| !(host_is_amd() && super::on_wine()))
 }
 
+/// Whether prebuilt shader replacements that declare promoted binding sidecars
+/// (the 4 FinalGather RT compute replacements — only 4 dispatches/frame) are
+/// allowed to load. Stays ON under AMD + Wine/Proton unless explicitly disabled
+/// via `LARP_PROMOTE_BINDINGS=0` or the thread-local [`with_promote_cbvs_disabled`]
+/// guard, preserving their GPU speedup without paying the ~100k SetGraphicsRoot*
+/// CPU tax across regular translated draws.
+pub fn promoted_replacements_enabled() -> bool {
+    !PROMOTE_CBVS_DISABLED.with(|c| c.get()) && global_promote_bindings_explicit().unwrap_or(true)
+}
+
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
 /// root parameters come out past its cap with promoted bindings is lowered
 /// again with a smaller promotion budget, then with none.

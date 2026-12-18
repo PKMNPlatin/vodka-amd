@@ -453,7 +453,7 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
-        if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
+        if base.uses_promoted_bindings() && !larp_shader::emit::promoted_replacements_enabled() {
             return None;
         }
         if key == FACE_RIG && !face_rig_supported(
