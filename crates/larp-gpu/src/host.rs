@@ -14453,16 +14453,26 @@ impl HostList {
         );
     }
 
+    #[cold]
+    #[inline(never)]
+    fn close_unexpected_open(&self, state: &mut closing::State) {
+        tracing::warn!(id = self.id(), "host list still open before reset/release/submit; closing inline");
+        self.record_close();
+        self.close_inline();
+        *state = closing::State::Closed;
+    }
+
     /// Ensures the native command list is closed before `Reset()`, `release()`,
     /// or `ExecuteCommandLists()`, closing an unexpectedly `Open` list rather
     /// than triggering `DXGI_ERROR_INVALID_CALL` (0x887A0001).
+    #[inline]
     fn ensure_closed(&self) {
         let mut state = self.close_state();
+        if matches!(*state, closing::State::Closed) {
+            return;
+        }
         if matches!(*state, closing::State::Open) {
-            tracing::warn!(id = self.id(), "host list still open before reset/release/submit; closing inline");
-            self.record_close();
-            self.close_inline();
-            *state = closing::State::Closed;
+            self.close_unexpected_open(&mut state);
             return;
         }
         state.finish(
