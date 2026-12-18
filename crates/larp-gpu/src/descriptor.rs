@@ -2563,6 +2563,39 @@ pub(crate) fn read_records_handles(handles: &[u64], out: &mut [[u64; 4]]) {
     read_records_batch(handles, out, |&handle| handle, read_words::<8>);
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn read_words8_aligned32_into(handle: u64, dst: *mut [u64; 4]) {
+    // Emit a true single 32-byte aligned AVX2 load + 32-byte store (2 uops
+    // instead of 8 scalar `movq` uops when LLVM SROA-splits `read_volatile`
+    // through `[u32; 8]`/`[u64; 4]`). Without `pure`/`nomem`, LLVM keeps this
+    // strictly inside the seqlock `before`..`fence(Acquire)`..`after` window.
+    // SAFETY: caller guarantees `handle` is a live 32-byte aligned slot and
+    // `dst` is writable for 32 bytes.
+    unsafe {
+        core::arch::asm!(
+            "vmovdqa {tmp}, ymmword ptr [{src}]",
+            "vmovdqu ymmword ptr [{dst}], {tmp}",
+            src = in(reg) handle,
+            dst = in(reg) dst,
+            tmp = out(ymm_reg) _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn read_words8_into(handle: u64, dst: *mut [u64; 4]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if handle & 31 == 0 {
+        // SAFETY: `handle` is 32-byte aligned and live; `dst` is writable.
+        unsafe { read_words8_aligned32_into(handle, dst) };
+        return;
+    }
+    // SAFETY: `dst` is writable; eight u32s and four u64s share identical layout.
+    unsafe { dst.write(std::mem::transmute(read_words::<8>(handle))) };
+}
+
 pub(crate) fn read_records_table_batch_into(
     table: u64,
     entries: &[u32],
@@ -2574,13 +2607,38 @@ pub(crate) fn read_records_table_batch_into(
         return;
     }
     out.reserve(entries.len());
-    // SAFETY: `read_records_batch_uninit` initializes every element in `0..entries.len()`.
+    let dst = &mut out.spare_capacity_mut()[..entries.len()];
+    if table == 0 {
+        for slot in dst {
+            slot.write([0; 4]);
+        }
+        // SAFETY: every element in `0..entries.len()` was just initialized.
+        unsafe { out.set_len(entries.len()) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if table & 31 == 0 {
+        // SAFETY: `table` is nonzero and 32-byte aligned, so any non-overflowing
+        // `table + (entry & index_mask) * 32` is 32-byte aligned and `<= u64::MAX - 31`;
+        // `read_records_batch_uninit_into` initializes every element in `0..entries.len()`.
+        unsafe {
+            read_records_batch_uninit_into(
+                entries,
+                dst,
+                |&entry| table.checked_add(u64::from(entry & index_mask) * 32).unwrap_or(0),
+                |handle, slot| read_words8_aligned32_into(handle, slot),
+            );
+            out.set_len(entries.len());
+        }
+        return;
+    }
+    // SAFETY: `read_records_batch_uninit_into` initializes every element in `0..entries.len()`.
     unsafe {
-        read_records_batch_uninit(
+        read_records_batch_uninit_into(
             entries,
-            &mut out.spare_capacity_mut()[..entries.len()],
+            dst,
             |&entry| table.checked_add(u64::from(entry & index_mask) * 32).unwrap_or(0),
-            read_words::<8>,
+            |handle, slot| read_words8_into(handle, slot),
         );
         out.set_len(entries.len());
     }
@@ -2592,13 +2650,13 @@ pub(crate) fn read_records_handles_into(handles: &[u64], out: &mut Vec<[u64; 4]>
         return;
     }
     out.reserve(handles.len());
-    // SAFETY: `read_records_batch_uninit` initializes every element in `0..handles.len()`.
+    // SAFETY: `read_records_batch_uninit_into` initializes every element in `0..handles.len()`.
     unsafe {
-        read_records_batch_uninit(
+        read_records_batch_uninit_into(
             handles,
             &mut out.spare_capacity_mut()[..handles.len()],
             |&handle| handle,
-            read_words::<8>,
+            |handle, slot| read_words8_into(handle, slot),
         );
         out.set_len(handles.len());
     }
@@ -2612,23 +2670,26 @@ fn read_records_batch<T>(
     entries: &[T],
     out: &mut [[u64; 4]],
     handle_of: impl Fn(&T) -> u64,
-    read: impl FnMut(u64) -> [u32; 8],
+    mut read: impl FnMut(u64) -> [u32; 8],
 ) {
     debug_assert_eq!(entries.len(), out.len());
     // SAFETY: `MaybeUninit<[u64; 4]>` has the same layout as `[u64; 4]`, and
-    // `read_records_batch_uninit` writes every element before returning.
+    // `read_records_batch_uninit_into` writes every element before returning.
     let out_uninit = unsafe {
         std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<std::mem::MaybeUninit<[u64; 4]>>(), out.len())
     };
-    read_records_batch_uninit(entries, out_uninit, handle_of, read);
+    read_records_batch_uninit_into(entries, out_uninit, handle_of, |handle, slot| {
+        // SAFETY: `slot` is writable; eight u32s and four u64s share identical layout.
+        unsafe { slot.write(std::mem::transmute(read(handle))) };
+    });
 }
 
 #[inline]
-fn read_records_batch_uninit<T>(
+fn read_records_batch_uninit_into<T>(
     entries: &[T],
     out: &mut [std::mem::MaybeUninit<[u64; 4]>],
     handle_of: impl Fn(&T) -> u64,
-    mut read: impl FnMut(u64) -> [u32; 8],
+    mut read_into: impl FnMut(u64, *mut [u64; 4]),
 ) {
     use std::mem::MaybeUninit;
     use std::sync::atomic::Ordering;
@@ -2643,6 +2704,12 @@ fn read_records_batch_uninit<T>(
         let len = entries.len();
         for i in 0..len {
             let handle = handle_of(&entries[i]);
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `_mm_prefetch` is a non-faulting hint (NOP on null/unmapped addresses),
+            // issuing all chunk descriptor loads into LFBs in parallel while checking stripes.
+            unsafe {
+                core::arch::x86_64::_mm_prefetch(handle as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            }
             let counter = stripe(handle);
             pending[i].write((handle, counter, counter.load(Ordering::Acquire)));
         }
@@ -2652,8 +2719,7 @@ fn read_records_batch_uninit<T>(
             if handle == 0 || handle > u64::MAX - 31 {
                 out[i].write([0; 4]);
             } else if before & STRIPE_WRITERS == 0 {
-                // SAFETY: eight u32s and four u64s have identical size and validity.
-                out[i].write(unsafe { std::mem::transmute(read(handle)) });
+                read_into(handle, out[i].as_mut_ptr());
             }
         }
         // Pair with writing()'s release fence before validating every counter.
@@ -2667,7 +2733,13 @@ fn read_records_batch_uninit<T>(
             {
                 // Reuse the single-record reader's spin, yield and park policy.
                 // SAFETY: same array conversion as above.
-                out[i].write(unsafe { std::mem::transmute(read_striped(handle, || read(handle))) });
+                out[i].write(unsafe {
+                    std::mem::transmute(read_striped(handle, || {
+                        let mut tmp = MaybeUninit::<[u64; 4]>::uninit();
+                        read_into(handle, tmp.as_mut_ptr());
+                        std::mem::transmute::<[u64; 4], [u32; 8]>(tmp.assume_init())
+                    }))
+                });
             }
         }
     }
