@@ -1792,6 +1792,7 @@ static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u
 /// buffer's copy on the card, a compare) is wrong from there on. (Said
 /// once per reader as a warning, it stood unread at the second of the
 /// upscaler's level change in three runs.)
+#[cfg(feature = "diagnostics")]
 #[cold]
 pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Location<'static>) {
     STALE[0].fetch_add(1, Relaxed);

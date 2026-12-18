@@ -16877,7 +16877,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         crate::pieces::ours(dst as usize, len, crate::pieces::Ours::TitleCopy);
     }
     // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
-    // are not the GPU's; counted by reader.
+    // are not the GPU's; counted by reader in diagnostics builds.
+    #[cfg(feature = "diagnostics")]
     if crate::regions::touches_taken(src as usize, len) {
         crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
@@ -17179,7 +17180,8 @@ fn wait_card(event: HANDLE, what: &'static str) {
 /// readable.
 #[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
-    // In a buffer the GPU owns (`crate::wcheap`): counted by reader.
+    // In a buffer the GPU owns (`crate::wcheap`): counted by reader in diagnostics builds.
+    #[cfg(feature = "diagnostics")]
     if crate::regions::touches_taken(src as usize, dst.len()) {
         crate::regions::stale_read(src as usize, dst.len(), std::panic::Location::caller());
     }
