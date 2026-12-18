@@ -679,6 +679,9 @@ pub(crate) struct Stage {
     pub(crate) root_srv_ops: Box<[RootSrv]>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
+    /// Cached pointer to `plan.tables.as_ptr()` so `State::bind` can prefetch
+    /// `TablePlan[0]` in parallel with `Arc<Plan>` without a synchronous chase.
+    pub(crate) plan_tables_ptr: *const TablePlan,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Box<[(u8, u32)]>,
     /// Root UAVs: one-view tables.
@@ -1611,6 +1614,7 @@ impl HostPipeline {
                 stores: translated.stores,
                 stores_by_address: translated.stores_by_address,
                 translated: std::ptr::from_ref(translated),
+                plan_tables_ptr: plan.tables.as_ptr(),
                 plan,
             };
             if dwords > 0 && stage.user_data.is_none() {

@@ -7954,7 +7954,8 @@ impl State {
                 if !stage.root_srv_ops.is_empty() {
                     _mm_prefetch(stage.root_srv_ops.as_ptr() as *const i8, _MM_HINT_T0);
                 }
-                _mm_prefetch(stage.plan.tables.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(std::sync::Arc::as_ptr(&stage.plan).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(stage.plan_tables_ptr.cast::<i8>(), _MM_HINT_T0);
                 if stage_idx + 1 < p.stages.len() {
                     _mm_prefetch(std::ptr::from_ref(&p.stages[stage_idx + 1]) as *const i8, _MM_HINT_T0);
                 }
