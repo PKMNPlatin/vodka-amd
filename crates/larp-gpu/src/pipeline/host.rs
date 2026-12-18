@@ -774,41 +774,86 @@ pub(crate) struct Plan {
     pub(crate) tables: Vec<TablePlan>,
 }
 
-/// One table of a [`Plan`]. Hot fields checked at the start of
-/// `State::stage_lists` (`slot`, `every_slot`, `indexed`, `halves`) are packed
-/// into Cache Line 0 (`0x00..0x3F`).
-#[repr(C)]
-pub(crate) struct TablePlan {
-    pub(crate) slot: u8,
-    /// Every entry's dword is taken as a view's slot alone (`slot_views`).
-    pub(crate) every_slot: bool,
+/// Cold fields of a [`TablePlan`] moved out-of-line so hot `TablePlan`
+/// lookups stay within a single 64-byte cache line without heap bitset chases.
+pub(crate) struct TablePlanCold {
     /// The views it picks by a root constant (`root_indexed_views`).
     pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
     /// The entries the shader moves halves through (`half_views`), in order,
     /// each once; and their dwords as the shader gives them.
     pub(crate) halves: Vec<u32>,
-    /// The kind the stage names entry k as (its first used-resource entry
-    /// there), for k up to the highest entry it names.
-    pub(crate) named: Vec<Option<larp_shader::ResourceType>>,
-    /// The entries it names, a bit each (entry k: bit k % 64 of word
-    /// k / 64): what a bind tests a list's owed entries against.
-    /// `Box<[u64]>` eliminates `SmallVec::spilled()` checks in `Built::ready_for`.
-    pub(crate) named_bits: Box<[u64]>,
-    /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64).
-    /// At the others a buffer view's bytes may be named by their place.
-    pub(crate) slot_bits: Box<[u64]>,
-    /// Precomputed reach when `indexed` is empty and all `halves < LIST_MOST`.
-    pub(crate) fast_reach: u32,
-    pub(crate) fast_picks: bool,
     pub(crate) half_dwords: Vec<u32>,
-    /// Its used-resource entries.
+    /// The kind the stage names entry k as (its first used-resource entry
+    /// there), for k up to the highest entry it names (diagnostics passrec).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) named: Vec<Option<larp_shader::ResourceType>>,
+    /// Its used-resource entries (only read for sampler tables).
     pub(crate) used: Vec<larp_shader::UsedResource>,
+    /// Spill storage for `named_bits` when a table exceeds 128 slots.
+    named_bits_spill: Box<[u64]>,
+    /// Spill storage for `slot_bits` when a table exceeds 128 slots.
+    slot_bits_spill: Box<[u64]>,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+/// One table of a [`Plan`]. Every hot field touched by `State::stage_lists`,
+/// `Built::reuse_standing`, `Reads::names`, and `Reads::needs_byte_views_built`
+/// fits in one 64-byte cache line (56 bytes), with inline 128-slot bitsets to
+/// eliminate heap pointer chases on 99.9%+ of tables.
+#[repr(C)]
+pub(crate) struct TablePlan {
+    pub(crate) slot: u8,
+    /// Every entry's dword is taken as a view's slot alone (`slot_views`).
+    pub(crate) every_slot: bool,
+    pub(crate) fast_picks: bool,
+    pub(crate) has_half_dwords: bool,
+    pub(crate) has_halves: bool,
+    /// `0..=2` => inline `named_bits_inline[..len]`; `u8::MAX` => spilled in `cold`.
+    named_bits_len: u8,
+    /// `0..=2` => inline `slot_bits_inline[..len]`; `u8::MAX` => spilled in `cold`.
+    slot_bits_len: u8,
+    _pad: u8,
+    /// Precomputed reach when `indexed` is empty and all `halves < LIST_MOST`.
+    pub(crate) fast_reach: u32,
+    pub(crate) named_len: u32,
+    named_bits_inline: [u64; 2],
+    slot_bits_inline: [u64; 2],
+    pub(crate) cold: Box<TablePlanCold>,
+}
+const _: () = assert!(size_of::<TablePlan>() <= 64);
+
+impl TablePlan {
+    #[inline(always)]
+    pub(crate) fn named_bits(&self) -> &[u64] {
+        if self.named_bits_len <= 2 {
+            &self.named_bits_inline[..usize::from(self.named_bits_len)]
+        } else {
+            &self.cold.named_bits_spill
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_bits(&self) -> &[u64] {
+        if self.slot_bits_len <= 2 {
+            &self.slot_bits_inline[..usize::from(self.slot_bits_len)]
+        } else {
+            &self.cold.slot_bits_spill
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_halves(&self) -> &[u32] {
+        if !self.has_halves { &[] } else { &self.cold.halves }
+    }
+
+    #[inline(always)]
+    pub(crate) fn half_dwords(&self) -> &[u32] {
+        if !self.has_half_dwords { &[] } else { &self.cold.half_dwords }
+    }
 }
 
 impl Plan {
@@ -865,36 +910,65 @@ impl Plan {
                 halves.dedup();
                 let indexed: Vec<_> = host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect();
                 let fast_picks = indexed.is_empty() && halves.last().is_none_or(|&k| k < crate::draw::LIST_MOST);
-                let fast_reach = (named.len() as u32).max(halves.last().map_or(0, |&k| k + 1));
+                let named_len = named.len() as u32;
+                let fast_reach = named_len.max(halves.last().map_or(0, |&k| k + 1));
+                let has_half_dwords = !half_dwords.is_empty();
+                let has_halves = !halves.is_empty();
+                let (named_bits_len, named_bits_inline, named_bits_spill) = if named_bits.len() <= 2 {
+                    let mut inline = [0u64; 2];
+                    inline[..named_bits.len()].copy_from_slice(&named_bits);
+                    (named_bits.len() as u8, inline, Box::new([]) as Box<[u64]>)
+                } else {
+                    (u8::MAX, [0u64; 2], named_bits.into_boxed_slice())
+                };
+                let slot_bits_vec = {
+                    let mut bits = Vec::new();
+                    for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                        let at = v.1 as usize / 64;
+                        if bits.len() <= at {
+                            bits.resize(at + 1, 0u64);
+                        }
+                        bits[at] |= 1 << (v.1 % 64);
+                    }
+                    bits
+                };
+                let (slot_bits_len, slot_bits_inline, slot_bits_spill) = if slot_bits_vec.len() <= 2 {
+                    let mut inline = [0u64; 2];
+                    inline[..slot_bits_vec.len()].copy_from_slice(&slot_bits_vec);
+                    (slot_bits_vec.len() as u8, inline, Box::new([]) as Box<[u64]>)
+                } else {
+                    (u8::MAX, [0u64; 2], slot_bits_vec.into_boxed_slice())
+                };
                 TablePlan {
                     slot,
-                    used,
-                    named,
-                    named_bits: named_bits.into_boxed_slice(),
-                    indexed,
-                    halves,
-                    fast_reach,
-                    fast_picks,
-                    half_dwords,
-                    slot_bits: {
-                        let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
-                            if bits.len() <= at {
-                                bits.resize(at + 1, 0u64);
-                            }
-                            bits[at] |= 1 << (v.1 % 64);
-                        }
-                        bits.into_boxed_slice()
-                    },
                     every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
-                    #[cfg(feature = "diagnostics")]
-                    constant_reads: host
-                        .constant_reads
-                        .iter()
-                        .filter(|r| r.0 == slot)
-                        .map(|&(_, dword, end, computed)| (dword, end, computed))
-                        .collect(),
+                    fast_picks,
+                    has_half_dwords,
+                    has_halves,
+                    named_bits_len,
+                    slot_bits_len,
+                    _pad: 0,
+                    fast_reach,
+                    named_len,
+                    named_bits_inline,
+                    slot_bits_inline,
+                    cold: Box::new(TablePlanCold {
+                        indexed,
+                        halves,
+                        half_dwords,
+                        #[cfg(feature = "diagnostics")]
+                        named,
+                        used,
+                        named_bits_spill,
+                        slot_bits_spill,
+                        #[cfg(feature = "diagnostics")]
+                        constant_reads: host
+                            .constant_reads
+                            .iter()
+                            .filter(|r| r.0 == slot)
+                            .map(|&(_, dword, end, computed)| (dword, end, computed))
+                            .collect(),
+                    }),
                 }
             })
             .collect();

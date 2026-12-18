@@ -9415,13 +9415,14 @@ impl State {
                     continue;
                 };
                 let mut entries: Vec<u32> = table_plan
+                    .cold
                     .named
                     .iter()
                     .enumerate()
                     .filter(|(_, n)| n.is_some())
                     .map(|(k, _)| k as u32)
                     .collect();
-                for index in &table_plan.indexed {
+                for index in &table_plan.cold.indexed {
                     let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
                     entries.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
                 }
@@ -11848,38 +11849,39 @@ impl State {
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
                 memo_eligible = false;
-                self.mirror_sampler_used(list, &table_plan.used, compute);
+                self.mirror_sampler_used(list, &table_plan.cold.used, compute);
                 continue;
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
-            if !table_plan.fast_picks || !table_plan.half_dwords.is_empty() {
+            if !table_plan.fast_picks || table_plan.has_half_dwords {
                 memo_eligible = false;
             }
             let (picks, reach): (&[u32], u32) = if table_plan.fast_picks {
-                (&table_plan.halves, table_plan.fast_reach)
+                (table_plan.fast_halves(), table_plan.fast_reach)
             } else {
                 selected.clear();
-                selected.extend(table_plan.indexed.iter().map(|index| {
+                selected.extend(table_plan.cold.indexed.iter().map(|index| {
                     let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
                     // The shader adds i32 byte offsets and shifts by 5.
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 }));
-                selected.extend_from_slice(&table_plan.halves);
+                selected.extend_from_slice(&table_plan.cold.halves);
                 selected.sort_unstable();
                 selected.dedup();
                 if selected.last().is_some_and(|&k| k >= LIST_MOST) {
                     once!(slot, "table entry: one selected past the most a list holds is not written");
                     selected.retain(|&k| k < LIST_MOST);
                 }
-                let r = (table_plan.named.len() as u32).max(selected.last().map_or(0, |&k| k + 1));
+                let r = table_plan.named_len.max(selected.last().map_or(0, |&k| k + 1));
                 (&selected[..], r)
             };
+            let table_slot_bits = table_plan.slot_bits();
             let reads = Reads {
-                named: &table_plan.named,
-                bits: &table_plan.named_bits,
+                named: &[],
+                bits: table_plan.named_bits(),
                 picks,
-                slot_bits: (!table_plan.every_slot).then_some(&table_plan.slot_bits[..]),
+                slot_bits: (!table_plan.every_slot).then_some(table_slot_bits),
             };
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
@@ -11921,9 +11923,10 @@ impl State {
             // The diagnostic check reads constant records as well. Use the
             // same guarded snapshot as the rest of a persistent bind.
             #[cfg(feature = "diagnostics")]
-            let check_constants = persistent && !table_plan.constant_reads.is_empty();
+            let check_constants = persistent && !table_plan.cold.constant_reads.is_empty();
             #[cfg(not(feature = "diagnostics"))]
             let check_constants = false;
+            let half_dwords = table_plan.half_dwords();
             let cacheable = cfg!(not(feature = "diagnostics")) && prefer_chunk == 0 && single_table_stage && picks.is_empty();
             let mut cached_own = None;
             let mut rebuilt = None;
@@ -11937,7 +11940,7 @@ impl State {
                 && built.live == live_serial
                 && built.heap == heap_key
                 && built.writes == writes
-                && built.reuse_standing(now, reads, reach, persistent, &table_plan.half_dwords, |chunk, offset| {
+                && built.reuse_standing(now, reads, reach, persistent, half_dwords, |chunk, offset| {
                     if cacheable {
                         cached_own = self.own_table_cache.get(&(chunk, offset, table_plan_ptr)).copied();
                     }
@@ -11954,7 +11957,7 @@ impl State {
                 stood = self.try_stand(&mut built, |state, built| {
                     state.stand(
                         list, host, heap, heap_key, staged_here, (table, first, described), now, reads,
-                        built, snapshot, &table_plan.half_dwords,
+                        built, snapshot, half_dwords,
                     )
                 });
                 rebuilt.insert(built)
@@ -11964,13 +11967,13 @@ impl State {
             let len = built.words.len();
             let (b_chunk, b_offset, b_count) = (built.chunk, built.offset, built.count);
             twins.clear();
-            if stood.is_some() && !table_plan.half_dwords.is_empty() {
+            if stood.is_some() && !half_dwords.is_empty() {
                 if !captured {
                     debug_assert!(!persistent);
                     let in_heap = view_records_in(heap, table);
-                    snapshot.capture_halves(&table_plan.half_dwords, |k| table_handle(table, in_heap, k));
+                    snapshot.capture_halves(half_dwords, |k| table_handle(table, in_heap, k));
                 }
-                half_twins(&self.live, &table_plan.half_dwords, &snapshot.halves, twins);
+                half_twins(&self.live, half_dwords, &snapshot.halves, twins);
             }
             viewed.clear();
             let takes_slots = stood.is_some() && reads.needs_byte_views_built(built);
@@ -11980,7 +11983,7 @@ impl State {
             }
             if takes_slots && cached_own.is_none() {
                 viewed.extend(built.bytes.iter().filter_map(|&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                    let slot = table_slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                     if !(table_plan.every_slot || slot) || !reads.has(k) {
                         return None;
                     }
@@ -12104,7 +12107,7 @@ impl State {
             // reads past their size (`crate::constcheck::read_past`).
             #[cfg(feature = "diagnostics")]
             if let Some(placed) = starts.last() {
-                for &(dword, end, computed) in &table_plan.constant_reads {
+                for &(dword, end, computed) in &table_plan.cold.constant_reads {
                     let k = (dword / 8) as usize;
                     let word = match placed.source {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
