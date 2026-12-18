@@ -103,7 +103,7 @@ fn main() {
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success());
-    if release && x86 && msvc {
+    if release && x86 && msvc && !presume_avx2 {
         add_decoder_dispatch(&mut common, &mut avx2);
     }
     let setup = |b: &mut cc::Build| {
@@ -240,6 +240,7 @@ void clt_mdct_backward_c(ARGS) {
     std::fs::write(
         &probe,
         r#"
+#include <intrin.h>
 #define opus_select_arch larp_cpu_arch
 #include "celt/x86/x86cpu.c"
 #undef opus_select_arch
