@@ -64,9 +64,9 @@ VSOutput main(uint vid : SV_VertexID, uint instId : SV_InstanceID)
 {
     const uint tabB = ud[2].y;
 
-    // Tile coordinate list: Buffer<float4> at table B + 0x20 (dword 8, slot_view (1,1)).
-    Buffer<float4> tileList = ResourceDescriptorHeap[min(table_word(tabB, 32u), NULL_VIEW_SLOT)];
-    uint packed = asuint(tileList.Load(min(instId, 134217727u)).x);
+    // Tile coordinate list: Buffer<uint4> at table B + 0x20 (dword 8, slot_view (1,1)).
+    Buffer<uint4> tileList = ResourceDescriptorHeap[min(table_word(tabB, 32u), NULL_VIEW_SLOT)];
+    uint packed = tileList.Load(min(instId, 134217727u)).x;
     float2 tileOrigin = float2(float(packed & 0xFFFFu), float(packed >> 16u));
 
     // Screen inverse resolution: CBV at table B + 0xe0 (dword 56), float2 at byte +16.

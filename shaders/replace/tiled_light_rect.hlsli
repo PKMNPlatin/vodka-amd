@@ -110,12 +110,15 @@ float4 main(uint vid : SV_VertexID) : SV_Position
     const int3 coord = int3(tileX, tileY, 0);
 
     // Primary material bitmask (t85 at table B + 0x0e0, bit matClass % 30).
+    // Declared as Texture2D<uint4> (not float4 + asuint) because t85/t86 are R32_UINT
+    // views; OpImageFetch %v4float on VK_FORMAT_R32_UINT violates VUID-vkCmdDraw-None-08611
+    // under vkd3d-proton/RADV and corrupts/denorm-flushes bitmasks, culling lighting tiles.
     const uint groupIdx = matClass / 30u;
     const uint bitInGroup = matClass - groupIdx * 30u;
     const uint mask85 = 1u << bitInGroup;
 
-    Texture2D<float4> tex85 = ResourceDescriptorHeap[min(table_word(tabB, 224u), NULL_VIEW_SLOT)];
-    const uint m85 = asuint(tex85.Load(coord).x);
+    Texture2D<uint4> tex85 = ResourceDescriptorHeap[min(table_word(tabB, 224u), NULL_VIEW_SLOT)];
+    const uint m85 = tex85.Load(coord).x;
 
     [branch]
     if ((m85 & mask85) == 0u)
@@ -125,8 +128,8 @@ float4 main(uint vid : SV_VertexID) : SV_Position
 
     // Secondary group bitmask (t86 at table B + 0x0c0, bit (matClass / 30) & 31).
     // When that bit is 0 AND (cb5[+0x3c] & 2) != 0, cull the tile.
-    Texture2D<float4> tex86 = ResourceDescriptorHeap[min(table_word(tabB, 192u), NULL_VIEW_SLOT)];
-    const uint m86 = asuint(tex86.Load(coord).x);
+    Texture2D<uint4> tex86 = ResourceDescriptorHeap[min(table_word(tabB, 192u), NULL_VIEW_SLOT)];
+    const uint m86 = tex86.Load(coord).x;
     const uint mask86 = 1u << (groupIdx & 31u);
 
     if ((m86 & mask86) == 0u)
