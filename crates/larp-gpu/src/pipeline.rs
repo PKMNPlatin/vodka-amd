@@ -911,10 +911,16 @@ fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
 struct Pipeline {
     object: Object,
     packet: [u32; 8],
-    /// Each used stage's container.
-    shaders: Vec<Arc<Shader>>,
-    /// Whether a list has bound it yet (its shaders are logged then).
-    bound: std::sync::atomic::AtomicBool,
+    /// Cached pointer to the resolved [`host::HostPipeline`] pinned inside
+    /// `self.host`'s `OnceLock<Option<HostPipeline>>`, kept in Cache Line 0
+    /// alongside `skipped` and `builder` so hot `resolve`/`peek_resolved`
+    /// calls skip both Cache Line 1 and the `Arc<Pending>` heap chase.
+    fast_ready: std::sync::atomic::AtomicPtr<host::HostPipeline>,
+    /// Precomputed `LARP_SKIP_PIPELINES` match so draws/dispatches check 1 byte
+    /// instead of probing `OnceLock` + `Vec<String>` on every call.
+    skipped: bool,
+    /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
+    builder: bool,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     host: Arc<make::Pending>,
@@ -922,13 +928,14 @@ struct Pipeline {
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
     quad: OnceLock<Arc<make::Pending>>,
-    /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
-    builder: bool,
-    /// Precomputed `LARP_SKIP_PIPELINES` match so draws/dispatches check 1 byte
-    /// instead of probing `OnceLock` + `Vec<String>` on every call.
-    skipped: bool,
+    /// Each used stage's container (cold: only read on `TRACE` logging).
+    shaders: Vec<Arc<Shader>>,
+    /// Whether a list has bound it yet (its shaders are logged then).
+    bound: std::sync::atomic::AtomicBool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+const _: () = assert!(offset_of!(Pipeline, fast_ready) + size_of::<*const ()>() <= 64);
+const _: () = assert!(offset_of!(Pipeline, builder) < 64);
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -979,8 +986,22 @@ pub(crate) fn resolve<'a>(this: This) -> Resolved<'a> {
     if p.builder {
         return Resolved::Builder;
     }
+    let ptr = p.fast_ready.load(std::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `fast_ready` points to the `HostPipeline` pinned inside
+        // `p.host: Arc<make::Pending>`, which lives as long as `p`.
+        return Resolved::Ready(unsafe { &*ptr });
+    }
+    resolve_slow(p)
+}
+
+#[cold]
+fn resolve_slow(p: &Pipeline) -> Resolved<'_> {
     match make::ready(&p.host) {
-        Some(hp) => Resolved::Ready(hp),
+        Some(hp) => {
+            p.fast_ready.store(std::ptr::from_ref(hp).cast_mut(), std::sync::atomic::Ordering::Release);
+            Resolved::Ready(hp)
+        }
         None => Resolved::Pending,
     }
 }
@@ -997,26 +1018,57 @@ pub(crate) fn peek_resolved<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if p.skipped || p.builder {
         return None;
     }
-    make::peek(&p.host)
+    let ptr = p.fast_ready.load(std::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `fast_ready` points to the `HostPipeline` pinned inside
+        // `p.host: Arc<make::Pending>`, which lives as long as `p`.
+        return Some(unsafe { &*ptr });
+    }
+    peek_slow(p)
+}
+
+#[cold]
+fn peek_slow(p: &Pipeline) -> Option<&host::HostPipeline> {
+    let hp = make::peek(&p.host)?;
+    p.fast_ready.store(std::ptr::from_ref(hp).cast_mut(), std::sync::atomic::Ordering::Release);
+    Some(hp)
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
+#[inline(always)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    let ptr = p.fast_ready.load(std::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `fast_ready` points to the `HostPipeline` pinned inside
+        // `p.host: Arc<make::Pending>`, which lives as long as `p`.
+        return Some(unsafe { &*ptr });
+    }
+    let hp = make::ready(&p.host)?;
+    p.fast_ready.store(std::ptr::from_ref(hp).cast_mut(), std::sync::atomic::Ordering::Release);
+    Some(hp)
 }
 
 /// Non-blocking peek of a title pipeline's host pipeline for read-only draw
 /// probes so they never queue or trigger a pipeline wait before `prepare`.
+#[inline(always)]
 pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::peek(&pipeline(this).host)
+    let p = pipeline(this);
+    let ptr = p.fast_ready.load(std::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `fast_ready` points to the `HostPipeline` pinned inside
+        // `p.host: Arc<make::Pending>`, which lives as long as `p`.
+        return Some(unsafe { &*ptr });
+    }
+    peek_slow(p)
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -1186,14 +1238,16 @@ fn hand_out(
         created::note(host.key(), &record, &shaders);
         make::created(host)
     };
+    let initial_ready = make::peek(&host).map_or(std::ptr::null_mut(), |hp| std::ptr::from_ref(hp).cast_mut());
     let quad = OnceLock::new();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
+        fast_ready: std::sync::atomic::AtomicPtr::new(initial_ready),
+        skipped,
+        builder,
         host,
         quad,
-        builder,
-        skipped,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
