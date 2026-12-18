@@ -18057,8 +18057,9 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let logged_frames = self.intervals.len().max(1) as f64;
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(logged_frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
