@@ -7869,18 +7869,11 @@ impl State {
             }
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
-        // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
-            (false, false, false, false);
-        for s in &p.stages {
-            any_lists |= s.plan_lists;
-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some();
-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
-        }
+        // across all stages (VS/MS + PS) using precomputed pipeline capability flags.
+        let any_lists = p.bind_flags & crate::pipeline::host::BIND_FLAG_LISTS != 0;
+        let any_promoted_srvs = p.bind_flags & crate::pipeline::host::BIND_FLAG_PROMOTED_SRVS != 0;
+        let any_promoted_views = p.bind_flags & crate::pipeline::host::BIND_FLAG_PROMOTED_VIEWS != 0;
+        let any_promoted_cbvs = p.bind_flags & crate::pipeline::host::BIND_FLAG_PROMOTED_CBVS != 0;
         let mut list_ctx = if any_lists || any_promoted_views {
             match self.heaps[0] {
                 0 => None,
@@ -7980,7 +7973,6 @@ impl State {
             if stage.plan_memory && !stage.plan_structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
-            let t = stage.translated();
             let plan = &stage.plan;
             self.stage_no_stores = !stage.stores;
             #[cfg(feature = "diagnostics")]
@@ -8012,7 +8004,7 @@ impl State {
                     Some(hit)
                 } else {
                     counts_dirty = true;
-                    self.table_lists(list, t, plan, compute, list_ctx, &mut made, forced_chunk)
+                    self.table_lists(list, stage, plan, compute, list_ctx, &mut made, forced_chunk)
                 }
             } else {
                 if stage.has_table_used {
@@ -11748,7 +11740,7 @@ impl State {
     fn table_lists(
         &mut self,
         list: &HostList,
-        t: &crate::pipeline::Translated,
+        stage: &crate::pipeline::host::Stage,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64, Counts)>,
@@ -11760,7 +11752,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch, prefer_chunk)
+            state.stage_lists(list, stage, plan, compute, list_ctx, made, scratch, prefer_chunk)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -11801,7 +11793,7 @@ impl State {
     fn stage_lists(
         &mut self,
         list: &HostList,
-        t: &crate::pipeline::Translated,
+        stage: &crate::pipeline::host::Stage,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64, Counts)>,
@@ -11811,6 +11803,8 @@ impl State {
     ) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, usize)> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
+        let has_half_views = stage.has_half_views;
+        let packed_shifts = stage.packed_shifts;
         let TableScratch { words, starts, selected, twins, viewed, kinds, snapshot } = scratch;
         let Some((heap, host, heap_key, staged_here, list_id, live_serial, now)) = list_ctx else {
             if self.heaps[0] == 0 {
@@ -11819,14 +11813,14 @@ impl State {
             return None;
         };
         self.staged_memo.observe_move(now.moved);
-        if !t.host.half_views.is_empty() {
+        if has_half_views {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
         let mut memo_eligible = cfg!(not(feature = "diagnostics"))
             && !crate::cardzones::times()
             && !plan.tables.is_empty()
             && plan.tables.len() <= STAGE_MEMO_MAX_TABLES
-            && t.host.half_views.is_empty();
+            && !has_half_views;
         let mut memo_slots = [0u8; STAGE_MEMO_MAX_TABLES];
         let mut memo_gens = [0u64; STAGE_MEMO_MAX_TABLES];
         let mut memo_pids = [u32::MAX; STAGE_MEMO_MAX_TABLES];
@@ -11887,10 +11881,6 @@ impl State {
                 picks,
                 slot_bits: (!table_plan.every_slot).then_some(&table_plan.slot_bits[..]),
             };
-            if self.own_cache_list != list_id {
-                self.own_cache_list = list_id;
-                self.own_table_cache.clear();
-            }
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             // Single lookup into `table_slots[comp_idx]` extracts `described`,
@@ -11984,7 +11974,7 @@ impl State {
             }
             viewed.clear();
             let takes_slots = stood.is_some() && reads.needs_byte_views_built(built);
-            let pack_shifts = stood.is_some() && t.host.packed_shifts && !built.shifted.is_empty();
+            let pack_shifts = stood.is_some() && packed_shifts && !built.shifted.is_empty();
             if cached_own.is_none() && (takes_slots || pack_shifts) && cacheable && twins.is_empty() && reach as usize <= len {
                 cached_own = self.own_table_cache.get(&(b_chunk, b_offset, table_plan_ptr)).copied();
             }
@@ -12019,7 +12009,7 @@ impl State {
                 let start = words.len();
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
-                if t.host.packed_shifts {
+                if packed_shifts {
                     for &(k, sh2) in &built.shifted {
                         if let Some(w) = words.get_mut(start + k as usize)
                             && *w & larp_shader::emit::BYTES_IN_HEAP == 0
@@ -12087,7 +12077,7 @@ impl State {
                     for &(k, kind, entry) in viewed.iter() {
                         let record = snapshot.entries[entry];
                         let mut word = state.view_entry(list, host, heap_key, record, kind)?;
-                        if t.host.packed_shifts {
+                        if packed_shifts {
                             let sh = host.slot_shift(word);
                             if sh != 0 && sh < 16 {
                                 word |= u32::from(sh >> 2) << larp_shader::emit::SHIFT_PACK_SHIFT;
@@ -12132,6 +12122,7 @@ impl State {
                         crate::descriptor::view(table + k as u64 * 32)
                     };
                     if let Some(View::Constant(address, size)) = view {
+                        let t = stage.translated();
                         let place = (std::ptr::from_ref(t) as usize, slot, dword);
                         crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
                     }
@@ -12223,6 +12214,7 @@ impl State {
         // (`crate::shows`).
         #[cfg(feature = "diagnostics")]
         if crate::shows::stale_any() {
+            let t = stage.translated();
             for p in starts.iter() {
                 let list_words: &[u32] = match p.source {
                     Source::Table(table) => &self.built_ref(compute, table).words,

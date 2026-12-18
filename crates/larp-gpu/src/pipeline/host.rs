@@ -641,18 +641,48 @@ fn compile_user_data_ops(ops: &[larp_shader::emit::UserData]) -> Box<[UserDataOp
 }
 
 /// One stage of a host pipeline and where its bindings go.
+/// Hot fields read on every graphics `State::bind` sit at the front to pack
+/// into Cache Lines 0–1; cold promoted/compute/fallback fields trail behind.
 pub(crate) struct Stage {
-    pub(crate) shader: Arc<Shader>,
-    /// The root parameter of its user data, and its size in dwords.
-    pub(crate) user_data: Option<(u32, u32)>,
+    /// Cached hot flags from `plan` and `translated` so `State::bind` and
+    /// `stage_lists` avoid chasing `Arc<Plan>` or `Translated` on the hot path.
+    pub(crate) plan_lists: bool,
+    pub(crate) has_half_views: bool,
+    pub(crate) packed_shifts: bool,
     /// True when `user_data` has `1..=64` dwords and `user_data_ops` writes
     /// every index `0..dwords`, so `State::bind` can skip zero-filling the
     /// stack buffer before populating it.
     pub(crate) user_data_dense: bool,
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    /// The program walks structures by the sites table
+    /// (`larp_shader::emit::sites::listed`) and binds no host structure
+    /// view: what `crate::rt::walks_bound` is told of at each bind.
+    pub(crate) walks_listed: bool,
+    /// Its replacement picks structures from the view heap
+    /// (`crate::shader_replace::heap_structures`): each bind keeps what the
+    /// heap's structure slots show (`crate::rt::heap_structures`).
+    pub(crate) heap_structures: bool,
+    pub(crate) plan_memory: bool,
+    pub(crate) plan_structures: bool,
+    pub(crate) has_table_used: bool,
+    /// Whether it runs its translation with nothing promoted and no
+    /// replacement (`Shader::unpromoted_translated`) for the sun-tile
+    /// guard or a pipeline layout fallback.
+    pub(crate) lean: bool,
+    /// The root parameter of its user data, and its size in dwords.
+    pub(crate) user_data: Option<(u32, u32)>,
     /// Pre-coalesced `t.host.user_data` operations kept directly on `Stage`.
     pub(crate) user_data_ops: Box<[UserDataOp]>,
+    /// Pre-classified root SRV operations mirroring `root_srvs` for `State::bind`
+    /// (`Box<[RootSrv]>` avoids `SmallVec::spilled()` branch checks per draw).
+    pub(crate) root_srv_ops: Box<[RootSrv]>,
+    /// What a bind reads of the stage's program ([`Plan`]).
+    pub(crate) plan: Arc<Plan>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Box<[(u8, u32)]>,
+    /// Root UAVs: one-view tables.
+    pub(crate) root_uavs: Box<[(u8, u32)]>,
     /// Promoted static table CBVs: (table root parameter, table entry index, ours).
     pub(crate) promoted_cbvs: Vec<(u8, u32, u32)>,
     /// Promoted static constant-offset table buffer SRVs:
@@ -673,37 +703,11 @@ pub(crate) struct Stage {
     /// Bundled promoted table UAVs (`u<first>..`, space2, count >= 2): one 1-DWORD table.
     pub(crate) promoted_uav_bundle: Option<BundlePlan>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
-    /// Pre-classified root SRV operations mirroring `root_srvs` for `State::bind`
-    /// (`Box<[RootSrv]>` avoids `SmallVec::spilled()` branch checks per draw).
-    pub(crate) root_srv_ops: Box<[RootSrv]>,
-    /// Root UAVs: one-view tables.
-    pub(crate) root_uavs: Box<[(u8, u32)]>,
-    /// The program walks structures by the sites table
-    /// (`larp_shader::emit::sites::listed`) and binds no host structure
-    /// view: what `crate::rt::walks_bound` is told of at each bind.
-    pub(crate) walks_listed: bool,
-    /// Its replacement picks structures from the view heap
-    /// (`crate::shader_replace::heap_structures`): each bind keeps what the
-    /// heap's structure slots show (`crate::rt::heap_structures`).
-    pub(crate) heap_structures: bool,
-    /// Whether it runs its translation with nothing promoted and no
-    /// replacement (`Shader::unpromoted_translated`) for the sun-tile
-    /// guard or a pipeline layout fallback.
-    pub(crate) lean: bool,
-    /// Cached hot flags from `plan` and `translated` so `State::bind` avoids
-    /// chasing `Arc<Plan>` or `Translated` just to test per-stage guards.
-    pub(crate) plan_lists: bool,
-    pub(crate) plan_memory: bool,
-    pub(crate) plan_structures: bool,
-    pub(crate) has_table_used: bool,
-    pub(crate) stores: bool,
-    pub(crate) stores_by_address: bool,
+    pub(crate) shader: Arc<Shader>,
     /// Cached pointer to the resolved [`Translated`] living inside `self.shader`'s
     /// immutable `OnceLock<Translated>`, avoiding per-draw branch + `Arc` + `OnceLock`
     /// lookups in [`Stage::translated`].
     translated: *const Translated,
-    /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Arc<Plan>,
 }
 
 // SAFETY: `Stage::translated` points to an immutable `Translated` (`Send + Sync`)
@@ -1068,6 +1072,38 @@ pub(crate) struct BuiltPipeline {
     /// `D3D12_SHADER_VISIBILITY_ALL` descriptor table for `SLOT_TABLES`,
     /// requiring all stages of a draw to read from the same scratch chunk.
     pub(crate) shared_tables: bool,
+    /// Precomputed per-pipeline stage capability flags for `State::bind`:
+    /// bit 0 = any `plan_lists`, bit 1 = any `promoted_srvs`,
+    /// bit 2 = any promoted table views/bundles, bit 3 = any `promoted_cbvs`.
+    pub(crate) bind_flags: u8,
+}
+
+pub(crate) const BIND_FLAG_LISTS: u8 = 1 << 0;
+pub(crate) const BIND_FLAG_PROMOTED_SRVS: u8 = 1 << 1;
+pub(crate) const BIND_FLAG_PROMOTED_VIEWS: u8 = 1 << 2;
+pub(crate) const BIND_FLAG_PROMOTED_CBVS: u8 = 1 << 3;
+
+fn compute_bind_flags(stages: &[Stage]) -> u8 {
+    let mut flags = 0u8;
+    for s in stages {
+        if s.plan_lists {
+            flags |= BIND_FLAG_LISTS;
+        }
+        if !s.promoted_srvs.is_empty() {
+            flags |= BIND_FLAG_PROMOTED_SRVS;
+        }
+        if !s.promoted_table_srvs.is_empty()
+            || s.promoted_bundle.is_some()
+            || !s.promoted_table_uavs.is_empty()
+            || s.promoted_uav_bundle.is_some()
+        {
+            flags |= BIND_FLAG_PROMOTED_VIEWS;
+        }
+        if !s.promoted_cbvs.is_empty() {
+            flags |= BIND_FLAG_PROMOTED_CBVS;
+        }
+    }
+    flags
 }
 
 /// Runtime metadata belongs to the finished pipeline. The same translation
@@ -1493,6 +1529,8 @@ impl HostPipeline {
                     && crate::shader_replace::heap_structures(&shader.hash),
                 lean: stage_lean,
                 plan_lists: plan.lists,
+                has_half_views: !t.half_views.is_empty(),
+                packed_shifts: t.packed_shifts,
                 plan_memory: plan.memory,
                 plan_structures: plan.structures,
                 has_table_used: !plan.table_used.is_empty(),
@@ -2040,6 +2078,7 @@ impl HostPipeline {
                 }
             }
             let any_stage_stores = bound.iter().any(|s| s.stores);
+            let bind_flags = compute_bind_flags(&bound);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
@@ -2068,6 +2107,7 @@ impl HostPipeline {
                 rr_observe,
                 any_stage_stores,
                 shared_tables: false,
+                bind_flags,
             });
         }
         let Some(g) = g else {
@@ -2116,6 +2156,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             let any_stage_stores = bound.iter().any(|s| s.stores);
+            let bind_flags = compute_bind_flags(&bound);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -2144,6 +2185,7 @@ impl HostPipeline {
                 rr_observe: 0,
                 any_stage_stores,
                 shared_tables: shared_tables_param.is_some(),
+                bind_flags,
             });
         }
 
@@ -2273,6 +2315,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         let any_stage_stores = bound.iter().any(|s| s.stores);
+        let bind_flags = compute_bind_flags(&bound);
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
@@ -2306,6 +2349,7 @@ impl HostPipeline {
             rr_observe: 0,
             any_stage_stores,
             shared_tables: shared_tables_param.is_some(),
+            bind_flags,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
