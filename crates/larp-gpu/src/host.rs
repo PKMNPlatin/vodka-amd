@@ -3445,7 +3445,14 @@ static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
-    *DEFER.get_or_init(|| default_enabled("LARP_DEFER_CLOSE"))
+    *DEFER.get_or_init(|| {
+        match std::env::var("LARP_DEFER_CLOSE").ok().as_deref().map(str::trim) {
+            Some(v) if !v.is_empty() => {
+                !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+            }
+            _ => !(larp_shader::emit::host_is_amd() && on_wine()),
+        }
+    })
 }
 
 // A parked list stays appendable until the submitter has recorded its last
