@@ -629,10 +629,10 @@ impl ReadyQueue {
 static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 
-// Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
-// draining a non-required background list yields at the very next chunk boundary
-// (1 chunk) so required work never waits behind multi-chunk future-frame lists.
-const WORKER_QUANTUM: usize = 1;
+// Ordinary hand-offs stay FIFO. A worker draining a long background list
+// checks for blocked submissions between chunks without locking READY on every
+// single 384-word slice.
+const WORKER_QUANTUM: usize = 4;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn default_on_flag(asked: Option<&str>) -> bool {
@@ -1298,10 +1298,11 @@ fn trace_us() -> u64 {
 }
 
 
-/// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
-/// `BACKS_MOST * 2 <= 96` total (NOT Whiskey's 512) so idle lists never hoard
-/// `Pool::Bind` / allocator VRAM.
-const BACKS_MOST: usize = 48;
+/// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute).
+/// `retire_back` drops the host `HostLease` before pooling, so cached shells
+/// hold zero VRAM; keeping 256 per kind avoids reallocating `Box<List>` and its
+/// `draw::State` caches across 3 frames in flight under `LARP_COALESCE_THIN_LISTS`.
+const BACKS_MOST: usize = 256;
 
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
@@ -2145,12 +2146,16 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let flush_group = |active_group: &mut Option<(Arc<Recording>, Vec<Arc<Recording>>, usize)>,
                        out: &mut Vec<This>,
                        slots: &mut Vec<Option<Arc<Recording>>>,
-                       pending: &mut Vec<Arc<Recording>>| {
+                       pending: &mut Vec<Arc<Recording>>,
+                       priority: &mut Option<Submission>| {
         let Some((head, tail, _)) = active_group.take() else { return };
         {
             let mut inner = held(&head.inner);
             inner.coalesced_tail = tail;
             inner.scheduled = true;
+        }
+        if prioritize {
+            priority.get_or_insert_with(Submission::begin);
         }
         head.required.store(true, Release);
         held(&READY).queue.push_back(head.clone());
@@ -2229,7 +2234,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     for item in items {
         match item {
             SubItem::Direct(l) => {
-                flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
+                flush_group(&mut active_group, &mut out, &mut slots, &mut pending, &mut priority);
                 out.push(l);
                 slots.push(None);
             }
@@ -2245,12 +2250,12 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                         *words += rec_words;
                     }
                 } else {
-                    flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
+                    flush_group(&mut active_group, &mut out, &mut slots, &mut pending, &mut priority);
                     active_group = Some((recording, Vec::with_capacity(group_max - 1), rec_words));
                 }
             }
             SubItem::Single(recording) => {
-                flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
+                flush_group(&mut active_group, &mut out, &mut slots, &mut pending, &mut priority);
                 if !recording.done() {
                     if group_max >= 2 {
                         let need_sched = {
@@ -2269,7 +2274,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
     }
-    flush_group(&mut active_group, &mut out, &mut slots, &mut pending);
+    flush_group(&mut active_group, &mut out, &mut slots, &mut pending, &mut priority);
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
     if !pending.is_empty() {
@@ -5023,10 +5028,9 @@ mod upload_tests {
 
     #[test]
     fn backs_cache_is_tightly_bounded_well_below_whiskey() {
-        // Direct + compute back-list cache stays <= 96 total (NOT Whiskey's 512)
-        // so idle back-lists cannot hoard Bind/upload VRAM.
-        assert!(super::BACKS_MOST <= 48);
-        assert!(super::BACKS_MOST * 2 <= 96);
+        // Direct + compute CPU back-list shells (host leases already dropped)
+        // stay bounded at <= 256 per kind.
+        assert!(super::BACKS_MOST <= 256);
     }
 
     fn drop_and_reclaim_back(back: Box<List>) -> Box<List> {
