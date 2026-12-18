@@ -64,4 +64,10 @@
     (0x8cb27ccf2d50c606, OptProfile::Standard),
     (0x982f3cccd5c04294, OptProfile::Standard),
     (0x488b12f581b37bfc, OptProfile::Standard),
+
+    // --- RDNA2 Native 1440p Verified Winners ---
+    (0x4cde906781d9b043, OptProfile::AggressiveSinkRematWide),
+    (0xc5d4ff74b695d1f2, OptProfile::AggressiveSinkRematWide),
+    (0xc599b17a8137cf75, OptProfile::AggressiveSinkRematWide),
+    (0x87df99711607dd60, OptProfile::LoopOnlyDescWide), // Gather_Classified_19 (-4.3% avg/peak)
 ]
