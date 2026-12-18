@@ -456,8 +456,8 @@ fn disk_index(dir: &Path) -> &'static DiskIndex {
 }
 
 fn invalidate_indexed(name: &str) {
-    if let (Some(dir), Some(key)) = (entries(), parse_hex(name)) {
-        disk_index(dir).remove(&key);
+    if let (Some(index), Some(key)) = (DISK_INDEX.get(), parse_hex(name)) {
+        index.remove(&key);
     }
 }
 
@@ -523,7 +523,16 @@ pub(crate) fn on_disk(name: &str) -> bool {
     }
     let Some(dir) = entries() else { return false };
     if let Some(key) = parse_hex(name) {
-        return disk_index(dir).contains(&key);
+        if let Some(index) = DISK_INDEX.get() {
+            return index.contains(&key);
+        }
+        // Only build the 256-bucket directory index during startup bulk warming.
+        // In-world gameplay checks at most a few lazy pipelines; a single `stat`
+        // avoids spawning an 8-thread scan over hundreds of thousands of cached
+        // blobs in the middle of gameplay.
+        if super::make::bulk_building() {
+            return disk_index(dir).contains(&key);
+        }
     }
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
@@ -1091,7 +1100,7 @@ fn send(job: Job) -> bool {
                     |name, blob, replace| {
                         super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
                         if let Some(dir) = entries() {
-                            write(dir, disk_index(dir), &name, &blob, replace);
+                            write(dir, DISK_INDEX.get(), &name, &blob, replace);
                         }
                         forget(&name, &blob);
                     },
@@ -1119,12 +1128,12 @@ fn send(job: Job) -> bool {
 }
 
 /// Writes to a unique temporary path beside the entry, then renames it when whole.
-fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) {
+fn write(dir: &Path, index: Option<&DiskIndex>, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     let key = parse_hex(name);
     if !replace && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
-        if let Some(key) = key {
+        if let (Some(index), Some(key)) = (index, key) {
             index.insert(key);
         }
         return;
@@ -1168,7 +1177,7 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
-            if let Some(key) = key {
+            if let (Some(index), Some(key)) = (index, key) {
                 index.insert(key);
             }
             COUNTS.written.fetch_add(1, Relaxed);
@@ -1466,7 +1475,7 @@ mod tests {
         assert!(validated_payload(&std::fs::read(&path)?).is_none());
 
         index.remove(&key);
-        write(&root, &index, name, b"repaired", true);
+        write(&root, Some(&index), name, b"repaired", true);
         assert!(index.contains(&key));
         let mut bytes = std::fs::read(&path)?;
         assert_eq!(validated_payload(&bytes), Some(b"repaired".as_slice()));
@@ -1475,7 +1484,7 @@ mod tests {
 
         std::fs::remove_file(&path)?;
         std::fs::remove_dir(path.parent().unwrap())?;
-        write(&root, &index, name, b"recreated directory", false);
+        write(&root, Some(&index), name, b"recreated directory", false);
         assert_eq!(
             validated_payload(&std::fs::read(&path)?),
             Some(b"recreated directory".as_slice())
