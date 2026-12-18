@@ -202,19 +202,26 @@ static void *thp_thread(void *arg) {
     sleep(10);
     collapse_once(0);
 
-    // Wait until world loading finishes (RSS >= 6 GiB and stops growing rapidly)
-    // so Pass 2 catches the full world heap even after a slow cold-cache boot,
-    // without ever touching mmap_lock during steady gameplay.
+    // Wait until world loading finishes (RSS >= 7.8 GiB and stops growing rapidly,
+    // or >= 6 GiB steady for 12 s as fallback for smaller scenes) so Pass 2 catches
+    // the full world heap without firing prematurely mid-load or during gameplay.
     size_t prev_mb = 0;
-    int stable_ticks = 0;
+    int stable_hi = 0;
+    int stable_lo = 0;
     for (int i = 0; i < 120; i++) {
         sleep(2);
         size_t rss_mb = read_rss_mb();
-        if (rss_mb >= 6144) {
+        if (rss_mb >= 8000) {
             if (rss_mb <= prev_mb + 64) {
-                if (++stable_ticks >= 2) break;
+                if (++stable_hi >= 2) break;
             } else {
-                stable_ticks = 0;
+                stable_hi = 0;
+            }
+        } else if (rss_mb >= 6144) {
+            if (rss_mb <= prev_mb + 32) {
+                if (++stable_lo >= 6) break;
+            } else {
+                stable_lo = 0;
             }
         }
         prev_mb = rss_mb;
